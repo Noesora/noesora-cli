@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
-use noesora_engine::{Client, ContentScope, RecordInput, SearchFilters, SearchMode, Store};
+use noesora_engine::{
+    Client, ContentScope, RecordInput, SearchFilters, SearchMode, Store, SyncOptions,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -40,7 +42,14 @@ enum Command {
         action: SourceCommand,
     },
     /// Import only configured, enabled source roots.
-    Sync,
+    Sync {
+        /// Maximum changed files to archive; 0 disables the cap.
+        #[arg(long, default_value_t = SyncOptions::default().max_files)]
+        max_files: usize,
+        /// Maximum changed file bytes to archive; 0 disables the cap.
+        #[arg(long, default_value_t = SyncOptions::default().max_bytes)]
+        max_bytes: u64,
+    },
     /// Explicitly connect and synchronize selected records with Cloud.
     Cloud {
         #[command(subcommand)]
@@ -465,7 +474,13 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 Err(err) => fail(json_output, err),
             },
         },
-        Command::Sync => match store.sync() {
+        Command::Sync {
+            max_files,
+            max_bytes,
+        } => match store.sync_with_options(SyncOptions {
+            max_files,
+            max_bytes,
+        }) {
             Ok(report) => {
                 let text = format_sync(&report);
                 let has_errors = !report.errors.is_empty();
@@ -488,9 +503,23 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                             "error": error,
                             "imports": imports,
                             "errors": errors,
+                            "scanned_files": report.scanned_files,
+                            "unchanged_files": report.unchanged_files,
+                            "deferred_files": report.deferred_files,
+                            "deferred_bytes": report.deferred_bytes,
+                            "complete": report.complete,
                         })
                     } else {
-                        json!({"ok": true, "imports": imports, "errors": errors})
+                        json!({
+                            "ok": true,
+                            "imports": imports,
+                            "errors": errors,
+                            "scanned_files": report.scanned_files,
+                            "unchanged_files": report.unchanged_files,
+                            "deferred_files": report.deferred_files,
+                            "deferred_bytes": report.deferred_bytes,
+                            "complete": report.complete,
+                        })
                     }
                 } else {
                     Value::Null
@@ -506,7 +535,17 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 let error = err.to_string();
                 emit(
                     true,
-                    json!({"ok": false, "error": error, "imports": [], "errors": []}),
+                    json!({
+                        "ok": false,
+                        "error": error,
+                        "imports": [],
+                        "errors": [],
+                        "scanned_files": 0,
+                        "unchanged_files": 0,
+                        "deferred_files": 0,
+                        "deferred_bytes": 0,
+                        "complete": false,
+                    }),
                     String::new(),
                 );
                 ExitCode::from(2)
@@ -897,8 +936,17 @@ fn format_sources(sources: &[noesora_engine::SourceConfig]) -> String {
 
 fn format_sync(report: &noesora_engine::SyncReport) -> String {
     let mut output = format!(
-        "Imported {} sessions from configured sources.",
-        report.imports.len()
+        "Imported {} sessions from configured sources.\nSync {}: scanned {} files, {} unchanged, deferred {} files ({} bytes).",
+        report.imports.len(),
+        if report.complete {
+            "complete"
+        } else {
+            "incomplete"
+        },
+        report.scanned_files,
+        report.unchanged_files,
+        report.deferred_files,
+        report.deferred_bytes,
     );
     for error in &report.errors {
         output.push_str(
