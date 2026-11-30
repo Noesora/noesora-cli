@@ -118,6 +118,34 @@ fn assert_json_error(out: &Output, value: &Value, label: &str) {
     );
 }
 
+fn assert_sync_counts(
+    report: &Value,
+    scanned_files: u64,
+    unchanged_files: u64,
+    deferred_files: u64,
+    deferred_bytes: u64,
+    complete: bool,
+) {
+    assert_eq!(report["scanned_files"], scanned_files, "{report}");
+    assert_eq!(report["unchanged_files"], unchanged_files, "{report}");
+    assert_eq!(report["deferred_files"], deferred_files, "{report}");
+    assert_eq!(report["deferred_bytes"], deferred_bytes, "{report}");
+    assert_eq!(report["complete"], complete, "{report}");
+}
+
+fn add_omp_source(home: &Path, cwd: &Path, source_root: &Path) {
+    let (add, source) = json_output(
+        &mut bin(home, cwd)
+            .args(["source", "add", "--client", "omp"])
+            .arg(source_root)
+            .arg("--json"),
+        "source add",
+    );
+    assert_success(&add, "source add");
+    assert_eq!(source["ok"], true);
+    assert_eq!(source["enabled"], true);
+}
+
 fn assert_search_error(out: &Output, value: &Value, code: &str, label: &str) {
     assert_eq!(out.status.code(), Some(2), "{label}: {out:?}");
     assert!(out.stderr.is_empty(), "{label}: unexpected stderr: {out:?}");
@@ -687,7 +715,8 @@ fn configured_sources_sync_only_after_explicit_addition() {
     assert_eq!(empty_report["ok"], true);
     assert_eq!(empty_report["imports"], json!([]));
     assert_eq!(empty_report["errors"], json!([]));
-    assert_eq!(empty_report.as_object().unwrap().len(), 3);
+    assert_sync_counts(&empty_report, 0, 0, 0, 0, true);
+    assert_eq!(empty_report.as_object().unwrap().len(), 8);
 
     let (add, source) = json_output(
         &mut bin(&home, &cwd)
@@ -716,8 +745,19 @@ fn configured_sources_sync_only_after_explicit_addition() {
     assert_eq!(result["ok"], true);
     assert_eq!(result["imports"].as_array().unwrap().len(), 1);
     assert_eq!(result["errors"], json!([]));
-    assert_eq!(result.as_object().unwrap().len(), 3);
+    assert_sync_counts(&result, 1, 0, 0, 0, true);
+    assert_eq!(result.as_object().unwrap().len(), 8);
     assert_eq!(fs::read(&source_file).unwrap(), original);
+
+    let (second_sync, second_result) = json_output(
+        &mut bin(&home, &cwd).args(["sync", "--json"]),
+        "second sync with unchanged source",
+    );
+    assert_success(&second_sync, "second sync with unchanged source");
+    assert_eq!(second_result["ok"], true);
+    assert_eq!(second_result["imports"], json!([]));
+    assert_eq!(second_result["errors"], json!([]));
+    assert_sync_counts(&second_result, 1, 1, 0, 0, true);
 
     let (legacy_sync, error) = json_output(
         &mut bin(&home, &cwd).args(["source", "sync", "--json"]),
@@ -881,9 +921,10 @@ fn root_sync_reports_partial_failure_and_keeps_successful_imports_global() {
         .as_str()
         .is_some_and(|error| !error.is_empty()));
     let fields = partial.as_object().expect("flat sync response");
-    assert_eq!(fields.len(), 4);
+    assert_eq!(fields.len(), 9);
     assert!(fields.contains_key("imports"));
     assert!(fields.contains_key("errors"));
+    assert_sync_counts(&partial, 2, 0, 0, 0, false);
     assert_eq!(partial["imports"].as_array().unwrap().len(), 1);
     let session_id = partial["imports"][0]["session_id"]
         .as_str()
@@ -921,6 +962,90 @@ fn root_sync_reports_partial_failure_and_keeps_successful_imports_global() {
                 .is_some_and(|text| text.contains("operating system credential store"))
         }));
     assert_eq!(fs::read(&valid_file).unwrap(), original);
+}
+
+#[test]
+fn sync_max_files_cap_defers_files_and_reports_incomplete_text() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("workspace");
+    let source_root = fixture.dir("source");
+    let first_bytes = omp_fixture(&source_root.join("one.jsonl"), "cap-file-a");
+    omp_fixture(&source_root.join("two.jsonl"), "cap-file-b");
+    omp_fixture(&source_root.join("three.jsonl"), "cap-file-c");
+    add_omp_source(&home, &cwd, &source_root);
+
+    let (sync, report) = json_output(
+        &mut bin(&home, &cwd).args(["sync", "--max-files", "1", "--json"]),
+        "file-capped sync",
+    );
+    assert_success(&sync, "file-capped sync");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["imports"].as_array().unwrap().len(), 1);
+    assert_eq!(report["errors"], json!([]));
+    assert_sync_counts(&report, 3, 0, 2, 2 * first_bytes.len() as u64, false);
+    assert_eq!(report.as_object().unwrap().len(), 8);
+
+    let text = output(
+        &mut bin(&home, &cwd).args(["sync", "--max-files", "1"]),
+        "file-capped text sync",
+    );
+    assert_success(&text, "file-capped text sync");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 sync text");
+    assert!(stdout.contains("Sync incomplete:"), "{stdout}");
+    assert!(stdout.contains("scanned 3 files"), "{stdout}");
+    assert!(stdout.contains("1 unchanged"), "{stdout}");
+    assert!(stdout.contains("deferred 1 files"), "{stdout}");
+}
+
+#[test]
+fn sync_max_bytes_cap_defers_files() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("workspace");
+    let source_root = fixture.dir("source");
+    let first_bytes = omp_fixture(&source_root.join("one.jsonl"), "byte-cap-a");
+    omp_fixture(&source_root.join("two.jsonl"), "byte-cap-b");
+    add_omp_source(&home, &cwd, &source_root);
+    let byte_cap = first_bytes.len() as u64;
+
+    let (sync, report) = json_output(
+        &mut bin(&home, &cwd)
+            .args(["sync", "--max-bytes"])
+            .arg(byte_cap.to_string())
+            .arg("--json"),
+        "byte-capped sync",
+    );
+    assert_success(&sync, "byte-capped sync");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["imports"].as_array().unwrap().len(), 1);
+    assert_eq!(report["errors"], json!([]));
+    assert_sync_counts(&report, 2, 0, 1, byte_cap, false);
+}
+
+#[test]
+fn sync_zero_caps_are_accepted_and_zero_file_cap_is_unlimited() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("workspace");
+    let source_root = fixture.dir("source");
+    for index in 0..101 {
+        omp_fixture(
+            &source_root.join(format!("{index:03}.jsonl")),
+            &format!("zero-cap-file-{index:03}"),
+        );
+    }
+    add_omp_source(&home, &cwd, &source_root);
+
+    let (sync, report) = json_output(
+        &mut bin(&home, &cwd).args(["sync", "--max-files", "0", "--max-bytes", "0", "--json"]),
+        "zero-capped sync",
+    );
+    assert_success(&sync, "zero-capped sync");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["imports"].as_array().unwrap().len(), 101);
+    assert_eq!(report["errors"], json!([]));
+    assert_sync_counts(&report, 101, 0, 0, 0, true);
 }
 
 #[test]
@@ -1370,6 +1495,16 @@ fn json_clap_and_runtime_failures_are_parseable_and_nonzero() {
     );
     assert_json_error(&invalid_search, &error, "invalid search limit");
     assert!(error.get("code").is_none());
+
+    for args in [
+        ["--json", "sync", "--max-files", "1.5"],
+        ["--json", "sync", "--max-bytes", "1.5"],
+    ] {
+        let (invalid_sync, error) =
+            json_output(&mut bin(&home, &cwd).args(args), "invalid sync cap");
+        assert_json_error(&invalid_sync, &error, "invalid sync cap");
+        assert!(error.get("code").is_none());
+    }
 
     let missing = cwd.join("missing.jsonl");
     let (runtime, error) = json_output(
