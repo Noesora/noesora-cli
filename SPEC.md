@@ -37,6 +37,7 @@ Memory-first offline CLI/MCP/TUI over one shared Rust Engine Store. Full product
 - files (proposed): tokens in OS secure storage; per-org links/checkpoint/outbox sidecars under shared Store; no second local database.
 - package (proposed): Node `>=18` npm installation acquires versioned native binary + SHA-256 manifest; launcher invokes installed binary with no runtime download. Version/tag derive from final manifest; builds consume full immutable Engine pin. No platform claim before per-target evidence.
 - plugin (proposed): npm package ships Claude Code marketplace `noesora-cli` + plugin `noesora`; plugin starts installed `noesora mcp` owner mode. Package/plugin versions match. ⊥ runtime download, Cloud requirement, managed-scope widening, approval authority. Managed read-only mode remains explicit non-default configuration.
+- cmd: `noesora serve [--port <u16, default 0>] [--managed --project <exact-id> | --managed --all-projects]` → foreground loopback Streamable HTTP `/mcp`; random bearer token per run; URL/token print to stderr; same memory policy as MCP stdio; no Cloud call or source intake.
 
 ## §V INVARIANTS
 V1: ∀ `--json` failure, incl clap parse → parseable `{ok:false,error}` on stdout & exit ≠ 0. Search Engine failures preserve `code: MODEL_UNAVAILABLE` or `SEARCH_FAILED` and exit 2; validation and healthy refusal remain distinct.
@@ -106,6 +107,9 @@ V62: [USER APPROVED R2.2] Existing release → refuse, except explicit original 
 V63: Selected app-rendered session/message text ! explicit effective RGB foreground/background; contrast ≥ 4.5 independent of terminal defaults.
 V64: source discover uses only approved root-hint environment values + bounded filesystem metadata; ⊥ open/create Store, read session payloads/config files, parse JSONL, use network client, spawn coding agents, or write source/config/Store. Open only absolute volume anchor with `ambient_authority`, then each normal root/child component via `DirExt::open_dir_nofollow` relative to held directory; reject `ParentDir`/ambiguous/unsupported prefixes; ⊥ canonicalize/fallback path traversal or ambient full-child-path rejoin. Hold opened root/traversal-frame directory handles; use anchored no-follow metadata/child-directory opens; skip symlinks + mark incomplete. Depth ≤16, default global child-entry budget 100000; one directory-entry lookahead may detect true truncation, never stat/process beyond budget; retain O(depth) iterators/counters. Iterator errors are not processed entries; mark affected row incomplete, terminate that directory, continue independent roots. Counts are live/non-atomic, not snapshot; complete means observed walk without cap/reported error, or missing optional root. No direct network client; mounted filesystem operations may cause OS traffic. Cap/read/stat/unsupported-config → visibly incomplete/exit 2; on Windows/all other OSes ⊥ resolver/walker/filesystem calls and emit four ordered `unsupported_config` rows (null paths, zero counts, incomplete, bounded platform errors), `ok:false`, `complete:false`, `visited_entries:0`, selected `max_entries`, `max_depth:16`, exit 2. Keep `unsupported_clients` unchanged; ⊥ false empty-corpus success. T33 scope excludes OSes beyond macOS/Linux; this gate does not reduce other CLI/product support. ⊥ incomplete totals labeled complete.
 V65: `sync` scans candidates newest-first, skips unchanged length+mtime state, archives ≤ caps, reports `scanned_files`/`unchanged_files`/`deferred_files`/`deferred_bytes`/`complete`; cap deferral → `complete:false` visible, ⊥ hidden empty success. Metadata state = skip hint, not content proof.
+V66: `serve` binds only loopback; port 0 means OS-assigned. ⊥ non-loopback listener or non-loopback Host/Origin acceptance.
+V67: `serve` bearer token has ≥128 random bits per invocation. Missing/wrong token → HTTP 401 before MCP dispatch. Token never enters stdout, logs, or git; persistent token files are mode 0600.
+V68: HTTP MCP reuses the same Store tools and MemoryPolicy as stdio. Transport authentication cannot widen tool authority. `serve` performs no Cloud network call or source intake.
 
 ## §T TASKS
 id|status|task|cites
@@ -145,6 +149,7 @@ T31|.|bind Cloud proposal/review authority to exact prepared bytes and live memb
 T32|x|protect Engine-source CI, bind public release to exact tag/CI bytes, permit bounded original-job read-only recovery|V60,V61,V62,I.package
 T33|x|add bounded handle-based candidate-root discovery on macOS/Linux; return explicit unsupported report elsewhere; keep full-file/root intake explicit and indexing separate|V64,I.cmd
 T34|x|add bounded newest-first incremental sync caps, unchanged-file metadata skip, counts and incomplete reporting|V65,I.cmd
+T35|x|localhost Streamable HTTP MCP over shared Noesora handler; loopback-only, bearer-token gated, managed-scope parity with stdio|V5,V25,V66,V67,V68,I.cmd,I.mcp
 
 ## §B BUGS
 id|date|cause|fix

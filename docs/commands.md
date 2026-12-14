@@ -66,15 +66,18 @@ Text is the default mode. Semantic search requires an explicitly installed model
 noesora query 'SELECT count(*) AS total FROM records'
 noesora tui
 noesora mcp
+noesora serve
 ```
 
-`query` accepts one read-only `SELECT` or `WITH` statement and returns capped rows (CSV in text mode). The TUI browses global sessions and local cited search. The default MCP owner mode exposes local search, read-only query, note/handoff writes, and raw-session reads; MCP transport is stdio.
+`query` accepts one read-only `SELECT` or `WITH` statement and returns capped rows (CSV in text mode). The TUI browses global sessions and local cited search. The default MCP owner mode exposes local search, read-only query, note/handoff writes, and raw-session reads over stdio. `serve` exposes the same memory tools as a foreground loopback Streamable HTTP endpoint at `/mcp`. It prints the exact URL and one-run bearer token to stderr. HTTP clients must send `Authorization: Bearer <token>`.
 
 Managed MCP must state an exact read-only scope:
 
 ```sh
 noesora mcp --managed --project /projects/example
 noesora mcp --managed --all-projects
+noesora serve --managed --project /projects/example
+noesora serve --managed --all-projects
 ```
 
 Managed MCP exposes only search and raw-session reads for its declared scope; it is a tool policy, not an operating-system sandbox. See [Configure MCP access](mcp.md) for the Claude Code plugin, OMP, Codex, and generic client configuration.
