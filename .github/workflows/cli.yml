@@ -19,8 +19,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Test public release policy behavior
-        run: node --test tests/release-policy.test.mjs
+      - name: Test installer, plugin, and public release policy behavior
+        run: node --test tests/install-binary.test.mjs tests/plugin.test.mjs tests/release-policy.test.mjs
+      - name: Use the declared minimum Node runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+      - name: Test installer behavior on Node 18
+        run: |
+          node --version
+          node --test tests/install-binary.test.mjs
       - name: Format public source
         run: rustfmt --edition 2021 --check src/main.rs tests/cli.rs tests/mcp.rs
       - name: Check smoke-driver syntax

@@ -15,7 +15,7 @@
 
 ## Build and verification boundary
 
-[SOURCE] `Cargo.toml` has a path dependency on private sibling `../noesora-engine`; `.github/engine-revision` pins `c4674871bfb28b56f1e9e5153745f23d17823417`. Public `.github/workflows/cli.yml` checks selected Rust formatting and `node --check scripts/smoke.mjs`; it explicitly is not behavior CI. Behavior/model checks require the private Trusted CLI workflow against the exact CLI SHA and this Engine pin.
+[SOURCE] `Cargo.toml` has a path dependency on private sibling `../noesora-engine`; `.github/engine-revision` names the required full Engine commit. Read that file at the exact CLI commit instead of relying on a copied value. Public `.github/workflows/cli.yml` checks selected Rust formatting, installer/plugin/release-policy behavior, and `node --check scripts/smoke.mjs`; it explicitly is not behavior CI. Behavior/model checks require the private Trusted CLI workflow against the exact CLI SHA and this Engine pin.
 
 [VERIFIED, fresh R1 local gate, bg71] The restored-source binary SHA-256 is `bfc5a2b6bfd7d58f7791eb05d1e4309a7b74ccd985854358bc127dda8657ec98`. On macOS, the full gate passed: `cargo fmt --check`, `node --check scripts/smoke.mjs`, `cargo check --offline --locked --all-targets`, `cargo test --offline --locked` (45 passed: 23 unit, 14 CLI, 8 MCP), and `cargo build --offline --locked --bin noesora`. Restored source hashes: `src/mcp.rs` `a71cf85582e5ab69b33353aad514ede879fa1313dc55b59b191b7d50db12e65a`; `src/memory_policy.rs` `079cb64af0081b635f217ed80683f27330dcf8492b1e59343db5401e34cdce96`.
 

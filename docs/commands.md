@@ -22,7 +22,7 @@ noesora session ingest /path/to/neutral-session.jsonl
 noesora import-vault /path/to/markdown-vault
 ```
 
-Native session import and neutral ingestion preserve raw history; they do not turn conversations into approved records. Neutral ingestion accepts `noesora.session/v1` JSONL. Its `parts` selectors choose strings for indexing; they do not redact stored payloads, so remove secrets before intake. Markdown vault import leaves the original vault unchanged and does not make it the active store.
+Native session import and neutral ingestion preserve raw history; they do not turn conversations into approved records. Native import copies the complete file without redaction. Review it for sensitive content first. Neutral ingestion accepts `noesora.session/v1` JSONL. Its `parts` selectors choose strings for indexing; they do not redact stored payloads, so remove secrets before intake. Markdown vault import leaves the original vault unchanged and does not make it the active store.
 
 For an explicitly enabled local source root only:
 
@@ -77,7 +77,7 @@ noesora mcp --managed --project /projects/example
 noesora mcp --managed --all-projects
 ```
 
-Managed MCP exposes only search and raw-session reads for its declared scope; it is a tool policy, not an operating-system sandbox.
+Managed MCP exposes only search and raw-session reads for its declared scope; it is a tool policy, not an operating-system sandbox. See [Configure MCP access](mcp.md) for the Claude Code plugin, OMP, Codex, and generic client configuration.
 
 Use `--json` before the command, for example `noesora --json status`. Search failures preserve `MODEL_UNAVAILABLE` versus `SEARCH_FAILED`; see [Troubleshooting](troubleshooting.md). Bare `sync` remains local intake.
 

@@ -127,9 +127,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Test installer integrity and release-policy behavior
+      - name: Test installer, plugin, and release-policy behavior
         working-directory: noesora-cli
-        run: node --test tests/install-binary.test.mjs tests/release-policy.test.mjs
+        run: node --test tests/install-binary.test.mjs tests/plugin.test.mjs tests/release-policy.test.mjs
       - name: Check formatting
         working-directory: noesora-cli
         run: cargo fmt --all -- --check
@@ -151,10 +151,24 @@ jobs:
         run: |
           node -e "require('node:fs').mkdirSync(process.env.PACK_DIR, { recursive: true })"
           npm pack --pack-destination "$PACK_DIR" --json
-      - name: Install and exercise packed npm package offline
+      - name: Install and exercise packed npm package through a loopback registry
         working-directory: noesora-cli
         shell: bash
         run: |
+          version="$(node -p "require('./package.json').version")"
+          node scripts/assert-npm-install.mjs \
+            "${{ runner.temp }}/noesora-npm/noesora-$version.tgz" \
+            "${{ runner.temp }}/noesora-release/${{ matrix.asset }}"
+      - name: Use the declared minimum Node runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+      - name: Exercise packed npm package on Node 18
+        working-directory: noesora-cli
+        shell: bash
+        run: |
+          node --version
+          npm --version
           version="$(node -p "require('./package.json').version")"
           node scripts/assert-npm-install.mjs \
             "${{ runner.temp }}/noesora-npm/noesora-$version.tgz" \

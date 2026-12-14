@@ -1,0 +1,19 @@
+{
+  "name": "noesora",
+  "displayName": "Noesora Memory",
+  "version": "0.1.0",
+  "description": "Owner-mode local Noesora memory through MCP: cited search, raw sessions, read-only SQL, and approved writes.",
+  "author": {
+    "name": "Noesora",
+    "url": "https://github.com/Noesora"
+  },
+  "homepage": "https://github.com/Noesora/noesora-cli",
+  "repository": "https://github.com/Noesora/noesora-cli",
+  "license": "Apache-2.0",
+  "keywords": [
+    "memory",
+    "mcp",
+    "search",
+    "local-first"
+  ]
+}

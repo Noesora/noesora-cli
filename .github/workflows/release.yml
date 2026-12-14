@@ -242,9 +242,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.19.0'
-      - name: Test installer integrity and release-policy behavior
+      - name: Test installer, plugin, and release-policy behavior
         working-directory: noesora-cli
-        run: node --test tests/install-binary.test.mjs tests/release-policy.test.mjs
+        run: node --test tests/install-binary.test.mjs tests/plugin.test.mjs tests/release-policy.test.mjs
       - name: Check Rust formatting
         working-directory: noesora-cli
         run: cargo fmt --all -- --check
@@ -272,6 +272,21 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
+          node scripts/assert-npm-install.mjs \
+            "${{ runner.temp }}/noesora-npm/noesora-$VERSION.tgz" \
+            "${{ runner.temp }}/noesora-release/${{ matrix.asset }}"
+      - name: Use the declared minimum Node runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+      - name: Exercise packed npm package on Node 18
+        working-directory: noesora-cli
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          node --version
+          npm --version
           node scripts/assert-npm-install.mjs \
             "${{ runner.temp }}/noesora-npm/noesora-$VERSION.tgz" \
             "${{ runner.temp }}/noesora-release/${{ matrix.asset }}"

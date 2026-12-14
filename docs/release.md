@@ -10,7 +10,7 @@ The manually dispatched `.github/workflows/release.yml` workflow accepts an immu
 
 Before a release can proceed, the workflow requires successful `cli.yml` and `npm.yml` push runs on `main` for the exact CLI SHA. It also reads `.github/engine-revision`, requires a full immutable Engine commit, checks out that exact private Engine revision, and verifies the resulting commit ID. Every private Engine checkout job runs in the protected `engine-source` environment and uses the exact pin; forks cannot reach those jobs or receive the source credential. The public source-only checks are not a substitute for the paired native build gate.
 
-The release matrix builds each configured target using the same CLI SHA and Engine pin, checks the executable's `--version` against the package version, creates the npm tarball, and exercises the packed install using the local native asset. The matrix is configuration, not proof of platform support; support requires successful public asset download, checksum and runtime evidence on each claimed platform.
+The release matrix builds each configured target using the same CLI SHA and Engine pin, checks the executable's `--version` against the package version, creates the npm tarball, and exercises the packed install using the local native asset. It repeats the packed install check with Node.js 18, the declared minimum runtime. The matrix is configuration, not proof of platform support; support requires successful public asset download, checksum and runtime evidence on each claimed platform.
 
 ## Publication order
 
