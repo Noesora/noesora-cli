@@ -32,7 +32,7 @@ Imports are explicit. `session import` archives one native JSONL file; `session 
 
 ## npm launcher issues
 
-The npm installer downloads the version-matched executable and checksum manifest at package-install time. A package installed with lifecycle scripts disabled (for example, `--ignore-scripts`) will not have the vendored executable; the launcher reports that condition. Reinstall the exact approved package version with lifecycle scripts enabled only after its public release and assets are available. The launcher does not fetch a replacement at runtime.
+The npm installer downloads the version-matched executable and checksum manifest at package-install time. A package installed with lifecycle scripts disabled (for example, `--ignore-scripts`) will not have the vendored executable; the launcher reports that condition. Reinstall the exact approved package version with the documented global-install command. Keep lifecycle scripts enabled and include `--allow-scripts=noesora` on npm versions that use install-script review. The launcher does not fetch a replacement at runtime.
 
 The baseline checksum trust assumption is GitHub HTTPS/TLS plus a same-origin `SHA256SUMS` manifest; this is not an independent signature. If the downloaded executable fails the digest check, do not bypass the error or substitute an unverified file. Preserve only the error code/message and a synthetic reproduction for a report.
 

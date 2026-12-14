@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "noesora": {
+      "command": "noesora",
+      "args": ["mcp"]
+    }
+  }
+}

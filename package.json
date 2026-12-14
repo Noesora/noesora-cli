@@ -11,12 +11,20 @@
     "bin/noesora.js",
     "scripts/install-binary.mjs",
     "scripts/check-release-assets.mjs",
+    ".claude-plugin/marketplace.json",
+    "plugins/claude-code/.claude-plugin/plugin.json",
+    "plugins/claude-code/.mcp.json",
+    "plugins/claude-code/README.md",
+    "docs/install.md",
+    "docs/commands.md",
+    "docs/mcp.md",
+    "docs/troubleshooting.md",
     "README.md",
     "LICENSE",
     "NOTICE"
   ],
   "scripts": {
-    "test": "node --test tests/install-binary.test.mjs",
+    "test": "node --test tests/install-binary.test.mjs tests/plugin.test.mjs",
     "postinstall": "node scripts/install-binary.mjs",
     "prepublishOnly": "node scripts/check-release-assets.mjs"
   },

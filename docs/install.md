@@ -7,11 +7,21 @@ This source tree defines a Node.js package that requires Node.js `>=18`. Its ins
 No public installation command is ready to run from the evidence accompanying this checkout. Once an owner-approved version has been published, use that exact version from the public npm registry:
 
 ```sh
-npm install --global noesora@<approved-published-version> --registry=https://registry.npmjs.org
+npm install --global noesora@<approved-published-version> --registry=https://registry.npmjs.org --allow-scripts=noesora
 noesora --version
 ```
 
-Replace the placeholder only with the version shown in the approved npm release. Package installation needs network access to npm and the corresponding GitHub Release. Do not use `--ignore-scripts`: it suppresses the binary-install hook and leaves the launcher without its native executable. Use the same package version as the matching `v<version>` GitHub Release.
+Replace the placeholder only with the version shown in the approved npm release. Package installation needs network access to npm and the corresponding GitHub Release. `--allow-scripts=noesora` approves only this package's install hook on npm versions that use install-script review. Do not use `--ignore-scripts`: it suppresses the binary-install hook and leaves the launcher without its native executable. Use the same package version as the matching `v<version>` GitHub Release.
+
+After installation, confirm the local flow:
+
+```sh
+noesora init
+noesora status
+noesora search "example question" --mode text
+```
+
+A healthy search with no matching evidence is a refusal, not an error. Import or write memory before expecting citations. See [Configure MCP access](mcp.md) for the Claude Code plugin and other MCP clients. Cloud is optional and is not needed for these commands.
 
 ## Contributor source build
 

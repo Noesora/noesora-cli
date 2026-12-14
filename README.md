@@ -7,23 +7,25 @@ Public command-line client for Noesora. The CLI, MCP stdio server, and terminal 
 By default, the application home is `~/.noesora` and the store is `~/.noesora/store`. Set `NOESORA_HOME` to change the application home; the store is then `$NOESORA_HOME/store`.
 
 ```bash
-cargo run -- init
-cargo run -- status
-cargo run -- note --title "Retry billing" Keep credits on the workspace.
-cargo run -- search "credits" --mode text
-cargo run -- query 'SELECT count(*) AS total FROM records'
-cargo run -- tui
-cargo run -- mcp
+noesora init
+noesora status
+noesora note --title "Retry billing" Keep credits on the workspace.
+noesora search "credits" --mode text
+noesora query 'SELECT count(*) AS total FROM records'
+noesora tui
+noesora mcp
 ```
 
-`--json` is a global CLI option, for example `cargo run -- --json status`. Successful command JSON payloads include `"ok": true`; fields vary by command. Non-MCP CLI errors print `{"ok":false,"error":"..."}` to stdout and exit with code 2; text-mode errors go to stderr. A partial `sync --json` keeps successful imports in its `imports` array, returns source failures in `errors` with `"ok": false`, and exits with code 2. JSON CLI mutations and MCP startup preflight store-root paths for safe response encoding before creating canonical records. Plain-text output and diagnostics sanitize untrusted terminal controls while preserving ordinary Unicode, newlines, and tabs; JSON preserves original data with JSON escaping. MCP startup diagnostics go to stderr, and `--json` does not wrap MCP protocol traffic on stdout.
+The examples use the installed binary name. In a source checkout, replace `noesora` with `cargo run --`.
+
+`--json` is a global CLI option, for example `noesora --json status`. Successful command JSON payloads include `"ok": true`; fields vary by command. Non-MCP CLI errors print `{"ok":false,"error":"..."}` to stdout and exit with code 2; text-mode errors go to stderr. A partial `sync --json` keeps successful imports in its `imports` array, returns source failures in `errors` with `"ok": false`, and exits with code 2. JSON CLI mutations and MCP startup preflight store-root paths for safe response encoding before creating canonical records. Plain-text output and diagnostics sanitize untrusted terminal controls while preserving ordinary Unicode, newlines, and tabs; JSON preserves original data with JSON escaping. MCP startup diagnostics go to stderr, and `--json` does not wrap MCP protocol traffic on stdout.
 
 ## Import and migration
 
 Raw session history has explicit JSONL adapters for OMP, Claude Code, and Codex. Start with metadata-only candidate-root discovery:
 
 ```bash
-cargo run -- source discover
+noesora source discover
 ```
 
 Discovery reports candidate roots. It does not register or enable them. It reads root-hint environment variables and filesystem metadata only. The default budget is 100,000 child entries, with a depth limit of 16. It never opens the Noesora Store, reads session payloads or client config files, imports history, or changes registered roots.
@@ -35,25 +37,25 @@ Counts are live, non-atomic observations, not a filesystem snapshot. Complete me
 Counts cover lowercase `.jsonl` and `.zst` files, not valid sessions. Compressed `.zst` files are counted as metadata only and skipped for parsing/import. Caps, unreadable roots, or unsupported configuration yield `complete: false`, JSON `ok: false`, and exit 2. OpenCode, Cursor Agent, and Grok native intake remain unsupported. Discovery runs once; it has no watcher.
 Discovery resolves/scans only on macOS/Linux. Windows and other non-macOS/Linux targets skip resolution and filesystem access. Result: four ordered `unsupported_config` rows (null paths, zero file/byte counts, incomplete, bounded platform errors), JSON `ok: false`/`complete: false`, `visited_entries: 0`, selected `max_entries`, `max_depth: 16`, exit 2. Strict handle-bound Windows discovery remains unfinished; other CLI scope is unchanged.
 
-To import one exact file, provide its full path and matching client:
+To import one exact uncompressed `.jsonl` file, provide its full path and matching client. Import copies the full file without redaction. Review it for sensitive content first. The original file stays unchanged:
 
 ```bash
-cargo run -- session import --client omp /path/to/session.jsonl
-cargo run -- session import --client claude-code /path/to/session.jsonl
-cargo run -- session import --client codex /path/to/session.jsonl
+noesora session import --client omp /path/to/session.jsonl
+noesora session import --client claude-code /path/to/session.jsonl
+noesora session import --client codex /path/to/session.jsonl
 ```
 
 Imports preserve source files and store raw session history; they do not promote conversations into approved records. For root intake, explicitly add chosen path, inspect its effective state, then run one-shot sync if enabled:
 
 ```bash
-cargo run -- source add --client omp /path/to/session-root
-cargo run -- source list
-cargo run -- sync
+noesora source add --client omp /path/to/session-root
+noesora source list
+noesora sync
 ```
 
-Discovery never adds or enables a source, and no root is inferred from working directory. Embedding/indexing is separate; after model setup, run `cargo run -- index`. To bring in existing Markdown records, use `cargo run -- import-vault /path/to/old-vault`; it imports records without modifying originals or selecting that vault as CLI store. Existing vaults and session logs are not migrated implicitly.
+Discovery never adds or enables a source, and no root is inferred from working directory. Embedding/indexing is separate; after model setup, run `noesora index`. To bring in existing Markdown records, use `noesora import-vault /path/to/old-vault`; it imports records without modifying originals or selecting that vault as CLI store. Existing vaults and session logs are not migrated implicitly.
 
-## Cloud and optional two-way sync (source checkout)
+## Cloud and optional two-way sync
 
 The commands below are implemented in this source checkout. Login, push and pull require a configured Cloud service; this checkout is not a published release. Cloud is optional for standalone local use. The approved customer scope is invited organizations without live charges, public signup or public pricing. `source add`, `source list` and bare `sync` manage explicitly enabled local roots only. Local commands do not authenticate to or contact Cloud:
 
@@ -78,7 +80,7 @@ Daily independent backups and manual restore are the approved recovery shape, no
 
 ### Neutral session sources
 
-[VERIFIED SOURCE] Use `cargo run -- session ingest /path/to/neutral.jsonl` for explicit adapter-neutral intake. The file starts with one session header, followed by message rows:
+[VERIFIED SOURCE] Use `noesora session ingest /path/to/neutral.jsonl` for explicit adapter-neutral intake. The file starts with one session header, followed by message rows:
 
 ```jsonl
 {"type":"session","schema":"noesora.session/v1","source_namespace":"example:harbor","external_id":"chat/7","project":"/projects/harbor","title":"Credential storage"}
@@ -90,7 +92,7 @@ Daily independent backups and manual restore are the approved recovery shape, no
 [VERIFIED SOURCE] Neutral results use hashed `mem:` identities and preserve the opaque external ID. `client` is null rather than a synthetic native client; absent source times display as unknown. Intake never executes archived commands or creates native resume ownership. Native-history imports remain unchanged.
 
 ```bash
-cargo run -- search "credentials" --source-namespace example:harbor --project /projects/harbor
+noesora search "credentials" --source-namespace example:harbor --project /projects/harbor
 ```
 
 [RELEASE BOUNDARY] Neutral v2 manifests require coordinated compatible readers. Unsupported old readers must fail visibly rather than return a partial corpus. Do not mix old and new writers. This source change does not update an installed CLI or publish a release.
@@ -100,11 +102,11 @@ cargo run -- search "credentials" --source-namespace example:harbor --project /p
 [VERIFIED SOURCE] Search is local retrieval with source citations, not generated answers. Text is default; semantic retrieval is optional. Scope defaults to `conversation`. `tools` selects tool content; `all` also includes unclassified neutral parts. All projects are searched unless `--project` narrows them. `--source-namespace` is independent of `--client`. Hits include source identity, store-relative path, byte span, whole-file SHA-256, and quoted text. Session hits also include message identity, JSON pointer, and decoded-text span. Filters precede the cap and coverage. JSON reports `truncated`; no evidence is a refusal, not an answer.
 
 ```bash
-cargo run -- search "connection refused" --mode text --scope tools
-cargo run -- model status
-cargo run -- model install
-cargo run -- index
-cargo run -- search "where are credentials stored" --mode semantic
+noesora search "connection refused" --mode text --scope tools
+noesora model status
+noesora model install
+noesora index
+noesora search "where are credentials stored" --mode semantic
 ```
 
 `model install` installs the pinned local embedding model; `index` builds pending embeddings. Semantic search reports whether index coverage is complete. Text search and browsing remain available if the model is unavailable.
@@ -117,16 +119,27 @@ The smoke driver accepts `node scripts/smoke.mjs [<binary>] [--model | --model-d
 
 ## MCP access
 
-`cargo run -- mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note` and `handoff` writes, and raw-history `session_list` and `session_read`. MCP record writes do not ask Noesora for a second confirmation; approval by the host application is separate. An omitted project on an owner note or handoff defaults to `local`; an explicitly empty project is rejected.
+`noesora mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note` and `handoff` writes, and raw-history `session_list` and `session_read`. MCP record writes do not ask Noesora for a second confirmation; approval by the host application is separate. An omitted project on an owner note or handoff defaults to `local`; an explicitly empty project is rejected.
 
 Managed MCP requires exactly one explicit scope:
 
 ```bash
-cargo run -- mcp --managed --project /projects/harbor
-cargo run -- mcp --managed --all-projects
+noesora mcp --managed --project /projects/harbor
+noesora mcp --managed --all-projects
 ```
 
 `--project` must be an exact, nonempty persisted project identity. Project mode exposes only that project. `--all-projects` exposes all projects read-only. Both managed modes advertise only `search`, `session_list`, and `session_read`; `query`, `note`, and `handoff` are omitted from tool discovery and are also rejected by direct method guards. Managed access is an MCP tool policy, not a native operating-system sandbox.
+
+### MCP clients and Claude Code plugin
+
+The source tree and npm package include a Claude Code marketplace and owner-mode plugin. After an approved package is installed globally, register the bundled marketplace and install the plugin:
+
+```bash
+claude plugin marketplace add "$(npm root -g)/noesora"
+claude plugin install noesora@noesora-cli
+```
+
+For OMP, Codex, generic MCP JSON, read-only managed examples, a source-checkout path, and a one-session plugin command, see [Configure MCP access](docs/mcp.md). MCP use is local stdio. It does not require Cloud.
 
 MCP search Engine failures set `isError: true` and preserve `ok: false`, `code`, and `error` in structured content. The codes are `MODEL_UNAVAILABLE` and `SEARCH_FAILED`. Healthy refusals remain successful tool results; argument, policy and worker-transport errors are not mislabeled as model failures.
 
@@ -134,7 +147,7 @@ MCP search Engine failures set `isError: true` and preserve `ok: false`, `code`,
 
 ## Terminal browser
 
-`cargo run -- tui` opens the global session browser and local cited search. The session list fetches 50 entries plus one lookahead to detect another page; transcripts page 20 messages at a time. Use ↑/↓ to move through sessions or scroll details, Enter to open a session or run a search, Tab to change focus, and PageUp/PageDown to page sessions or transcripts. In a transcript, ←/→ selects messages and `x` expands or collapses a tool message. Press `r` in the session list to refresh.
+`noesora tui` opens the global session browser and local cited search. The session list fetches 50 entries plus one lookahead to detect another page; transcripts page 20 messages at a time. Use ↑/↓ to move through sessions or scroll details, Enter to open a session or run a search, Tab to change focus, and PageUp/PageDown to page sessions or transcripts. In a transcript, ←/→ selects messages and `x` expands or collapses a tool message. Press `r` in the session list to refresh.
 Selected session and message text use explicit foreground and background colors.
 
 Press `/` to search. Type the query (including `q`), Backspace to edit, Enter to run it, and `m` to switch between text and semantic search. In non-input views, `q` quits; in the search input, `q` is query text. Ctrl-C quits. Esc backs out of a detail/search view, and Esc from the session list quits.
@@ -145,13 +158,22 @@ Press `/` to search. Type the query (including `q`), Backspace to edit, Enter to
 
 ## Packaged installation and release boundary
 
-[PLANNED LIFECYCLE] The commands above show source-checkout use with Cargo; this README does not claim a published package, release version or supported OS/architecture. The intended npm installer requires Node.js `>=18` and acquires the versioned native executable and SHA-256 manifest during package installation. The launcher uses the installed local binary and performs no runtime download. Explicit `model install` is a separate user action that may download the pinned model; local search and other local flows do not silently install assets.
+[PLANNED LIFECYCLE] This README does not claim a published package, release version or supported OS/architecture. Once an owner-approved version has been published, the local install path is:
+
+```bash
+npm install --global noesora@<approved-published-version> --registry=https://registry.npmjs.org --allow-scripts=noesora
+noesora --version
+noesora init
+noesora status
+```
+
+The intended npm installer requires Node.js `>=18` and acquires the versioned native executable and SHA-256 manifest during package installation. The launcher uses the installed local binary and performs no runtime download. `--allow-scripts=noesora` approves only this package's install hook where npm uses install-script review. Do not use `--ignore-scripts`; it leaves the launcher without the native executable. Explicit `model install` is a separate user action that may download the pinned model. Local CLI, MCP, plugin and local inference flows do not require Cloud. The package also carries the Claude Code marketplace/plugin files and MCP setup guide.
 
 Derive package version and release tag from the final `package.json` manifest, never a branch snapshot or guessed version. Build against the exact full Engine commit in `.github/engine-revision`, never a moving branch. The installer verifies the downloaded binary's SHA-256 against the GitHub Release `SHA256SUMS` over HTTPS/TLS; trust includes GitHub/TLS and the checksum's origin and is not an independent signature. Do not advertise OS/architecture support until that target has its own build, install, checksum and runtime evidence. No release or package publication is claimed here.
 
 ## Local development
 
-[VERIFIED SOURCE] `Cargo.toml` uses sibling `../noesora-engine`. `.github/engine-revision` pins the locally committed Engine revision `71022345e3718b56e050edb12944e57bd260e9f0`. Local macOS arm64 verification passed 95 Engine tests and the real fixed-baseline correction/neutral compatibility driver. This is not GitHub CI or release approval. The paired release gate must check the exact CLI commit and this Engine pin on each advertised platform; never build a release from a moving branch.
+[VERIFIED SOURCE] `Cargo.toml` uses sibling `../noesora-engine`. `.github/engine-revision` contains the required full Engine commit; read it at the exact CLI commit instead of relying on a copied value. Earlier local macOS arm64 verification passed 95 Engine tests and the real fixed-baseline correction/neutral compatibility driver against an earlier pin. This is not GitHub CI or release approval, and it does not attest later pin changes. The paired release gate must check the exact CLI commit and the file's Engine pin on each advertised platform; never build a release from a moving branch.
 
 [VERIFIED baseline] Published R1 CLI commit `75fc796958e11419b976499649f9b35f06b56f59` passed its Linux/macOS paired checks against the earlier Engine pin. That result does not attest to this typed-error change; its focused verification is recorded separately in the PR. History import support does not establish native-agent control compatibility.
 

@@ -36,6 +36,7 @@ Memory-first offline CLI/MCP/TUI over one shared Rust Engine Store. Full product
 - cmd (proposed): `noesora cloud pull --org <id>` → validate/apply org-bound remote events; distinct from local `sync`.
 - files (proposed): tokens in OS secure storage; per-org links/checkpoint/outbox sidecars under shared Store; no second local database.
 - package (proposed): Node `>=18` npm installation acquires versioned native binary + SHA-256 manifest; launcher invokes installed binary with no runtime download. Version/tag derive from final manifest; builds consume full immutable Engine pin. No platform claim before per-target evidence.
+- plugin (proposed): npm package ships Claude Code marketplace `noesora-cli` + plugin `noesora`; plugin starts installed `noesora mcp` owner mode. Package/plugin versions match. ⊥ runtime download, Cloud requirement, managed-scope widening, approval authority. Managed read-only mode remains explicit non-default configuration.
 
 ## §V INVARIANTS
 V1: ∀ `--json` failure, incl clap parse → parseable `{ok:false,error}` on stdout & exit ≠ 0. Search Engine failures preserve `code: MODEL_UNAVAILABLE` or `SEARCH_FAILED` and exit 2; validation and healthy refusal remain distinct.

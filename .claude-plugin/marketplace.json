@@ -1,0 +1,15 @@
+{
+  "name": "noesora-cli",
+  "description": "Noesora local memory plugin",
+  "owner": {
+    "name": "Noesora",
+    "url": "https://github.com/Noesora"
+  },
+  "plugins": [
+    {
+      "name": "noesora",
+      "source": "./plugins/claude-code",
+      "description": "Owner-mode local Noesora memory through MCP: cited search, raw sessions, read-only SQL, and approved writes."
+    }
+  ]
+}
