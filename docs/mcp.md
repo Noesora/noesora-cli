@@ -46,7 +46,7 @@ noesora serve listening url=http://127.0.0.1:49321/mcp bearer_token=<64 lowercas
 
 The port above is an example. Use the exact printed URL. The token is random for each server run. It is not written to stdout or stored in a token file. HTTP clients must send it as `Authorization: Bearer <token>`. A missing or wrong token receives HTTP 401 before MCP dispatch.
 
-The listener accepts only loopback Host values. Browser Origin values must also be loopback. A missing Origin is allowed for command-line clients. Send SIGINT or SIGTERM to shut down the foreground server.
+The listener accepts only loopback Host values. Browser Origin values must also be loopback. A missing Origin is allowed for command-line clients. Request bodies larger than 4 MiB receive HTTP 413. Send SIGINT or SIGTERM to shut down the foreground server.
 
 ## Claude Code plugin
 

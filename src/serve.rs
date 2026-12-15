@@ -16,6 +16,8 @@ use rmcp::transport::streamable_http_server::{
 
 use crate::{config, mcp::Noesora, memory_policy::MemoryPolicy};
 
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Clone)]
 struct BearerToken(String);
 
@@ -51,6 +53,7 @@ async fn serve(store: Store, policy: MemoryPolicy, port: u16) -> Result<(), Stri
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
+        .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
         .with_allowed_hosts(["localhost", "127.0.0.1", "::1"])
         .with_allowed_origins([
             "http://localhost:*",
@@ -66,12 +69,13 @@ async fn serve(store: Store, policy: MemoryPolicy, port: u16) -> Result<(), Stri
         Arc::new(LocalSessionManager::default()),
         config,
     );
-    let router = Router::new()
-        .nest_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(
-            BearerToken(token.clone()),
-            authorize,
-        ));
+    let router =
+        Router::new()
+            .route_service("/mcp", service)
+            .layer(middleware::from_fn_with_state(
+                BearerToken(token.clone()),
+                authorize,
+            ));
 
     let url = format!("http://{address}/mcp");
     writeln!(

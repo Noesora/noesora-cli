@@ -483,6 +483,32 @@ fn owner_serve_requires_bearer_and_matches_stdio_evidence() {
 }
 
 #[test]
+fn serve_uses_exact_mcp_path_and_bounds_request_body() {
+    let world = World::new();
+    let server = world.serve(&[]);
+    let client = http_client();
+    let initialize = initialize_body();
+
+    for suffix in ["/", "/extra"] {
+        let url = format!("{}{suffix}", server.url);
+        let response = post(&client, &url, Some(&server.token), &initialize);
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    let oversized = vec![b' '; 4 * 1024 * 1024 + 1];
+    let response = client
+        .post(&server.url)
+        .bearer_auth(&server.token)
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(oversized)
+        .send()
+        .expect("send oversized HTTP MCP request");
+    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    server.finish();
+}
+
+#[test]
 fn managed_serve_preserves_read_only_memory_policy() {
     let world = World::new();
     let server = world.serve(&["--managed", "--project", "/projects/mcp"]);
