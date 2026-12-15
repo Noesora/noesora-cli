@@ -121,6 +121,25 @@ enum Command {
         )]
         all_projects: bool,
     },
+    /// Serve shared engine tools over loopback Streamable HTTP MCP.
+    Serve {
+        /// Loopback port; 0 lets the operating system assign one.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Restrict this MCP connection to an explicit read-only memory scope.
+        #[arg(long)]
+        managed: bool,
+        /// Exact persisted project identity exposed by this managed connection.
+        #[arg(long, requires = "managed", conflicts_with = "all_projects")]
+        project: Option<String>,
+        /// Explicitly expose read-only memory across all projects.
+        #[arg(
+            long = "all-projects",
+            requires = "managed",
+            conflicts_with = "project"
+        )]
+        all_projects: bool,
+    },
     /// Browse local memory with optional search-scope filters.
     Tui {
         /// Limit search to one exact project; session browsing remains global.
@@ -331,6 +350,15 @@ pub fn run() -> ExitCode {
             all_projects,
         } => match mcp_memory_policy(managed, project, all_projects) {
             Ok(policy) => mcp::run(policy),
+            Err(err) => fail(json, err),
+        },
+        Command::Serve {
+            port,
+            managed,
+            project,
+            all_projects,
+        } => match mcp_memory_policy(managed, project, all_projects) {
+            Ok(policy) => crate::serve::run(policy, port, json),
             Err(err) => fail(json, err),
         },
         Command::Tui {
@@ -666,7 +694,10 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             }
             Err(err) => fail(json_output, err),
         },
-        Command::Mcp { .. } | Command::Tui { .. } | Command::Cloud { .. } => {
+        Command::Mcp { .. }
+        | Command::Serve { .. }
+        | Command::Tui { .. }
+        | Command::Cloud { .. } => {
             unreachable!("handled before opening the store")
         }
     }
@@ -1056,7 +1087,7 @@ fn clap_error(err: clap::Error) -> ExitCode {
     ExitCode::from(code as u8)
 }
 
-fn fail(json_output: bool, err: impl std::fmt::Display) -> ExitCode {
+pub(crate) fn fail(json_output: bool, err: impl std::fmt::Display) -> ExitCode {
     if json_output {
         let payload = Fail {
             ok: false,

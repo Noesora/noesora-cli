@@ -119,7 +119,7 @@ The smoke driver accepts `node scripts/smoke.mjs [<binary>] [--model | --model-d
 
 ## MCP access
 
-`noesora mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note` and `handoff` writes, and raw-history `session_list` and `session_read`. MCP record writes do not ask Noesora for a second confirmation; approval by the host application is separate. An omitted project on an owner note or handoff defaults to `local`; an explicitly empty project is rejected.
+`noesora mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note` and `handoff` writes, and raw-history `session_list` and `session_read`. `noesora serve` exposes the same memory tools through a foreground loopback HTTP endpoint. MCP record writes do not ask Noesora for a second confirmation; approval by the host application is separate. An omitted project on an owner note or handoff defaults to `local`; an explicitly empty project is rejected.
 
 Managed MCP requires exactly one explicit scope:
 
@@ -139,7 +139,7 @@ claude plugin marketplace add "$(npm root -g)/noesora"
 claude plugin install noesora@noesora-cli
 ```
 
-For OMP, Codex, generic MCP JSON, read-only managed examples, a source-checkout path, and a one-session plugin command, see [Configure MCP access](docs/mcp.md). MCP use is local stdio. It does not require Cloud.
+For OMP, Codex, generic MCP JSON, read-only managed examples, a source-checkout path, HTTP serve behavior, and a one-session plugin command, see [Configure MCP access](docs/mcp.md). MCP use is local. It does not require Cloud.
 
 MCP search Engine failures set `isError: true` and preserve `ok: false`, `code`, and `error` in structured content. The codes are `MODEL_UNAVAILABLE` and `SEARCH_FAILED`. Healthy refusals remain successful tool results; argument, policy and worker-transport errors are not mislabeled as model failures.
 
