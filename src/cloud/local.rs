@@ -213,6 +213,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CloudError> {
         let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temporary, path)?;
         Ok::<(), std::io::Error>(())
     })();
@@ -225,9 +226,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CloudError> {
 }
 
 fn sync_directory(path: &Path) -> Result<(), CloudError> {
-    let directory = File::open(path)
-        .map_err(|_| CloudError::local_store("Could not sync Cloud sidecar directory."))?;
-    directory
-        .sync_all()
-        .map_err(|_| CloudError::local_store("Could not sync Cloud sidecar directory."))
+    #[cfg(windows)]
+    {
+        let is_dir = fs::metadata(path)
+            .map(|metadata| metadata.is_dir())
+            .map_err(|_| CloudError::local_store("Could not sync Cloud sidecar directory."))?;
+        if !is_dir {
+            return Err(CloudError::local_store(
+                "Could not sync Cloud sidecar directory.",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let directory = File::open(path)
+            .map_err(|_| CloudError::local_store("Could not sync Cloud sidecar directory."))?;
+        directory
+            .sync_all()
+            .map_err(|_| CloudError::local_store("Could not sync Cloud sidecar directory."))
+    }
 }
