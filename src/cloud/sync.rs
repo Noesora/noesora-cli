@@ -1,0 +1,588 @@
+//! One-way sync of local note/handoff records to the personal Cloud KB.
+//!
+//! The pinned Engine revision has no record revision history: its `records`
+//! table contains one current row for each canonical note or handoff, so no
+//! `record_current` filter applies. The full canonical record Markdown file,
+//! including front matter, is sent unchanged. The document ID is derived from
+//! the record ID, so re-running sync cannot create duplicate documents.
+
+use std::fs;
+use std::path::{Component, Path};
+use std::process::ExitCode;
+
+use noesora_engine::Store;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::api::{CloudApi, PutOutcome};
+use super::auth::CloudAccountV1;
+use super::{auth, CloudError, CloudOutput};
+
+const PAGE_SIZE: usize = 100;
+const MAX_TITLE_UTF16_UNITS: usize = 200;
+const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
+const DOCUMENT_ID_DOMAIN: &[u8] = b"noesora.cloud-kb.doc-id/v1\0";
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SyncSummary {
+    pub(crate) created: usize,
+    pub(crate) unchanged: usize,
+    pub(crate) failed: usize,
+    pub(crate) records: usize,
+    pub(crate) errors: Vec<SyncRecordError>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct SyncRecordError {
+    pub(crate) record_id: String,
+    pub(crate) doc_id: String,
+    pub(crate) code: String,
+    pub(crate) error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) http_status: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordRow {
+    id: String,
+    kind: String,
+    title: String,
+    path: String,
+    hash: String,
+}
+
+pub(crate) fn sync(store: &Store) -> Result<CloudOutput, CloudError> {
+    let (account, token) = auth::authenticated_token(store)?;
+    let summary = sync_with_token(store, &account, &token)?;
+    Ok(sync_output(summary))
+}
+
+pub(crate) fn sync_with_token(
+    store: &Store,
+    account: &CloudAccountV1,
+    token: &str,
+) -> Result<SyncSummary, CloudError> {
+    let api = CloudApi::new(&account.api_origin)?;
+    let records = enumerate_records(store)?;
+    let mut summary = SyncSummary {
+        created: 0,
+        unchanged: 0,
+        failed: 0,
+        records: records.len(),
+        errors: Vec::new(),
+    };
+    for record in records {
+        let doc_id = doc_id_for_record(&record.id);
+        match sync_record(store, &api, token, &record, &doc_id) {
+            Ok(PutOutcome::Created) => summary.created += 1,
+            Ok(PutOutcome::Unchanged) => summary.unchanged += 1,
+            Ok(PutOutcome::Conflict(error)) | Err(error) => {
+                summary.failed += 1;
+                summary.errors.push(SyncRecordError {
+                    record_id: record.id,
+                    doc_id,
+                    code: error.code,
+                    error: error.message,
+                    http_status: error.http_status,
+                });
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// Enumerate only current note and handoff records through the Engine query API.
+fn enumerate_records(store: &Store) -> Result<Vec<RecordRow>, CloudError> {
+    let mut records = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let sql = format!(
+            "SELECT id, kind, title, path, hash FROM records \
+             WHERE kind IN ('note', 'handoff') ORDER BY id LIMIT {PAGE_SIZE} OFFSET {offset}"
+        );
+        let page = store.query(&sql).map_err(|error| {
+            CloudError::new(
+                "CLOUD_LOCAL_STORE",
+                format!("Could not list local records: {error}"),
+            )
+        })?;
+        if page.columns != ["id", "kind", "title", "path", "hash"] {
+            return Err(CloudError::new(
+                "CLOUD_LOCAL_STORE",
+                "Local record listing returned unexpected columns.",
+            ));
+        }
+        let count = page.rows.len();
+        for row in page.rows {
+            if row.len() != 5 {
+                return Err(CloudError::new(
+                    "CLOUD_LOCAL_STORE",
+                    "Local record listing returned an unexpected row.",
+                ));
+            }
+            let [id, kind, title, path, hash] = <[String; 5]>::try_from(row).map_err(|_| {
+                CloudError::new(
+                    "CLOUD_LOCAL_STORE",
+                    "Local record listing returned an unexpected row.",
+                )
+            })?;
+            records.push(RecordRow {
+                id,
+                kind,
+                title,
+                path,
+                hash,
+            });
+        }
+        if count < PAGE_SIZE {
+            break;
+        }
+        offset += count;
+    }
+    Ok(records)
+}
+
+fn sync_record(
+    store: &Store,
+    api: &CloudApi,
+    token: &str,
+    record: &RecordRow,
+    doc_id: &str,
+) -> Result<PutOutcome, CloudError> {
+    if !matches!(record.kind.as_str(), "note" | "handoff") {
+        return Err(CloudError::new(
+            "UNSUPPORTED_RECORD_KIND",
+            "Only note and handoff records can sync to the Cloud KB.",
+        ));
+    }
+    let bytes = read_canonical_bytes(store, record)?;
+    let markdown = std::str::from_utf8(&bytes).map_err(|_| {
+        CloudError::new(
+            "INVALID_CLOUD_DOCUMENT",
+            "Canonical record Markdown is not valid UTF-8.",
+        )
+    })?;
+    validate_document(&record.title, markdown)?;
+    api.put_document(token, doc_id, &record.title, markdown)
+}
+
+fn read_canonical_bytes(store: &Store, record: &RecordRow) -> Result<Vec<u8>, CloudError> {
+    let relative = Path::new(&record.path);
+    let mut components = relative.components();
+    let first = match components.next() {
+        Some(Component::Normal(part)) if part == "records" => part,
+        _ => return Err(unsafe_record_path()),
+    };
+    if first.is_empty() {
+        return Err(unsafe_record_path());
+    }
+    let mut component_count = 1usize;
+    for component in components {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(unsafe_record_path());
+        }
+        component_count += 1;
+    }
+    if component_count < 2 {
+        return Err(unsafe_record_path());
+    }
+
+    let store_root = fs::canonicalize(store.root()).map_err(|_| {
+        CloudError::new(
+            "RECORD_READ_FAILED",
+            "The local store root could not be resolved for record reading.",
+        )
+    })?;
+    let canonical = fs::canonicalize(store_root.join(relative)).map_err(|_| {
+        CloudError::new(
+            "RECORD_READ_FAILED",
+            "The canonical record file is missing or cannot be resolved.",
+        )
+    })?;
+    if !canonical.starts_with(&store_root) {
+        return Err(unsafe_record_path());
+    }
+    let metadata = fs::metadata(&canonical).map_err(|_| {
+        CloudError::new(
+            "RECORD_READ_FAILED",
+            "The canonical record file cannot be read.",
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(CloudError::new(
+            "RECORD_READ_FAILED",
+            "The canonical record path is not a regular file.",
+        ));
+    }
+    let bytes = fs::read(&canonical).map_err(|_| {
+        CloudError::new(
+            "RECORD_READ_FAILED",
+            "The canonical record file cannot be read.",
+        )
+    })?;
+    let actual = format!("{:x}", Sha256::digest(&bytes));
+    let expected = record
+        .hash
+        .strip_prefix("sha256:")
+        .unwrap_or(&record.hash)
+        .to_ascii_lowercase();
+    if actual != expected {
+        return Err(CloudError::new(
+            "RECORD_HASH_MISMATCH",
+            "Canonical record bytes do not match the indexed record hash; nothing was uploaded.",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn validate_document(title: &str, markdown: &str) -> Result<(), CloudError> {
+    if title.trim().is_empty()
+        || title.encode_utf16().count() > MAX_TITLE_UTF16_UNITS
+        || title.contains('\0')
+    {
+        return Err(CloudError::new(
+            "INVALID_CLOUD_DOCUMENT",
+            "Cloud KB titles must be non-empty, at most 200 characters, and contain no NUL.",
+        ));
+    }
+    if markdown.is_empty() || markdown.len() > MAX_MARKDOWN_BYTES || markdown.contains('\0') {
+        return Err(CloudError::new(
+            "INVALID_CLOUD_DOCUMENT",
+            "Cloud KB Markdown must be non-empty, at most 256 KiB, and contain no NUL.",
+        ));
+    }
+    Ok(())
+}
+
+/// Stable Cloud KB document ID derived from the local record ID.
+pub(crate) fn doc_id_for_record(record_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(DOCUMENT_ID_DOMAIN);
+    hasher.update(record_id.as_bytes());
+    let mut bytes: [u8; 32] = hasher.finalize().into();
+    // Custom name-based UUID-like value: version 8 and RFC 4122 variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "doc_{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+pub(crate) fn summary_text(summary: &SyncSummary) -> String {
+    format!(
+        "Cloud KB sync: {} records, {} created, {} unchanged, {} failed.",
+        summary.records, summary.created, summary.unchanged, summary.failed
+    )
+}
+
+pub(crate) fn diagnostics(summary: &SyncSummary) -> Vec<String> {
+    summary
+        .errors
+        .iter()
+        .map(|error| {
+            let status = error
+                .http_status
+                .map(|status| format!(" [HTTP {status}]"))
+                .unwrap_or_default();
+            format!(
+                "{} ({}) failed: {}: {}{}",
+                error.record_id, error.doc_id, error.code, error.error, status
+            )
+        })
+        .collect()
+}
+
+fn unsafe_record_path() -> CloudError {
+    CloudError::new(
+        "UNSAFE_RECORD_PATH",
+        "A local record path is not a safe store-relative records path; it was not uploaded.",
+    )
+}
+
+fn sync_output(summary: SyncSummary) -> CloudOutput {
+    let failed = summary.failed > 0;
+    let text = summary_text(&summary);
+    let diagnostics = diagnostics(&summary);
+    let mut payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("ok".to_owned(), Value::Bool(!failed));
+        object.insert("command".to_owned(), Value::String("cloud sync".to_owned()));
+        if failed {
+            object.insert(
+                "error".to_owned(),
+                Value::String(format!(
+                    "{} record(s) failed to sync to the Cloud KB.",
+                    summary.failed
+                )),
+            );
+            object.insert(
+                "code".to_owned(),
+                Value::String("CLOUD_SYNC_INCOMPLETE".to_owned()),
+            );
+        }
+    }
+    CloudOutput {
+        payload,
+        text,
+        exit: if failed {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        },
+        diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::auth::test_account;
+    use crate::cloud::test_support::{TempStore, TestReply, TestServer};
+    use noesora_engine::RecordInput;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::process::ExitCode;
+
+    fn note(store: &Store, title: &str, body: &str, kind: &str) -> noesora_engine::WrittenRecord {
+        store
+            .write_record(&RecordInput {
+                title: title.to_owned(),
+                body: body.to_owned(),
+                kind: kind.to_owned(),
+                status: "open".to_owned(),
+                project: "local".to_owned(),
+                files: Vec::new(),
+            })
+            .expect("write fixture record")
+    }
+
+    fn doc_response() -> TestReply {
+        TestReply::status_json(201, json!({}))
+    }
+
+    fn conflict_response() -> TestReply {
+        TestReply::status_json(
+            409,
+            json!({
+                "schema": "noesora.error/v1",
+                "code": "DOCUMENT_REVISION_MISMATCH",
+                "message": "The document already exists with different content.",
+            }),
+        )
+    }
+
+    #[test]
+    fn sync_reports_created_unchanged_and_conflict_then_continues() {
+        let temp = TempStore::new();
+        let inputs = [
+            ("Alpha note", "Alpha body", "note"),
+            ("Beta handoff", "Beta body", "handoff"),
+            ("Gamma note", "Gamma body", "note"),
+        ];
+        let mut by_id: BTreeMap<String, (String, noesora_engine::WrittenRecord)> = BTreeMap::new();
+        for (title, body, kind) in inputs {
+            let write = note(&temp.store, title, body, kind);
+            by_id.insert(write.id.clone(), (title.to_owned(), write));
+        }
+        let mut ids: Vec<String> = by_id.keys().cloned().collect();
+        ids.sort();
+        let server = TestServer::start(vec![
+            doc_response(),
+            TestReply::status_json(200, json!({})),
+            conflict_response(),
+        ]);
+        let account = test_account(&server.origin);
+        let summary = sync_with_token(&temp.store, &account, "fixture-access-token")
+            .expect("complete sync with one conflict");
+        assert_eq!(summary.records, 3);
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.unchanged, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.errors.len(), 1);
+        assert_eq!(summary.errors[0].record_id, ids[2]);
+        assert_eq!(summary.errors[0].doc_id, doc_id_for_record(&ids[2]));
+        assert_eq!(summary.errors[0].code, "DOCUMENT_REVISION_MISMATCH");
+        assert_eq!(summary.errors[0].http_status, Some(409));
+
+        let output = sync_output(summary);
+        assert_eq!(output.payload["ok"], false);
+        assert_eq!(output.payload["command"], "cloud sync");
+        assert_eq!(output.payload["created"], 1);
+        assert_eq!(output.payload["unchanged"], 1);
+        assert_eq!(output.payload["failed"], 1);
+        assert_eq!(output.payload["records"], 3);
+        assert!(output.payload["error"].is_string());
+        assert_eq!(output.payload["code"], "CLOUD_SYNC_INCOMPLETE");
+        assert_eq!(output.diagnostics.len(), 1);
+        assert_eq!(output.exit, ExitCode::from(2));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(request.method, "PUT");
+            assert_eq!(
+                request.path,
+                format!("/v1/me/kb/documents/{}", doc_id_for_record(&ids[index]))
+            );
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some("Bearer fixture-access-token")
+            );
+            assert!(request
+                .headers
+                .get("content-type")
+                .is_some_and(|value| value.starts_with("application/json")));
+            let body: Value = serde_json::from_slice(&request.body).expect("PUT body JSON");
+            let object = body.as_object().expect("PUT object");
+            assert_eq!(object.len(), 3);
+            assert_eq!(body["schema"], "noesora.cloud-kb.document-write/v1");
+            let (title, write) = by_id.get(&ids[index]).expect("write by id");
+            assert_eq!(body["title"], title.as_str());
+            let expected_markdown = fs::read_to_string(&write.path).expect("canonical markdown");
+            assert_eq!(body["markdown"], expected_markdown);
+            assert!(expected_markdown.starts_with("---\n"));
+        }
+    }
+
+    #[test]
+    fn sync_is_idempotent_with_stable_doc_id_and_exact_request_shape() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Repeatable note", "Repeatable body", "note");
+        let server = TestServer::start(vec![
+            TestReply::status_json(201, json!({})),
+            TestReply::status_json(200, json!({})),
+        ]);
+        let account = test_account(&server.origin);
+        let first =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("first sync");
+        assert_eq!(first.created, 1);
+        assert_eq!(first.unchanged, 0);
+        assert_eq!(first.records, 1);
+        let second =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("second sync");
+        assert_eq!(second.created, 0);
+        assert_eq!(second.unchanged, 1);
+        assert_eq!(second.failed, 0);
+        assert_eq!(second.records, 1);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, requests[1].path);
+        assert_eq!(
+            requests[0].path,
+            format!("/v1/me/kb/documents/{}", doc_id_for_record(&written.id))
+        );
+        assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[test]
+    fn document_ids_are_stable_uuid_like_and_domain_separated() {
+        let first = doc_id_for_record("nte_fixture");
+        assert_eq!(first, doc_id_for_record("nte_fixture"));
+        assert_eq!(first, "doc_a152c8a2-a537-8656-b8d2-e292a664d990");
+        assert_eq!(
+            doc_id_for_record("nte_alpha"),
+            "doc_09d92e0f-768e-8508-9855-8aa81f036da3"
+        );
+        assert_ne!(first, doc_id_for_record("nte_alpha"));
+        assert!(super::super::api::is_doc_id(&first));
+        let uuid = first.strip_prefix("doc_").unwrap();
+        assert_eq!(uuid.as_bytes()[14], b'8');
+        assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+    }
+
+    #[test]
+    fn unsafe_paths_missing_files_hash_mismatch_and_invalid_documents_never_upload() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Safe note", "Safe body", "note");
+        let relative = written
+            .path
+            .strip_prefix(temp.store.root())
+            .expect("record path is under store root")
+            .to_string_lossy()
+            .into_owned();
+        let good_row = RecordRow {
+            id: written.id.clone(),
+            kind: "note".to_owned(),
+            title: "Safe note".to_owned(),
+            path: relative.clone(),
+            hash: format!("{:x}", Sha256::digest(fs::read(&written.path).unwrap())),
+        };
+        let server = TestServer::start(vec![TestReply::status_json(201, json!({}))]);
+        let api = CloudApi::new(&server.origin).expect("fixture API client");
+        let doc_id = doc_id_for_record(&written.id);
+
+        let mut row = good_row.clone();
+        row.hash = "0".repeat(64);
+        let error = sync_record(&temp.store, &api, "token", &row, &doc_id)
+            .expect_err("hash mismatch is rejected");
+        assert_eq!(error.code, "RECORD_HASH_MISMATCH");
+
+        for path in [
+            "../escape.md",
+            "/etc/passwd",
+            "records/../escape.md",
+            "other/notes/a.md",
+        ] {
+            let mut row = good_row.clone();
+            row.path = path.to_owned();
+            let error = sync_record(&temp.store, &api, "token", &row, &doc_id)
+                .expect_err("unsafe path is rejected");
+            assert_eq!(error.code, "UNSAFE_RECORD_PATH", "path {path}");
+        }
+        let mut row = good_row.clone();
+        row.path = "records/notes/missing.md".to_owned();
+        let error = sync_record(&temp.store, &api, "token", &row, &doc_id)
+            .expect_err("missing file is rejected");
+        assert_eq!(error.code, "RECORD_READ_FAILED");
+
+        let mut row = good_row.clone();
+        row.kind = "session".to_owned();
+        let error = sync_record(&temp.store, &api, "token", &row, &doc_id)
+            .expect_err("non record kind is rejected");
+        assert_eq!(error.code, "UNSUPPORTED_RECORD_KIND");
+
+        let mut row = good_row.clone();
+        row.title = "x".repeat(201);
+        let error = sync_record(&temp.store, &api, "token", &row, &doc_id)
+            .expect_err("oversized title is rejected");
+        assert_eq!(error.code, "INVALID_CLOUD_DOCUMENT");
+
+        assert!(
+            server.finish().is_empty(),
+            "rejected records must not upload"
+        );
+    }
+
+    #[test]
+    fn sync_paginates_all_records_in_pages_of_100() {
+        let temp = TempStore::new();
+        for index in 0..101 {
+            note(
+                &temp.store,
+                &format!("Paged note {index:03}"),
+                &format!("Unique body {index:03}"),
+                "note",
+            );
+        }
+        let server = TestServer::start(
+            (0..101)
+                .map(|_| TestReply::status_json(201, json!({})))
+                .collect(),
+        );
+        let account = test_account(&server.origin);
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("sync all pages");
+        assert_eq!(summary.records, 101);
+        assert_eq!(summary.created, 101);
+        assert_eq!(summary.failed, 0);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 101);
+        let paths: BTreeSet<&str> = requests
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect();
+        assert_eq!(paths.len(), 101);
+    }
+}

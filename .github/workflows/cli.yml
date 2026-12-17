@@ -20,7 +20,7 @@ jobs:
         with:
           node-version: '22'
       - name: Format public source
-        run: rustfmt --edition 2021 --check src/main.rs tests/cli.rs tests/mcp.rs
+        run: rustfmt --edition 2021 --check src/main.rs src/cloud/mod.rs src/cloud/api.rs src/cloud/auth.rs src/cloud/local.rs src/cloud/mcp.rs src/cloud/sync.rs tests/cli.rs tests/cloud.rs tests/mcp.rs
       - name: Check smoke-driver syntax
         run: node --check scripts/smoke.mjs
       - name: Explain private integration gate

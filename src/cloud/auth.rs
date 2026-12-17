@@ -1,0 +1,1543 @@
+//! Device authorization, keyring credential binding, refresh, and logout.
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use keyring::{Entry, Error as KeyringError};
+use noesora_engine::Store;
+use reqwest::blocking::{Client, Response};
+use reqwest::header::ACCEPT;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use super::api::{self, AuthMetadata, CloudApi};
+use super::local;
+use super::{CloudError, CloudOutput, API_ORIGIN_ENV, DEFAULT_API_ORIGIN};
+
+const KEYRING_SERVICE: &str = "noesora-cli-cloud";
+pub(crate) const ACCOUNT_SCHEMA: &str = "noesora.cloud-account/v1";
+pub(crate) const CREDENTIAL_SCHEMA: &str = "noesora.cloud-credential/v1";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+const REFRESH_GRANT: &str = "refresh_token";
+const REFRESH_SKEW_SECONDS: u64 = 60;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CloudAccountV1 {
+    pub(crate) schema: String,
+    pub(crate) api_origin: String,
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredTokensV1 {
+    pub(crate) schema: String,
+    pub(crate) api_origin: String,
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+    pub(crate) access_token: String,
+    pub(crate) refresh_token: Option<String>,
+    pub(crate) access_expires_at: u64,
+    pub(crate) refresh_expires_at: Option<u64>,
+    pub(crate) token_type: String,
+}
+
+pub(crate) trait CredentialStore: Send + Sync {
+    fn load(&self, api_origin: &str) -> Result<Option<StoredTokensV1>, CloudError>;
+    fn save(&self, api_origin: &str, tokens: &StoredTokensV1) -> Result<(), CloudError>;
+    fn remove(&self, api_origin: &str) -> Result<(), CloudError>;
+}
+
+pub(crate) struct OsCredentialStore;
+
+impl CredentialStore for OsCredentialStore {
+    fn load(&self, api_origin: &str) -> Result<Option<StoredTokensV1>, CloudError> {
+        let entry = keyring_entry(api_origin)?;
+        let secret = match entry.get_password() {
+            Ok(secret) => secret,
+            Err(KeyringError::NoEntry) => return Ok(None),
+            Err(_) => return Err(secure_storage_error()),
+        };
+        let tokens: StoredTokensV1 = serde_json::from_str(&secret).map_err(|_| {
+            CloudError::new(
+                "CLOUD_CREDENTIAL_INVALID",
+                "The OS keyring contains an invalid Cloud credential.",
+            )
+        })?;
+        validate_stored_tokens(&tokens)?;
+        if tokens.api_origin != api_origin {
+            return Err(CloudError::new(
+                "CLOUD_CREDENTIAL_MISMATCH",
+                "The OS keyring credential belongs to a different Cloud origin.",
+            ));
+        }
+        Ok(Some(tokens))
+    }
+
+    fn save(&self, api_origin: &str, tokens: &StoredTokensV1) -> Result<(), CloudError> {
+        validate_stored_tokens(tokens)?;
+        let value = serde_json::to_string(tokens).map_err(|_| {
+            CloudError::new(
+                "CLOUD_SECURE_STORAGE_UNAVAILABLE",
+                "Could not encode the Cloud credential for OS keyring storage.",
+            )
+        })?;
+        keyring_entry(api_origin)?
+            .set_password(&value)
+            .map_err(|_| secure_storage_error())
+    }
+
+    fn remove(&self, api_origin: &str) -> Result<(), CloudError> {
+        match keyring_entry(api_origin)?.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(_) => Err(secure_storage_error()),
+        }
+    }
+}
+
+fn keyring_entry(api_origin: &str) -> Result<Entry, CloudError> {
+    let username = local::hash_name(api_origin.as_bytes());
+    Entry::new(KEYRING_SERVICE, &username).map_err(|_| secure_storage_error())
+}
+
+fn secure_storage_error() -> CloudError {
+    CloudError::new(
+        "CLOUD_SECURE_STORAGE_UNAVAILABLE",
+        "The operating system keyring is unavailable. No credential was written to a file or environment variable.",
+    )
+}
+
+fn validate_stored_tokens(tokens: &StoredTokensV1) -> Result<(), CloudError> {
+    if tokens.schema != CREDENTIAL_SCHEMA
+        || tokens.api_origin.is_empty()
+        || tokens.issuer.is_empty()
+        || tokens.client_id.is_empty()
+        || tokens.access_token.is_empty()
+        || tokens.token_type != "Bearer"
+    {
+        return Err(CloudError::new(
+            "CLOUD_CREDENTIAL_INVALID",
+            "The OS keyring Cloud credential is invalid.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_binding(account: &CloudAccountV1, tokens: &StoredTokensV1) -> Result<(), CloudError> {
+    if tokens.api_origin != account.api_origin
+        || tokens.issuer != account.issuer
+        || tokens.client_id != account.client_id
+    {
+        return Err(CloudError::new(
+            "CLOUD_CREDENTIAL_MISMATCH",
+            "The OS keyring Cloud credential does not match the stored account metadata.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn load_account(store: &Store) -> Result<Option<CloudAccountV1>, CloudError> {
+    let Some(bytes) = local::read_account_bytes(store)? else {
+        return Ok(None);
+    };
+    let account: CloudAccountV1 = serde_json::from_slice(&bytes).map_err(|_| {
+        CloudError::new(
+            "CLOUD_ACCOUNT_INVALID",
+            "Cloud account metadata is malformed.",
+        )
+    })?;
+    validate_account(&account)?;
+    Ok(Some(account))
+}
+
+fn validate_account(account: &CloudAccountV1) -> Result<(), CloudError> {
+    let origin = api::parse_origin(&account.api_origin).map_err(|_| {
+        CloudError::new(
+            "CLOUD_ACCOUNT_INVALID",
+            "Cloud account metadata has an invalid API origin.",
+        )
+    })?;
+    if account.schema != ACCOUNT_SCHEMA
+        || origin.as_str().trim_end_matches('/') != account.api_origin
+        || parse_issuer(&account.issuer).is_err()
+        || account.client_id.trim().is_empty()
+    {
+        return Err(CloudError::new(
+            "CLOUD_ACCOUNT_INVALID",
+            "Cloud account metadata does not match the supported account schema.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn save_account(store: &Store, account: &CloudAccountV1) -> Result<(), CloudError> {
+    let bytes = serde_json::to_vec(account).map_err(|_| {
+        CloudError::new("CLOUD_LOCAL_IO", "Could not encode Cloud account metadata.")
+    })?;
+    local::write_account_bytes(store, &bytes)
+}
+
+fn selected_origin(api_origin: Option<&str>) -> String {
+    api_origin
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var(API_ORIGIN_ENV)
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_API_ORIGIN.to_owned())
+}
+
+pub(crate) fn connect(store: &Store, api_origin: Option<&str>) -> Result<CloudOutput, CloudError> {
+    let origin = selected_origin(api_origin);
+    connect_with(
+        store,
+        &origin,
+        &OsCredentialStore,
+        std::thread::sleep,
+        Instant::now,
+    )
+}
+
+fn connect_with<S, N>(
+    store: &Store,
+    origin: &str,
+    credentials: &dyn CredentialStore,
+    mut sleep: S,
+    mut now: N,
+) -> Result<CloudOutput, CloudError>
+where
+    S: FnMut(Duration),
+    N: FnMut() -> Instant,
+{
+    let api = CloudApi::new(origin)?;
+    let api_origin = api.origin().to_owned();
+    if let Some(account) = load_account(store)? {
+        if account.api_origin != api_origin {
+            return Err(CloudError::new(
+                "CLOUD_ORIGIN_MISMATCH",
+                "Log out of the stored Cloud origin before switching Cloud origins.",
+            ));
+        }
+        if credentials.load(&api_origin)?.is_some() {
+            return Err(CloudError::new(
+                "CLOUD_ALREADY_CONNECTED",
+                "Cloud is already connected. Run `noesora cloud sync` to update, or `noesora cloud logout` first.",
+            ));
+        }
+    }
+    let metadata = api.get_auth_metadata()?;
+    let account = CloudAccountV1 {
+        schema: ACCOUNT_SCHEMA.to_owned(),
+        api_origin: api_origin.clone(),
+        issuer: metadata.issuer.clone(),
+        client_id: metadata.client_id.clone(),
+    };
+    validate_account(&account)?;
+    let oauth = discover_oauth(&metadata.issuer)?;
+    let device = request_device_authorization(&oauth, &metadata, &api_origin)?;
+    eprintln!(
+        "{}",
+        crate::cli::clean_terminal(&device_instructions(&device))
+    );
+    let token = poll_device_tokens(&oauth, &metadata.client_id, &device, &mut sleep, &mut now)?;
+    let stored = stored_tokens(&api_origin, &metadata.issuer, &metadata.client_id, token)?;
+    save_account(store, &account)?;
+    if let Err(error) = credentials.save(&api_origin, &stored) {
+        let _ = local::remove_account(store);
+        return Err(error);
+    }
+    let summary = match super::sync::sync_with_token(store, &account, &stored.access_token) {
+        Ok(summary) => summary,
+        Err(error) => {
+            return Err(CloudError::new(
+                error.code,
+                format!(
+                    "Cloud connected, but the initial sync could not start: {}",
+                    error.message
+                ),
+            ))
+        }
+    };
+    let failed = summary.failed > 0;
+    let sync_value = serde_json::to_value(&summary).map_err(|_| {
+        CloudError::new("CLOUD_LOCAL_IO", "Could not encode the Cloud sync summary.")
+    })?;
+    let mut payload = json!({
+        "connected": true,
+        "api_origin": api_origin,
+        "issuer": account.issuer,
+        "client_id": account.client_id,
+        "sync": sync_value,
+        "mcp": {"command": "noesora", "args": ["cloud", "mcp"]},
+    });
+    if failed {
+        payload["error"] = json!(format!(
+            "Cloud connected, but {} record(s) failed to sync.",
+            summary.failed
+        ));
+        payload["code"] = json!("CLOUD_SYNC_INCOMPLETE");
+    }
+    let mut text = format!(
+        "Connected to Noesora Cloud at {}.\n{}",
+        api_origin,
+        super::sync::summary_text(&summary)
+    );
+    text.push_str(
+        "\nCloud MCP (read-only, stdio) host config:\n{\"mcpServers\":{\"noesora-cloud\":{\"command\":\"noesora\",\"args\":[\"cloud\",\"mcp\"]}}}",
+    );
+    let mut output = CloudOutput::success("cloud connect", payload, text);
+    if failed {
+        output.payload["ok"] = json!(false);
+        output.exit = ExitCode::from(2);
+    }
+    output.diagnostics = super::sync::diagnostics(&summary);
+    Ok(output)
+}
+
+pub(crate) fn status(store: &Store) -> Result<CloudOutput, CloudError> {
+    status_with(store, &OsCredentialStore)
+}
+
+fn status_with(
+    store: &Store,
+    credentials: &dyn CredentialStore,
+) -> Result<CloudOutput, CloudError> {
+    let Some(account) = load_account(store)? else {
+        return Ok(CloudOutput::success(
+            "cloud status",
+            json!({
+                "connected": false,
+                "api_origin": null,
+                "issuer": null,
+                "client_id": null,
+            }),
+            "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.",
+        ));
+    };
+    let tokens = credentials.load(&account.api_origin)?;
+    let connected = match &tokens {
+        Some(tokens) => {
+            validate_binding(&account, tokens)?;
+            true
+        }
+        None => false,
+    };
+    let text = if connected {
+        format!(
+            "Cloud: connected to {}.\nIssuer: {}\nClient: {}",
+            account.api_origin, account.issuer, account.client_id
+        )
+    } else {
+        "Cloud: not connected. Run `noesora cloud connect` to sign in and sync this knowledge base."
+            .to_owned()
+    };
+    Ok(CloudOutput::success(
+        "cloud status",
+        json!({
+            "connected": connected,
+            "api_origin": account.api_origin,
+            "issuer": account.issuer,
+            "client_id": account.client_id,
+        }),
+        text,
+    ))
+}
+
+pub(crate) fn logout(store: &Store) -> Result<CloudOutput, CloudError> {
+    logout_with(store, &OsCredentialStore, true)
+}
+
+fn logout_with(
+    store: &Store,
+    credentials: &dyn CredentialStore,
+    attempt_revocation: bool,
+) -> Result<CloudOutput, CloudError> {
+    let Some(account) = load_account(store)? else {
+        return Ok(CloudOutput::success(
+            "cloud logout",
+            json!({"connected": false, "remote_revocation": "not_attempted"}),
+            "Cloud: not connected.",
+        ));
+    };
+    // A corrupted credential must not prevent logout from removing it.
+    let tokens = credentials.load(&account.api_origin).ok().flatten();
+    let mut remote_revocation = "not_attempted";
+    if attempt_revocation {
+        if let Some(tokens) = &tokens {
+            if validate_binding(&account, tokens).is_ok() {
+                remote_revocation = match discover_oauth(&account.issuer) {
+                    Ok(oauth) => match oauth.revocation_endpoint.as_deref() {
+                        Some(endpoint) => {
+                            let mut all_ok = true;
+                            if let Some(refresh) = tokens.refresh_token.as_deref() {
+                                all_ok &= revoke_token(
+                                    endpoint,
+                                    &account.client_id,
+                                    refresh,
+                                    "refresh_token",
+                                )
+                                .is_ok();
+                            }
+                            all_ok &= revoke_token(
+                                endpoint,
+                                &account.client_id,
+                                &tokens.access_token,
+                                "access_token",
+                            )
+                            .is_ok();
+                            if all_ok {
+                                "requested"
+                            } else {
+                                "failed"
+                            }
+                        }
+                        None => "unsupported",
+                    },
+                    Err(_) => "unavailable",
+                };
+            }
+        }
+    }
+    credentials.remove(&account.api_origin)?;
+    local::remove_account(store)?;
+    Ok(CloudOutput::success(
+        "cloud logout",
+        json!({
+            "connected": false,
+            "remote_revocation": remote_revocation,
+            "local_records_retained": true,
+        }),
+        "Cloud credential and account metadata removed. Local records were not changed.",
+    ))
+}
+
+pub(crate) fn authenticated_token(store: &Store) -> Result<(CloudAccountV1, String), CloudError> {
+    let account = load_account(store)?.ok_or_else(login_required)?;
+    let token = access_token_for(&OsCredentialStore, &account)?;
+    Ok((account, token))
+}
+
+pub(crate) fn access_token_for(
+    credentials: &dyn CredentialStore,
+    account: &CloudAccountV1,
+) -> Result<String, CloudError> {
+    let tokens = credentials
+        .load(&account.api_origin)?
+        .ok_or_else(login_required)?;
+    let tokens = refresh_if_needed(credentials, account, tokens)?;
+    Ok(tokens.access_token)
+}
+
+fn login_required() -> CloudError {
+    CloudError::new(
+        "CLOUD_LOGIN_REQUIRED",
+        "Cloud is not connected. Run `noesora cloud connect` first.",
+    )
+}
+
+fn refresh_if_needed(
+    credentials: &dyn CredentialStore,
+    account: &CloudAccountV1,
+    tokens: StoredTokensV1,
+) -> Result<StoredTokensV1, CloudError> {
+    validate_binding(account, &tokens)?;
+    let now = unix_now();
+    if tokens.access_expires_at > now.saturating_add(REFRESH_SKEW_SECONDS) {
+        return Ok(tokens);
+    }
+    let refresh = tokens
+        .refresh_token
+        .as_deref()
+        .filter(|refresh| !refresh.is_empty())
+        .ok_or_else(|| {
+            CloudError::new(
+                "CLOUD_TOKEN_EXPIRED",
+                "Cloud access expired and no refresh token is stored. Run `noesora cloud connect` again.",
+            )
+        })?;
+    if tokens
+        .refresh_expires_at
+        .is_some_and(|expires| expires <= now)
+    {
+        return Err(CloudError::new(
+            "CLOUD_TOKEN_EXPIRED",
+            "Cloud refresh expired. Run `noesora cloud connect` again.",
+        ));
+    }
+    let oauth = discover_oauth(&account.issuer)?;
+    let refreshed = request_refresh_token(&oauth, &account.client_id, refresh)?;
+    let old_refresh = tokens.refresh_token.clone();
+    let old_refresh_expiry = tokens.refresh_expires_at;
+    let mut updated = stored_tokens(
+        &account.api_origin,
+        &account.issuer,
+        &account.client_id,
+        refreshed,
+    )?;
+    if updated.refresh_token.is_none() {
+        updated.refresh_token = old_refresh;
+    }
+    if updated.refresh_expires_at.is_none() {
+        updated.refresh_expires_at = old_refresh_expiry;
+    }
+    validate_binding(account, &updated)?;
+    credentials.save(&account.api_origin, &updated)?;
+    Ok(updated)
+}
+
+#[derive(Clone)]
+struct OAuthMetadata {
+    device_authorization_endpoint: String,
+    token_endpoint: String,
+    revocation_endpoint: Option<String>,
+}
+
+struct DeviceAuthorization {
+    // Process memory only. Never serialized, printed, or included in diagnostics.
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    expires_in: u64,
+    interval: u64,
+}
+
+struct TokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+    expires_in: u64,
+    refresh_expires_in: Option<u64>,
+    token_type: String,
+}
+
+fn stored_tokens(
+    api_origin: &str,
+    issuer: &str,
+    client_id: &str,
+    response: TokenResponse,
+) -> Result<StoredTokensV1, CloudError> {
+    if !response.token_type.eq_ignore_ascii_case("bearer")
+        || response.access_token.is_empty()
+        || response.expires_in == 0
+    {
+        return Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth token response did not contain a usable bearer token.",
+        ));
+    }
+    let now = unix_now();
+    Ok(StoredTokensV1 {
+        schema: CREDENTIAL_SCHEMA.to_owned(),
+        api_origin: api_origin.to_owned(),
+        issuer: issuer.to_owned(),
+        client_id: client_id.to_owned(),
+        access_token: response.access_token,
+        refresh_token: response.refresh_token,
+        access_expires_at: now.saturating_add(response.expires_in),
+        refresh_expires_at: response
+            .refresh_expires_in
+            .map(|seconds| now.saturating_add(seconds)),
+        token_type: "Bearer".to_owned(),
+    })
+}
+
+fn discover_oauth(issuer: &str) -> Result<OAuthMetadata, CloudError> {
+    let issuer_url = parse_issuer(issuer)?;
+    let discovery = discovery_url(&issuer_url);
+    let response = oauth_http_client()?
+        .get(discovery)
+        .header(ACCEPT, "application/json")
+        .send()
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "OAuth discovery metadata could not be reached.",
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(CloudError::new(
+            "OAUTH_METADATA_UNAVAILABLE",
+            "OAuth discovery metadata request failed.",
+        ));
+    }
+    let value: Value = response.json().map_err(|_| {
+        CloudError::new("CLOUD_INTEGRITY", "OAuth discovery metadata was malformed.")
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth discovery metadata is not an object.",
+        )
+    })?;
+    let issuer_value = string_field(object, "issuer", "OAuth discovery")?;
+    let device_endpoint = string_field(object, "device_authorization_endpoint", "OAuth discovery")?;
+    let token_endpoint = string_field(object, "token_endpoint", "OAuth discovery")?;
+    let grants = object
+        .get("grant_types_supported")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            CloudError::new(
+                "OAUTH_DEVICE_GRANT_UNSUPPORTED",
+                "OAuth discovery metadata does not advertise supported grant types.",
+            )
+        })?;
+    if issuer_value != issuer
+        || !grants
+            .iter()
+            .any(|grant| grant.as_str() == Some(DEVICE_GRANT))
+    {
+        return Err(CloudError::new(
+            "OAUTH_DEVICE_GRANT_UNSUPPORTED",
+            "OAuth issuer or device grant metadata did not match.",
+        ));
+    }
+    if !api::endpoint_is_secure(&device_endpoint) || !api::endpoint_is_secure(&token_endpoint) {
+        return Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth metadata contained a non-TLS or non-loopback endpoint.",
+        ));
+    }
+    let revocation_endpoint = object
+        .get("revocation_endpoint")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if revocation_endpoint
+        .as_deref()
+        .is_some_and(|endpoint| !api::endpoint_is_secure(endpoint))
+    {
+        return Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth metadata contained an insecure revocation endpoint.",
+        ));
+    }
+    Ok(OAuthMetadata {
+        device_authorization_endpoint: device_endpoint,
+        token_endpoint,
+        revocation_endpoint,
+    })
+}
+
+fn discovery_url(issuer: &Url) -> Url {
+    let mut url = issuer.clone();
+    let path = issuer.path().trim_end_matches('/');
+    url.set_path(&format!("{path}/.well-known/openid-configuration"));
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+fn parse_issuer(value: &str) -> Result<Url, CloudError> {
+    let url = Url::parse(value)
+        .map_err(|_| CloudError::new("CLOUD_INTEGRITY", "OAuth issuer is malformed."))?;
+    let loopback = url
+        .host_str()
+        .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]"));
+    if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth issuer must be a secure absolute URI.",
+        ));
+    }
+    Ok(url)
+}
+
+fn request_device_authorization(
+    oauth: &OAuthMetadata,
+    metadata: &AuthMetadata,
+    resource: &str,
+) -> Result<DeviceAuthorization, CloudError> {
+    let mut scopes = metadata.required_scopes.clone();
+    if !scopes.iter().any(|scope| scope == "offline_access") {
+        scopes.push("offline_access".to_owned());
+    }
+    let scope = scopes.join(" ");
+    let response = oauth_http_client()?
+        .post(&oauth.device_authorization_endpoint)
+        .header(ACCEPT, "application/json")
+        .form(&[
+            ("client_id", metadata.client_id.as_str()),
+            ("scope", scope.as_str()),
+            ("resource", resource),
+        ])
+        .send()
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "OAuth device authorization endpoint could not be reached.",
+            )
+        })?;
+    if !response.status().is_success() {
+        return Err(oauth_response_error(response));
+    }
+    let value: Value = response.json().map_err(|_| {
+        CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth device authorization response was malformed.",
+        )
+    })?;
+    let object = value.as_object().ok_or_else(|| {
+        CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth device authorization response is not an object.",
+        )
+    })?;
+    let device_code = string_field(object, "device_code", "device authorization")?;
+    let user_code = string_field(object, "user_code", "device authorization")?;
+    let verification_uri = string_field(object, "verification_uri", "device authorization")?;
+    let verification_uri_complete = object
+        .get("verification_uri_complete")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let expires_in = object
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            CloudError::new(
+                "CLOUD_INTEGRITY",
+                "OAuth device authorization expiry is invalid.",
+            )
+        })?;
+    let interval = match object.get("interval") {
+        None | Some(Value::Null) => 5,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            CloudError::new("CLOUD_INTEGRITY", "OAuth polling interval is invalid.")
+        })?,
+    };
+    if !api::endpoint_is_secure(&verification_uri)
+        || verification_uri_complete
+            .as_deref()
+            .is_some_and(|uri| !api::endpoint_is_secure(uri))
+    {
+        return Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth verification URI is not a TLS provider URI.",
+        ));
+    }
+    Ok(DeviceAuthorization {
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_in,
+        interval,
+    })
+}
+
+fn device_instructions(device: &DeviceAuthorization) -> String {
+    let mut text = format!(
+        "Noesora Cloud sign-in\nVerification URI: {}\nUser code: {}",
+        device.verification_uri, device.user_code
+    );
+    if let Some(complete) = &device.verification_uri_complete {
+        text.push_str(&format!("\nVerification URI complete: {complete}"));
+    }
+    text.push_str("\nThe device code stays in process memory and is never printed or stored.");
+    text
+}
+
+fn poll_device_tokens<S, N>(
+    oauth: &OAuthMetadata,
+    client_id: &str,
+    device: &DeviceAuthorization,
+    sleep: &mut S,
+    now: &mut N,
+) -> Result<TokenResponse, CloudError>
+where
+    S: FnMut(Duration),
+    N: FnMut() -> Instant,
+{
+    let started = now();
+    let deadline = started
+        .checked_add(Duration::from_secs(device.expires_in))
+        .ok_or_else(|| {
+            CloudError::new(
+                "CLOUD_INTEGRITY",
+                "OAuth device authorization expiry is out of range.",
+            )
+        })?;
+    let mut interval = Duration::from_secs(device.interval);
+    loop {
+        let current = now();
+        if current >= deadline {
+            return Err(device_expired());
+        }
+        sleep(interval.min(deadline.saturating_duration_since(current)));
+        if now() >= deadline {
+            return Err(device_expired());
+        }
+        let response = oauth_http_client()?
+            .post(&oauth.token_endpoint)
+            .header(ACCEPT, "application/json")
+            .form(&[
+                ("grant_type", DEVICE_GRANT),
+                ("device_code", device.device_code.as_str()),
+                ("client_id", client_id),
+            ])
+            .send()
+            .map_err(|_| {
+                CloudError::new(
+                    "CLOUD_OFFLINE",
+                    "OAuth token endpoint could not be reached; no token success was assumed.",
+                )
+            })?;
+        match token_endpoint_response(response)? {
+            Ok(token) => return Ok(token),
+            Err(code) if code == "authorization_pending" => continue,
+            Err(code) if code == "slow_down" => {
+                interval = interval.saturating_add(Duration::from_secs(5));
+            }
+            Err(code) if code == "access_denied" => {
+                return Err(CloudError::new(
+                    "OAUTH_ACCESS_DENIED",
+                    "Cloud device authorization was denied.",
+                ))
+            }
+            Err(code) if code == "expired_token" => return Err(device_expired()),
+            Err(_) => {
+                return Err(CloudError::new(
+                    "OAUTH_TOKEN_FAILED",
+                    "OAuth device authorization failed.",
+                ))
+            }
+        }
+    }
+}
+
+fn device_expired() -> CloudError {
+    CloudError::new(
+        "OAUTH_DEVICE_EXPIRED",
+        "The device authorization code expired before authorization completed.",
+    )
+}
+
+fn request_refresh_token(
+    oauth: &OAuthMetadata,
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<TokenResponse, CloudError> {
+    let response = oauth_http_client()?
+        .post(&oauth.token_endpoint)
+        .header(ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", REFRESH_GRANT),
+            ("refresh_token", refresh_token),
+            ("client_id", client_id),
+        ])
+        .send()
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "OAuth refresh endpoint could not be reached.",
+            )
+        })?;
+    match token_endpoint_response(response)? {
+        Ok(token) => Ok(token),
+        Err(_) => Err(CloudError::new(
+            "CLOUD_TOKEN_EXPIRED",
+            "Cloud refresh was rejected. Run `noesora cloud connect` again.",
+        )),
+    }
+}
+
+fn token_endpoint_response(
+    response: Response,
+) -> Result<Result<TokenResponse, String>, CloudError> {
+    let success = response.status().is_success();
+    let value: Value = response
+        .json()
+        .map_err(|_| CloudError::new("CLOUD_INTEGRITY", "OAuth token response was malformed."))?;
+    let object = value.as_object().ok_or_else(|| {
+        CloudError::new("CLOUD_INTEGRITY", "OAuth token response is not an object.")
+    })?;
+    if !success || object.contains_key("error") {
+        return Ok(Err(object
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("oauth_error")
+            .to_owned()));
+    }
+    let access_token = string_field(object, "access_token", "token response")?;
+    let token_type = string_field(object, "token_type", "token response")?;
+    if !token_type.eq_ignore_ascii_case("bearer") {
+        return Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "OAuth token response did not contain a bearer token.",
+        ));
+    }
+    let expires_in = object
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            CloudError::new("CLOUD_INTEGRITY", "OAuth access token expiry is invalid.")
+        })?;
+    let refresh_token = object
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let refresh_expires_in = object
+        .get("refresh_expires_in")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0);
+    Ok(Ok(TokenResponse {
+        access_token,
+        refresh_token,
+        expires_in,
+        refresh_expires_in,
+        token_type,
+    }))
+}
+
+fn revoke_token(
+    endpoint: &str,
+    client_id: &str,
+    token: &str,
+    hint: &str,
+) -> Result<(), CloudError> {
+    let response = oauth_http_client()?
+        .post(endpoint)
+        .form(&[
+            ("token", token),
+            ("client_id", client_id),
+            ("token_type_hint", hint),
+        ])
+        .send()
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "OAuth revocation endpoint could not be reached.",
+            )
+        })?;
+    if response.status().is_success() {
+        Ok(())
+    } else {
+        Err(CloudError::new(
+            "OAUTH_REVOCATION_FAILED",
+            "OAuth provider did not confirm token revocation.",
+        ))
+    }
+}
+
+fn oauth_http_client() -> Result<Client, CloudError> {
+    Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("noesora/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_CLIENT_FAILED",
+                "Could not initialize the OAuth HTTPS client.",
+            )
+        })
+}
+
+fn oauth_response_error(response: Response) -> CloudError {
+    let status = response.status().as_u16();
+    let value: Result<Value, _> = response.json();
+    let code = value
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|error| !error.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "OAUTH_DEVICE_AUTHORIZATION_FAILED".to_owned());
+    CloudError::new(code, "OAuth device authorization request failed.").with_http(status)
+}
+
+fn string_field(
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+    context: &str,
+) -> Result<String, CloudError> {
+    object
+        .get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            CloudError::new(
+                "CLOUD_INTEGRITY",
+                format!("{context} metadata omitted a valid {field}."),
+            )
+        })
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) struct MemoryCredentialStore(
+    std::sync::Mutex<std::collections::HashMap<String, StoredTokensV1>>,
+);
+
+#[cfg(test)]
+pub(crate) fn test_account(api_origin: &str) -> CloudAccountV1 {
+    CloudAccountV1 {
+        schema: ACCOUNT_SCHEMA.to_owned(),
+        api_origin: api_origin.to_owned(),
+        issuer: api_origin.to_owned(),
+        client_id: "fixture-public-client".to_owned(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_tokens(
+    account: &CloudAccountV1,
+    access_token: &str,
+    access_expires_at: u64,
+    refresh_token: Option<&str>,
+) -> StoredTokensV1 {
+    StoredTokensV1 {
+        schema: CREDENTIAL_SCHEMA.to_owned(),
+        api_origin: account.api_origin.clone(),
+        issuer: account.issuer.clone(),
+        client_id: account.client_id.clone(),
+        access_token: access_token.to_owned(),
+        refresh_token: refresh_token.map(str::to_owned),
+        access_expires_at,
+        refresh_expires_at: Some(u64::MAX),
+        token_type: "Bearer".to_owned(),
+    }
+}
+
+#[cfg(test)]
+impl Default for MemoryCredentialStore {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+}
+
+#[cfg(test)]
+impl CredentialStore for MemoryCredentialStore {
+    fn load(&self, api_origin: &str) -> Result<Option<StoredTokensV1>, CloudError> {
+        Ok(self
+            .0
+            .lock()
+            .expect("memory credential lock")
+            .get(api_origin)
+            .cloned())
+    }
+
+    fn save(&self, api_origin: &str, tokens: &StoredTokensV1) -> Result<(), CloudError> {
+        self.0
+            .lock()
+            .expect("memory credential lock")
+            .insert(api_origin.to_owned(), tokens.clone());
+        Ok(())
+    }
+
+    fn remove(&self, api_origin: &str) -> Result<(), CloudError> {
+        self.0
+            .lock()
+            .expect("memory credential lock")
+            .remove(api_origin);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::test_support::{form_fields, TempStore, TestReply, TestServer};
+    use std::cell::Cell;
+    use std::fs;
+
+    fn auth_metadata(origin: &str) -> Value {
+        json!({
+            "schema": "noesora.auth-metadata/v1",
+            "issuer": origin,
+            "client_id": "fixture-public-client",
+            "api_origin": origin,
+            "required_scopes": ["user:org:read"],
+        })
+    }
+
+    fn discovery_metadata(origin: &str) -> Value {
+        json!({
+            "issuer": origin,
+            "device_authorization_endpoint": format!("{origin}/oauth/device_authorization"),
+            "token_endpoint": format!("{origin}/oauth/token"),
+            "revocation_endpoint": format!("{origin}/oauth/revoke"),
+            "grant_types_supported": [
+                "authorization_code",
+                "urn:ietf:params:oauth:grant-type:device_code",
+                "refresh_token",
+            ],
+        })
+    }
+
+    fn device_reply(origin: &str, interval: u64, expires_in: u64) -> Value {
+        json!({
+            "device_code": "private-device-code",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": format!("{origin}/device"),
+            "verification_uri_complete": format!("{origin}/device?user_code=ABCD-EFGH"),
+            "expires_in": expires_in,
+            "interval": interval,
+        })
+    }
+
+    fn token_reply() -> Value {
+        json!({
+            "access_token": "fixture-access-token",
+            "refresh_token": "fixture-refresh-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_expires_in": 7200,
+        })
+    }
+
+    #[test]
+    fn device_grant_requests_scope_and_resource_and_stores_bound_tokens_in_keyring() {
+        let temp = TempStore::new();
+        let server = TestServer::start_with(|origin| {
+            vec![
+                TestReply::json(auth_metadata(origin)),
+                TestReply::json(discovery_metadata(origin)),
+                TestReply::json(device_reply(origin, 0, 60)),
+                TestReply::status_json(400, json!({"error": "authorization_pending"})),
+                TestReply::json(token_reply()),
+            ]
+        });
+        let origin = server.origin.clone();
+        let credentials = MemoryCredentialStore::default();
+        let elapsed = Cell::new(Duration::ZERO);
+        let started = Instant::now();
+        let mut sleep = |duration: Duration| {
+            elapsed.set(elapsed.get().saturating_add(duration));
+        };
+        let mut now = || started + elapsed.get();
+        let output = connect_with(&temp.store, &origin, &credentials, &mut sleep, &mut now)
+            .expect("complete device flow");
+        assert_eq!(output.payload["ok"], true);
+        assert_eq!(output.payload["command"], "cloud connect");
+        assert_eq!(output.payload["connected"], true);
+        assert_eq!(output.payload["api_origin"], origin);
+        assert_eq!(output.payload["sync"]["records"], 0);
+        assert_eq!(output.payload["sync"]["failed"], 0);
+        assert!(output.text.contains("Connected to Noesora Cloud"));
+        assert!(output.text.contains("mcpServers"));
+        assert!(output.text.contains("\"cloud\",\"mcp\""));
+
+        let stored = credentials
+            .load(&origin)
+            .expect("load memory credential")
+            .expect("credential saved after login");
+        assert_eq!(stored.access_token, "fixture-access-token");
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("fixture-refresh-token")
+        );
+        assert_eq!(stored.api_origin, origin);
+        assert_eq!(stored.issuer, origin);
+        assert_eq!(stored.client_id, "fixture-public-client");
+        let account = load_account(&temp.store)
+            .expect("load account")
+            .expect("account sidecar exists");
+        assert_eq!(account.api_origin, origin);
+        assert_eq!(account.issuer, origin);
+        assert_eq!(account.client_id, "fixture-public-client");
+        let sidecar = fs::read_to_string(temp.store.root().join("cloud/account.json"))
+            .expect("read account sidecar");
+        assert!(sidecar.contains("fixture-public-client"));
+        assert!(!sidecar.contains("fixture-access-token"));
+        assert!(!sidecar.contains("fixture-refresh-token"));
+        assert!(!sidecar.contains("private-device-code"));
+        assert_eq!(elapsed.get(), Duration::ZERO);
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/auth/metadata");
+        assert_eq!(requests[1].path, "/.well-known/openid-configuration");
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].path, "/oauth/device_authorization");
+        let device_form = form_fields(&requests[2].body);
+        assert_eq!(device_form["client_id"], "fixture-public-client");
+        assert_eq!(device_form["scope"], "user:org:read offline_access");
+        assert_eq!(device_form["resource"], origin);
+        assert!(!device_form.contains_key("code_challenge"));
+        assert!(!String::from_utf8_lossy(&requests[2].body).contains("client_secret"));
+        for request in &requests[3..] {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/oauth/token");
+            let form = form_fields(&request.body);
+            assert_eq!(form["grant_type"], DEVICE_GRANT);
+            assert_eq!(form["device_code"], "private-device-code");
+            assert_eq!(form["client_id"], "fixture-public-client");
+        }
+    }
+
+    #[test]
+    fn device_poll_honors_slow_down_interval_before_success() {
+        let server = TestServer::start({
+            let token = json!({
+                "access_token": "fixture-token",
+                "refresh_token": "fixture-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            });
+            vec![
+                TestReply::status_json(400, json!({"error": "authorization_pending"})),
+                TestReply::status_json(400, json!({"error": "slow_down"})),
+                TestReply::status_json(400, json!({"error": "authorization_pending"})),
+                TestReply::json(token),
+            ]
+        });
+        let origin = server.origin.clone();
+        let oauth = OAuthMetadata {
+            device_authorization_endpoint: format!("{origin}/oauth/device_authorization"),
+            token_endpoint: format!("{origin}/oauth/token"),
+            revocation_endpoint: None,
+        };
+        let device = DeviceAuthorization {
+            device_code: "private-device-code".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_uri: format!("{origin}/device"),
+            verification_uri_complete: None,
+            expires_in: 100,
+            interval: 1,
+        };
+        let elapsed = Cell::new(Duration::ZERO);
+        let started = Instant::now();
+        let mut sleep = |duration: Duration| {
+            elapsed.set(elapsed.get().saturating_add(duration));
+        };
+        let mut now = || started + elapsed.get();
+        let token = poll_device_tokens(
+            &oauth,
+            "fixture-public-client",
+            &device,
+            &mut sleep,
+            &mut now,
+        )
+        .expect("pending then slow_down then token");
+        assert_eq!(token.access_token, "fixture-token");
+        assert_eq!(elapsed.get(), Duration::from_secs(14));
+        let requests = server.finish();
+        assert_eq!(requests.len(), 4);
+        for request in &requests {
+            assert_eq!(request.path, "/oauth/token");
+            let form = form_fields(&request.body);
+            assert_eq!(form["grant_type"], DEVICE_GRANT);
+            assert_eq!(form["client_id"], "fixture-public-client");
+            assert_eq!(form["device_code"], "private-device-code");
+        }
+    }
+
+    #[test]
+    fn device_grant_expires_without_polling_after_the_deadline() {
+        let server = TestServer::start(vec![]);
+        let origin = server.origin.clone();
+        let oauth = OAuthMetadata {
+            device_authorization_endpoint: format!("{origin}/oauth/device_authorization"),
+            token_endpoint: format!("{origin}/oauth/token"),
+            revocation_endpoint: None,
+        };
+        let device = DeviceAuthorization {
+            device_code: "private-device-code".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_uri: format!("{origin}/device"),
+            verification_uri_complete: None,
+            expires_in: 1,
+            interval: 5,
+        };
+        let elapsed = Cell::new(Duration::ZERO);
+        let started = Instant::now();
+        let mut sleep = |duration: Duration| {
+            elapsed.set(elapsed.get().saturating_add(duration));
+        };
+        let mut now = || started + elapsed.get();
+        let error = match poll_device_tokens(
+            &oauth,
+            "fixture-public-client",
+            &device,
+            &mut sleep,
+            &mut now,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("device authorization must expire before the first poll"),
+        };
+        assert_eq!(error.code, "OAUTH_DEVICE_EXPIRED");
+        assert_eq!(elapsed.get(), Duration::from_secs(1));
+        assert!(server.finish().is_empty());
+    }
+
+    #[test]
+    fn device_poll_reports_access_denied() {
+        let server = TestServer::start(vec![TestReply::status_json(
+            400,
+            json!({"error": "access_denied"}),
+        )]);
+        let origin = server.origin.clone();
+        let oauth = OAuthMetadata {
+            device_authorization_endpoint: format!("{origin}/oauth/device_authorization"),
+            token_endpoint: format!("{origin}/oauth/token"),
+            revocation_endpoint: None,
+        };
+        let device = DeviceAuthorization {
+            device_code: "private-device-code".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_uri: format!("{origin}/device"),
+            verification_uri_complete: None,
+            expires_in: 60,
+            interval: 0,
+        };
+        let started = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut sleep = |duration: Duration| {
+            elapsed.set(elapsed.get().saturating_add(duration));
+        };
+        let mut now = || started + elapsed.get();
+        let error = match poll_device_tokens(
+            &oauth,
+            "fixture-public-client",
+            &device,
+            &mut sleep,
+            &mut now,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("denied authorization must fail"),
+        };
+        assert_eq!(error.code, "OAUTH_ACCESS_DENIED");
+        assert_eq!(server.finish().len(), 1);
+    }
+
+    #[test]
+    fn refresh_near_expiry_uses_refresh_token_and_client_id_and_updates_keyring() {
+        let account = test_account("http://127.0.0.1:1");
+        let credentials = MemoryCredentialStore::default();
+        let server = TestServer::start_with(|origin| {
+            vec![
+                TestReply::json(discovery_metadata(origin)),
+                TestReply::json(json!({
+                    "access_token": "refreshed-access",
+                    "refresh_token": "replacement-refresh",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_expires_in": 7200,
+                })),
+            ]
+        });
+        let mut account = account;
+        account.api_origin = server.origin.clone();
+        account.issuer = server.origin.clone();
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(&account, "old-access", unix_now() - 1, Some("old-refresh")),
+            )
+            .expect("seed expired access token");
+        let token = access_token_for(&credentials, &account).expect("refresh near expiry");
+        assert_eq!(token, "refreshed-access");
+        let updated = credentials
+            .load(&account.api_origin)
+            .expect("load credential")
+            .expect("credential exists");
+        assert_eq!(updated.access_token, "refreshed-access");
+        assert_eq!(
+            updated.refresh_token.as_deref(),
+            Some("replacement-refresh")
+        );
+        assert!(updated.access_expires_at > unix_now() + 3000);
+        assert_eq!(updated.api_origin, account.api_origin);
+        assert_eq!(updated.client_id, account.client_id);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/.well-known/openid-configuration");
+        assert_eq!(requests[1].path, "/oauth/token");
+        let form = form_fields(&requests[1].body);
+        assert_eq!(form["grant_type"], "refresh_token");
+        assert_eq!(form["refresh_token"], "old-refresh");
+        assert_eq!(form["client_id"], "fixture-public-client");
+        assert!(!form.contains_key("device_code"));
+    }
+
+    #[test]
+    fn credential_must_match_account_issuer_and_client_before_refresh() {
+        let server = TestServer::start(vec![]);
+        let account = test_account(&server.origin);
+        let credentials = MemoryCredentialStore::default();
+        let mut tokens = test_tokens(&account, "old-access", unix_now() - 1, Some("old-refresh"));
+        tokens.issuer = "https://other-issuer.invalid".to_owned();
+        credentials
+            .save(&account.api_origin, &tokens)
+            .expect("seed mismatched credential");
+        let error = access_token_for(&credentials, &account)
+            .expect_err("mismatched binding must be rejected before refresh");
+        assert_eq!(error.code, "CLOUD_CREDENTIAL_MISMATCH");
+        assert!(server.finish().is_empty());
+    }
+
+    #[test]
+    fn logout_removes_account_and_keyring_token_and_keeps_local_records() {
+        let temp = TempStore::new();
+        let account = test_account("https://api.noesora.xyz");
+        let credentials = MemoryCredentialStore::default();
+        save_account(&temp.store, &account).expect("save account");
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(&account, "access", u64::MAX - 1, Some("refresh")),
+            )
+            .expect("seed credential");
+        let record = temp
+            .store
+            .write_record(&noesora_engine::RecordInput {
+                title: "Keep local".to_owned(),
+                body: "Local records survive logout.".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "local".to_owned(),
+                files: Vec::new(),
+            })
+            .expect("write local note");
+        assert!(!record.id.is_empty());
+        let connected = status_with(&temp.store, &credentials).expect("status while connected");
+        assert_eq!(connected.payload["connected"], true);
+        let output = logout_with(&temp.store, &credentials, false).expect("logout");
+        assert_eq!(output.payload["connected"], false);
+        assert!(credentials.load(&account.api_origin).unwrap().is_none());
+        assert!(load_account(&temp.store).unwrap().is_none());
+        assert!(!temp.store.root().join("cloud/account.json").exists());
+        assert_eq!(temp.store.status().unwrap().records, 1);
+        let disconnected = status_with(&temp.store, &credentials).expect("status after logout");
+        assert_eq!(disconnected.payload["connected"], false);
+        assert_eq!(disconnected.payload["api_origin"], Value::Null);
+    }
+
+    #[test]
+    fn device_instructions_include_both_links_and_code_but_not_device_code() {
+        let device = DeviceAuthorization {
+            device_code: "private-device-code".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_uri: "https://example.invalid/device".to_owned(),
+            verification_uri_complete: Some(
+                "https://example.invalid/device?user_code=ABCD-EFGH".to_owned(),
+            ),
+            expires_in: 60,
+            interval: 5,
+        };
+        let text = device_instructions(&device);
+        assert!(text.contains("https://example.invalid/device"));
+        assert!(text.contains("ABCD-EFGH"));
+        assert!(text.contains("https://example.invalid/device?user_code=ABCD-EFGH"));
+        assert!(!text.contains("private-device-code"));
+    }
+
+    #[test]
+    fn connect_runs_initial_sync_for_local_records() {
+        let temp = TempStore::new();
+        let written = temp
+            .store
+            .write_record(&noesora_engine::RecordInput {
+                title: "Initial sync note".to_owned(),
+                body: "Synced by connect.".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "local".to_owned(),
+                files: Vec::new(),
+            })
+            .expect("write local note");
+        let server = TestServer::start_with(|origin| {
+            vec![
+                TestReply::json(auth_metadata(origin)),
+                TestReply::json(discovery_metadata(origin)),
+                TestReply::json(device_reply(origin, 0, 60)),
+                TestReply::json(token_reply()),
+                TestReply::status_json(201, json!({})),
+            ]
+        });
+        let credentials = MemoryCredentialStore::default();
+        let elapsed = Cell::new(Duration::ZERO);
+        let started = Instant::now();
+        let mut sleep = |duration: Duration| {
+            elapsed.set(elapsed.get().saturating_add(duration));
+        };
+        let mut now = || started + elapsed.get();
+        let output = connect_with(
+            &temp.store,
+            &server.origin,
+            &credentials,
+            &mut sleep,
+            &mut now,
+        )
+        .expect("connect and initial sync");
+        assert_eq!(output.exit, ExitCode::SUCCESS);
+        assert_eq!(output.payload["ok"], true);
+        assert_eq!(output.payload["sync"]["records"], 1);
+        assert_eq!(output.payload["sync"]["created"], 1);
+        assert_eq!(output.payload["sync"]["unchanged"], 0);
+        assert_eq!(output.payload["sync"]["failed"], 0);
+        assert!(output
+            .text
+            .contains("1 records, 1 created, 0 unchanged, 0 failed"));
+        let requests = server.finish();
+        assert_eq!(requests.len(), 5);
+        let put = requests.last().expect("initial sync PUT");
+        assert_eq!(put.method, "PUT");
+        assert_eq!(
+            put.path,
+            format!(
+                "/v1/me/kb/documents/{}",
+                super::super::sync::doc_id_for_record(&written.id)
+            )
+        );
+        let body: Value = serde_json::from_slice(&put.body).expect("PUT body");
+        assert_eq!(body["title"], "Initial sync note");
+        assert_eq!(
+            body["markdown"],
+            fs::read_to_string(&written.path).expect("canonical record markdown")
+        );
+    }
+
+    #[test]
+    fn connect_rejects_auth_metadata_for_another_origin_before_device_auth() {
+        let temp = TempStore::new();
+        let server = TestServer::start_with(|origin| {
+            vec![TestReply::json(json!({
+                "schema": "noesora.auth-metadata/v1",
+                "issuer": origin,
+                "client_id": "fixture-public-client",
+                "api_origin": "https://other-origin.invalid",
+                "required_scopes": ["user:org:read"],
+            }))]
+        });
+        let credentials = MemoryCredentialStore::default();
+        let error = match connect_with(
+            &temp.store,
+            &server.origin,
+            &credentials,
+            |duration: Duration| std::thread::sleep(duration),
+            Instant::now,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("mismatched auth metadata must fail"),
+        };
+        assert_eq!(error.code, "CLOUD_INTEGRITY");
+        assert_eq!(server.finish().len(), 1);
+        assert!(load_account(&temp.store).unwrap().is_none());
+    }
+}

@@ -13,7 +13,8 @@ use crate::{config, mcp, memory_policy::MemoryPolicy};
 #[command(
     name = "noesora",
     version,
-    about = "Local-first session workspace and cited search."
+    about = "Local-first session workspace and cited search.",
+    after_help = "Optional Cloud: run `noesora cloud connect` to sign in and sync note and handoff records to your personal Cloud Knowledge Base.\nOnly Cloud commands use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -106,6 +107,11 @@ enum Command {
     },
     /// Browse local memory in the terminal.
     Tui,
+    /// Optional personal Cloud KB: connect, status, sync, logout, or read-only MCP.
+    Cloud {
+        #[command(subcommand)]
+        action: crate::cloud::CloudCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -266,6 +272,7 @@ pub fn run() -> ExitCode {
                 Err(err) => fail(false, err),
             }
         }
+        Command::Cloud { action } => crate::cloud::run(action, json),
         command => match config::open_store() {
             Ok(store) => {
                 if json {
@@ -301,7 +308,13 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
         },
         Command::Status => match store.status() {
             Ok(status) => {
-                let text = format_store_status(&status);
+                let mut text = format_store_status(&status);
+                if !json_output {
+                    if let Some(hint) = crate::cloud::status_hint(&store) {
+                        text.push('\n');
+                        text.push_str(&hint);
+                    }
+                }
                 emit_command(json_output, "status", status, text)
             }
             Err(err) => fail(json_output, err),
@@ -537,7 +550,9 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             }
             Err(err) => fail(json_output, err),
         },
-        Command::Mcp { .. } | Command::Tui => unreachable!("handled before opening the store"),
+        Command::Cloud { .. } | Command::Mcp { .. } | Command::Tui => {
+            unreachable!("handled before opening the store")
+        }
     }
 }
 fn mcp_memory_policy(

@@ -1,0 +1,422 @@
+//! Optional personal Cloud KB commands and a read-only stdio MCP server.
+//!
+//! Only these commands use the network. Local CLI commands and the local MCP
+//! server keep their existing offline behavior.
+
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+use clap::Subcommand;
+use noesora_engine::Store;
+use serde_json::{json, Value};
+
+pub(crate) mod api;
+pub(crate) mod auth;
+pub(crate) mod local;
+pub(crate) mod mcp;
+pub(crate) mod sync;
+
+pub(crate) const DEFAULT_API_ORIGIN: &str = "https://api.noesora.xyz";
+pub(crate) const API_ORIGIN_ENV: &str = "NOESORA_CLOUD_API_ORIGIN";
+
+#[derive(Subcommand)]
+pub(crate) enum CloudCommand {
+    /// Sign in to the personal Cloud KB and run an initial one-way sync.
+    Connect {
+        /// HTTPS API origin. HTTP is accepted only for an explicit loopback test server.
+        #[arg(long, value_name = "URL")]
+        api_origin: Option<String>,
+    },
+    /// Show whether this store is connected to a personal Cloud KB.
+    Status,
+    /// Push local note and handoff records to the personal Cloud KB.
+    Sync,
+    /// Remove the stored Cloud credential and account metadata.
+    Logout,
+    /// Serve the personal Cloud KB as a read-only MCP stdio server.
+    Mcp,
+}
+
+#[derive(Debug)]
+pub(crate) struct CloudError {
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) http_status: Option<u16>,
+}
+
+impl CloudError {
+    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            http_status: None,
+        }
+    }
+
+    pub(crate) fn with_http(mut self, status: u16) -> Self {
+        self.http_status = Some(status);
+        self
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        let mut value = json!({
+            "ok": false,
+            "code": self.code,
+            "error": self.message,
+        });
+        if let Some(status) = self.http_status {
+            value["http_status"] = json!(status);
+        }
+        value
+    }
+}
+
+pub(crate) struct CloudOutput {
+    pub(crate) payload: Value,
+    pub(crate) text: String,
+    pub(crate) exit: ExitCode,
+    pub(crate) diagnostics: Vec<String>,
+}
+
+impl CloudOutput {
+    pub(crate) fn success(command: &'static str, payload: Value, text: impl Into<String>) -> Self {
+        let mut value = payload;
+        if !value.is_object() {
+            value = json!({ "result": value });
+        }
+        if let Some(object) = value.as_object_mut() {
+            object.insert("ok".to_owned(), Value::Bool(true));
+            object.insert("command".to_owned(), Value::String(command.to_owned()));
+        }
+        Self {
+            payload: value,
+            text: text.into(),
+            exit: ExitCode::SUCCESS,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn run(command: CloudCommand, json_output: bool) -> ExitCode {
+    if let CloudCommand::Mcp = command {
+        return mcp::run();
+    }
+    let store = match crate::config::open_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return emit_error(
+                json_output,
+                CloudError::new("CLOUD_LOCAL_STORE", err.to_string()),
+            )
+        }
+    };
+    let result = match command {
+        CloudCommand::Connect { api_origin } => auth::connect(&store, api_origin.as_deref()),
+        CloudCommand::Status => auth::status(&store),
+        CloudCommand::Sync => sync::sync(&store),
+        CloudCommand::Logout => auth::logout(&store),
+        CloudCommand::Mcp => unreachable!("handled above"),
+    };
+    match result {
+        Ok(output) => emit_output(json_output, output),
+        Err(err) => emit_error(json_output, err),
+    }
+}
+
+fn emit_output(json_output: bool, output: CloudOutput) -> ExitCode {
+    if json_output {
+        println!("{}", output.payload);
+    } else {
+        println!("{}", crate::cli::clean_terminal(&output.text));
+        for diagnostic in &output.diagnostics {
+            let _ = writeln!(
+                io::stderr(),
+                "noesora: {}",
+                crate::cli::clean_terminal(diagnostic)
+            );
+        }
+    }
+    output.exit
+}
+
+pub(crate) fn emit_error(json_output: bool, error: CloudError) -> ExitCode {
+    if json_output {
+        println!("{}", error.json());
+    } else {
+        let _ = writeln!(
+            io::stderr(),
+            "noesora: {}",
+            crate::cli::clean_terminal(&error.message)
+        );
+    }
+    ExitCode::from(2)
+}
+
+/// Non-JSON `noesora status` hint. Absent metadata means no Cloud account.
+pub(crate) fn status_hint(store: &Store) -> Option<String> {
+    if local::account_exists(store) {
+        None
+    } else {
+        Some(
+            "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base."
+                .to_owned(),
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, TryRecvError};
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use noesora_engine::Store;
+    use serde_json::Value;
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct TempStore {
+        pub(crate) store: Store,
+        pub(crate) path: PathBuf,
+    }
+
+    impl TempStore {
+        pub(crate) fn new() -> Self {
+            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "noesora-cloud-test-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).expect("create unique test store home");
+            let path = fs::canonicalize(path).expect("canonical test store home");
+            let store = Store::open(&path).expect("open isolated Engine store");
+            Self { store, path }
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct TestRequest {
+        pub(crate) method: String,
+        pub(crate) path: String,
+        pub(crate) headers: BTreeMap<String, String>,
+        pub(crate) body: Vec<u8>,
+    }
+
+    pub(crate) struct TestReply {
+        pub(crate) status: u16,
+        pub(crate) content_type: &'static str,
+        pub(crate) body: Vec<u8>,
+    }
+
+    impl TestReply {
+        pub(crate) fn json(value: Value) -> Self {
+            Self::status_json(200, value)
+        }
+
+        pub(crate) fn status_json(status: u16, value: Value) -> Self {
+            Self {
+                status,
+                content_type: "application/json",
+                body: serde_json::to_vec(&value).expect("encode test response"),
+            }
+        }
+    }
+
+    pub(crate) struct TestServer {
+        pub(crate) origin: String,
+        requests: Arc<Mutex<Vec<TestRequest>>>,
+        stop: mpsc::Sender<()>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        pub(crate) fn start(replies: Vec<TestReply>) -> Self {
+            Self::start_with(move |_| replies)
+        }
+
+        pub(crate) fn start_with(build: impl FnOnce(&str) -> Vec<TestReply>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind test HTTP listener");
+            listener
+                .set_nonblocking(true)
+                .expect("use nonblocking test listener");
+            let origin = format!(
+                "http://{}",
+                listener.local_addr().expect("test listener address")
+            );
+            let replies = build(&origin);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let collected = Arc::clone(&requests);
+            let (stop, stop_rx) = mpsc::channel::<()>();
+            let handle = thread::spawn(move || {
+                for reply in replies {
+                    let stream = loop {
+                        match stop_rx.try_recv() {
+                            Ok(()) | Err(TryRecvError::Disconnected) => return,
+                            Err(TryRecvError::Empty) => {}
+                        }
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => return,
+                        }
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let request = read_request(&stream);
+                    collected.lock().expect("test request lock").push(request);
+                    write_reply(stream, &reply);
+                }
+            });
+            Self {
+                origin,
+                requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        pub(crate) fn finish(mut self) -> Vec<TestRequest> {
+            let _ = self.stop.send(());
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            self.requests.lock().expect("test request lock").clone()
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn read_request(stream: &TcpStream) -> TestRequest {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut reader = BufReader::new(stream.try_clone().expect("clone test stream"));
+        let mut first = String::new();
+        reader.read_line(&mut first).expect("read request line");
+        let mut parts = first.split_whitespace();
+        let method = parts.next().expect("request method").to_owned();
+        let path = parts.next().expect("request path").to_owned();
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read request header");
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        let length = headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).expect("read request body");
+        TestRequest {
+            method,
+            path,
+            headers,
+            body,
+        }
+    }
+
+    fn write_reply(mut stream: TcpStream, reply: &TestReply) {
+        let reason = match reply.status {
+            200 => "OK",
+            201 => "Created",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            409 => "Conflict",
+            _ => "Test Response",
+        };
+        write!(
+            stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reply.status,
+            reason,
+            reply.content_type,
+            reply.body.len()
+        )
+        .expect("write test response header");
+        stream
+            .write_all(&reply.body)
+            .expect("write test response body");
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+
+    fn decode_component(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut output = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'+' => {
+                    output.push(b' ');
+                    index += 1;
+                }
+                b'%' if index + 2 < bytes.len() => {
+                    let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+                    match u8::from_str_radix(hex, 16) {
+                        Ok(byte) => {
+                            output.push(byte);
+                            index += 3;
+                        }
+                        Err(_) => {
+                            output.push(bytes[index]);
+                            index += 1;
+                        }
+                    }
+                }
+                byte => {
+                    output.push(byte);
+                    index += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    pub(crate) fn fields(encoded: &str) -> BTreeMap<String, String> {
+        encoded
+            .split('&')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let (name, value) = part.split_once('=').unwrap_or((part, ""));
+                (decode_component(name), decode_component(value))
+            })
+            .collect()
+    }
+
+    pub(crate) fn form_fields(body: &[u8]) -> BTreeMap<String, String> {
+        fields(&String::from_utf8_lossy(body))
+    }
+
+    pub(crate) fn query_fields(path: &str) -> BTreeMap<String, String> {
+        path.split_once('?')
+            .map(|(_, query)| fields(query))
+            .unwrap_or_default()
+    }
+}
