@@ -58,6 +58,43 @@ Search Engine failures in `--json` mode return `{"ok":false,"code":"MODEL_UNAVAI
 
 The smoke driver accepts `node scripts/smoke.mjs [<binary>] [--model | --model-dir <installed-directory>] [--keep]`. The default binary is `target/debug/noesora`. `--model` installs the model for the isolated smoke store and may download assets; `--model-dir` instead supplies a previously installed pinned cache and validates its manifest/model identity. These options are mutually exclusive. `--keep` retains the isolated smoke store. With `--model-dir`, model status, indexing, and semantic retrieval run in offline mode. On macOS those checks use a network-denying `sandbox-exec` policy; other platforms do not get that OS-level network boundary.
 
+## Optional personal Cloud KB
+
+Cloud is opt-in. Local commands and local MCP (`noesora mcp`) stay offline unless a Cloud command is used.
+
+```bash
+noesora cloud connect
+noesora cloud status
+noesora cloud sync
+noesora cloud logout
+noesora cloud mcp
+```
+
+`cloud connect` runs the OAuth 2.0 Device Authorization Grant for the public CLI client. It reads `/v1/auth/metadata` from `https://api.noesora.xyz`, discovers the issuer's endpoints, prints the verification URI, user code, and complete verification link, then polls at the server interval with slow_down and expiry handling. Tokens are stored only in the OS keyring. Non-secret account metadata (`api_origin`, `issuer`, `client_id`) is in `$NOESORA_HOME/store/cloud/account.json`. After login, `cloud connect` runs an initial one-way sync and prints an MCP host hint. `--api-origin <url>` selects another HTTPS origin; HTTP is accepted only for explicit loopback test servers. The `NOESORA_CLOUD_API_ORIGIN` environment variable overrides `cloud connect` for tests.
+
+`cloud sync` sends local `note` and `handoff` records only. Each record becomes one personal Cloud KB document: the title is the record title and `markdown` is the complete canonical record file, including front matter. The document ID is derived from the local record ID with domain-separated SHA-256 and stable UUID-like version and variant bits. Records are read with `Store::query` in pages of 100. The pinned Engine revision has no `passages.record_current` column; its `records` table contains only current records. Sync is one-way: it never pulls or deletes Cloud documents. Re-running sync is idempotent. HTTP 201 counts as created and HTTP 200 counts as unchanged. HTTP 409 `DOCUMENT_REVISION_MISMATCH` is a per-record error and the record is not overwritten. Other records continue. The summary reports `created`, `unchanged`, `failed`, `records`, and exits 2 if any record failed. Local record files are read through safe store-relative paths and checked against the indexed SHA-256 hash before upload.
+
+Limits: only `note` and `handoff` records are sent. Raw sessions, transcripts, tool output, and organisation sync are outside this slice. Titles are limited to 200 characters and Markdown to 256 KiB. There is no remote delete or pull. This uses the existing personal Cloud KB API and adds no server endpoint.
+
+### Cloud MCP
+
+`noesora cloud mcp` is a read-only stdio MCP server for any MCP host. The host configuration needs no token:
+
+```json
+{
+  "mcpServers": {
+    "noesora-cloud": {
+      "command": "noesora",
+      "args": ["cloud", "mcp"]
+    }
+  }
+}
+```
+
+The server reads the keyring credential for the stored account and refreshes it near expiry. Its tools are `kb_search` (`query`, optional `mode`: `hybrid` default, `text`, or `semantic`), `kb_list_documents` (optional `offset` and `limit`), and `kb_get_document` (`doc_id`). Every call goes to the live Cloud API and returns the API response JSON in structured content. The server exposes only these three read-only tools. Its instructions require citations from returned fields and a clear no-evidence statement when search refuses or returns no hits. Stdout carries MCP protocol frames only; diagnostics go to stderr.
+
+Security: OAuth access and refresh tokens stay in the OS keyring. They are never written to the account sidecar, files, environment variables, or logs. The device code stays in process memory and is not printed. `cloud logout` removes the keyring credential and account metadata, and asks the provider to revoke tokens when its metadata advertises a revocation endpoint. A failed revocation does not block local removal. TLS is required except for explicit loopback test origins. `cloud connect --json` prints device instructions to stderr and one JSON result to stdout. Cloud JSON failures are one object with `ok:false`, `code`, and `error`, and exit 2. Non-JSON `noesora status` hints at `cloud connect` only when account metadata is absent. JSON output has no Cloud hint.
+
 ## MCP access
 
 `cargo run -- mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note` and `handoff` writes, and raw-history `session_list` and `session_read`. MCP record writes do not ask Noesora for a second confirmation; approval by the host application is separate. An omitted project on an owner note or handoff defaults to `local`; an explicitly empty project is rejected.

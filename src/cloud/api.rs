@@ -1,0 +1,343 @@
+//! Cloud auth metadata and personal Cloud KB HTTP calls.
+//!
+//! This module never stores credentials. Tokens are passed in from the
+//! keyring-backed auth module and are only attached as Authorization headers.
+
+use std::time::Duration;
+
+use reqwest::blocking::{Client, Response};
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::{Method, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::CloudError;
+
+pub(crate) const AUTH_METADATA_SCHEMA: &str = "noesora.auth-metadata/v1";
+pub(crate) const DOCUMENT_WRITE_SCHEMA: &str = "noesora.cloud-kb.document-write/v1";
+
+#[derive(Clone)]
+pub(crate) struct CloudApi {
+    origin: String,
+    client: Client,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuthMetadata {
+    pub(crate) schema: String,
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+    pub(crate) api_origin: String,
+    pub(crate) required_scopes: Vec<String>,
+}
+
+#[derive(Debug)]
+pub(crate) enum PutOutcome {
+    Created,
+    Unchanged,
+    Conflict(CloudError),
+}
+
+#[derive(Serialize)]
+struct DocumentWrite<'a> {
+    schema: &'static str,
+    title: &'a str,
+    markdown: &'a str,
+}
+
+impl CloudApi {
+    pub(crate) fn new(origin: &str) -> Result<Self, CloudError> {
+        let parsed = parse_origin(origin)?;
+        let origin = parsed.as_str().trim_end_matches('/').to_owned();
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("noesora/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| {
+                CloudError::new(
+                    "CLOUD_CLIENT_FAILED",
+                    "Could not initialize the Cloud HTTPS client.",
+                )
+            })?;
+        Ok(Self { origin, client })
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, CloudError> {
+        Url::parse(&format!("{}{path}", self.origin))
+            .map_err(|_| CloudError::new("CLOUD_INTEGRITY", "Cloud endpoint is invalid."))
+    }
+
+    pub(crate) fn get_auth_metadata(&self) -> Result<AuthMetadata, CloudError> {
+        let value = self.get_json("/v1/auth/metadata", None)?;
+        let metadata: AuthMetadata = serde_json::from_value(value).map_err(|_| {
+            CloudError::new(
+                "CLOUD_INTEGRITY",
+                "Cloud authentication metadata did not match its contract.",
+            )
+        })?;
+        let metadata_origin = parse_origin(&metadata.api_origin)?;
+        if metadata.schema != AUTH_METADATA_SCHEMA
+            || metadata.client_id.trim().is_empty()
+            || metadata.issuer.trim().is_empty()
+            || metadata.required_scopes != ["user:org:read".to_owned()]
+            || metadata_origin.as_str().trim_end_matches('/') != self.origin
+        {
+            return Err(CloudError::new(
+                "CLOUD_INTEGRITY",
+                "Cloud authentication metadata did not match the selected API origin or required scope.",
+            ));
+        }
+        Ok(metadata)
+    }
+
+    pub(crate) fn list_documents(
+        &self,
+        token: &str,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<Value, CloudError> {
+        let mut url = self.endpoint("/v1/me/kb/documents")?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(offset) = offset {
+                query.append_pair("offset", &offset.to_string());
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+        }
+        self.get_json_url(url, Some(token))
+    }
+
+    pub(crate) fn get_document(&self, token: &str, doc_id: &str) -> Result<Value, CloudError> {
+        if !is_doc_id(doc_id) {
+            return Err(CloudError::new(
+                "INVALID_CLOUD_DOCUMENT_ID",
+                "Cloud KB document IDs must match doc_<uuid>.",
+            ));
+        }
+        let url = self.endpoint(&format!("/v1/me/kb/documents/{doc_id}"))?;
+        self.get_json_url(url, Some(token))
+    }
+
+    pub(crate) fn search(
+        &self,
+        token: &str,
+        search_query: &str,
+        mode: &str,
+    ) -> Result<Value, CloudError> {
+        if search_query.is_empty() {
+            return Err(CloudError::new(
+                "INVALID_ARGUMENT",
+                "Cloud KB search query must be non-empty.",
+            ));
+        }
+        if !matches!(mode, "hybrid" | "text" | "semantic") {
+            return Err(CloudError::new(
+                "INVALID_ARGUMENT",
+                "Cloud KB search mode must be hybrid, text, or semantic.",
+            ));
+        }
+        let mut url = self.endpoint("/v1/me/kb/search")?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("q", search_query);
+            query.append_pair("mode", mode);
+        }
+        self.get_json_url(url, Some(token))
+    }
+
+    pub(crate) fn put_document(
+        &self,
+        token: &str,
+        doc_id: &str,
+        title: &str,
+        markdown: &str,
+    ) -> Result<PutOutcome, CloudError> {
+        if !is_doc_id(doc_id) {
+            return Err(CloudError::new(
+                "INVALID_CLOUD_DOCUMENT_ID",
+                "Cloud KB document IDs must match doc_<uuid>.",
+            ));
+        }
+        let url = self.endpoint(&format!("/v1/me/kb/documents/{doc_id}"))?;
+        let body = DocumentWrite {
+            schema: DOCUMENT_WRITE_SCHEMA,
+            title,
+            markdown,
+        };
+        let response = self.send(Method::PUT, url, Some(token), Some(&body))?;
+        let (status, value) = read_json(status_and_body(response)?)?;
+        match status {
+            201 => Ok(PutOutcome::Created),
+            200 => Ok(PutOutcome::Unchanged),
+            409 => {
+                let error = public_error(status, &value, Some("DOCUMENT_REVISION_MISMATCH"));
+                Ok(PutOutcome::Conflict(error))
+            }
+            _ => Err(public_error(status, &value, None)),
+        }
+    }
+
+    fn get_json(&self, path: &str, token: Option<&str>) -> Result<Value, CloudError> {
+        let url = self.endpoint(path)?;
+        self.get_json_url(url, token)
+    }
+
+    fn get_json_url(&self, url: Url, token: Option<&str>) -> Result<Value, CloudError> {
+        let response = self.send(Method::GET, url, token, None::<&Value>)?;
+        let (status, value) = read_json(status_and_body(response)?)?;
+        if !(200..300).contains(&status) {
+            return Err(public_error(status, &value, None));
+        }
+        Ok(value)
+    }
+
+    fn send(
+        &self,
+        method: Method,
+        url: Url,
+        token: Option<&str>,
+        body: Option<&impl Serialize>,
+    ) -> Result<Response, CloudError> {
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(ACCEPT, "application/json");
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        request.send().map_err(|error| {
+            if error.is_timeout() {
+                CloudError::new("CLOUD_OFFLINE", "Cloud request timed out.")
+            } else {
+                CloudError::new("CLOUD_OFFLINE", "Cloud could not be reached.")
+            }
+        })
+    }
+}
+
+type RawResponse = (u16, Vec<u8>, String);
+
+fn status_and_body(response: Response) -> Result<RawResponse, CloudError> {
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let bytes = response
+        .bytes()
+        .map_err(|_| CloudError::new("CLOUD_OFFLINE", "Cloud response was interrupted."))?
+        .to_vec();
+    Ok((status, bytes, content_type))
+}
+
+fn read_json(raw: RawResponse) -> Result<(u16, Value), CloudError> {
+    let (status, bytes, content_type) = raw;
+    let is_json = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/json");
+    if !is_json {
+        return Err(CloudError::new(
+            "CLOUD_HTTP_ERROR",
+            format!("Cloud returned HTTP {status} without a JSON response."),
+        )
+        .with_http(status));
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        CloudError::new("CLOUD_INTEGRITY", "Cloud returned malformed JSON.").with_http(status)
+    })?;
+    Ok((status, value))
+}
+
+fn public_error(status: u16, value: &Value, fallback_code: Option<&str>) -> CloudError {
+    let code = value
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty())
+        .or(fallback_code)
+        .unwrap_or("CLOUD_HTTP_ERROR");
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Cloud request failed with HTTP {status}."));
+    CloudError::new(code, message).with_http(status)
+}
+
+pub(crate) fn is_doc_id(value: &str) -> bool {
+    let Some(uuid) = value.strip_prefix("doc_") else {
+        return false;
+    };
+    let bytes = uuid.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        let separator = matches!(index, 8 | 13 | 18 | 23);
+        if separator {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() || byte.is_ascii_uppercase() {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn parse_origin(value: &str) -> Result<Url, CloudError> {
+    let url = Url::parse(value).map_err(|_| {
+        CloudError::new(
+            "INVALID_CLOUD_ORIGIN",
+            "Cloud origin must be an absolute HTTPS origin.",
+        )
+    })?;
+    let loopback = url.host_str().is_some_and(is_loopback_host);
+    if (url.scheme() != "https" && !(url.scheme() == "http" && loopback))
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || (url.path() != "/" && !url.path().is_empty())
+    {
+        return Err(CloudError::new(
+            "INVALID_CLOUD_ORIGIN",
+            "Cloud origin must use HTTPS and contain no credentials, path, query, or fragment.",
+        ));
+    }
+    Ok(url)
+}
+
+pub(crate) fn endpoint_is_secure(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return false;
+    };
+    let loopback = url.host_str().is_some_and(is_loopback_host);
+    url.host_str().is_some()
+        && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
