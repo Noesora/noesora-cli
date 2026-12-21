@@ -60,7 +60,7 @@ The smoke driver accepts `node scripts/smoke.mjs [<binary>] [--model | --model-d
 
 ## Optional personal Cloud KB
 
-Cloud is opt-in. Local commands and local MCP (`noesora mcp`) stay offline unless a Cloud command is used.
+Cloud is opt-in. Local commands and local MCP (`noesora mcp`) stay offline unless a Cloud or app command is used.
 
 ```bash
 noesora cloud connect
@@ -92,6 +92,40 @@ Limits: only `note` and `handoff` records are sent. Raw sessions, transcripts, t
 ```
 
 The server reads the keyring credential for the stored account and refreshes it near expiry. Its tools are `kb_search` (`query`, optional `mode`: `hybrid` default, `text`, or `semantic`), `kb_list_documents` (optional `offset` and `limit`), and `kb_get_document` (`doc_id`). Every call goes to the live Cloud API and returns the API response JSON in structured content. The server exposes only these three read-only tools. Its instructions require citations from returned fields and a clear no-evidence statement when search refuses or returns no hits. Stdout carries MCP protocol frames only; diagnostics go to stderr.
+
+### App commands
+
+`noesora app` controls the personal Cloud app from the CLI. It reuses the `cloud connect` account and keyring credential. `app open` and `app status` make no network call; the other commands call the existing `/v1/me/kb/*` API.
+
+```bash
+noesora app open [--print]
+noesora app status
+noesora app list [--offset N] [--limit N]
+noesora app get <doc_id>
+noesora app search <query> [--mode hybrid|text|semantic]
+noesora app create --title <TITLE> [--file <PATH> | --stdin | BODY...]
+```
+
+`app open` launches `https://app.noesora.xyz` in the default browser; `--print` prints the URL only. `app status` reports the local connection state, API origin, and app origin. `app list`, `app get`, and `app search` return the Cloud API response fields. `app search` defaults to `hybrid`. Input errors return `INVALID_ARGUMENT` or `INVALID_CLOUD_DOCUMENT_ID` with exit 2 before any network call; a missing account returns `CLOUD_LOGIN_REQUIRED`.
+
+`app create` reads Markdown from exactly one of positional `BODY...` arguments (joined with newlines), `--file <PATH>`, or `--stdin`. Titles must be non-empty, at most 200 UTF-16 code units, and contain no NUL. Markdown must be non-empty, at most 256 KiB, contain no NUL, and be valid UTF-8. The document ID is derived from SHA-256 of the domain `noesora.cloud-kb.app-doc-id/v1` with a trailing NUL byte, the 4-byte big-endian title byte length, the title UTF-8 bytes, and the Markdown UTF-8 bytes, formatted as a version-8 UUID with RFC 4122 variant bits, so the same title and Markdown always map to the same `doc_id`. A repeated create returns HTTP 200 with `unchanged: true`. Different bytes map to a different `doc_id`. Documents are create-only: Cloud KB has no update or delete route, and an existing `doc_id` with different bytes returns 409 `DOCUMENT_REVISION_MISMATCH`. JSON success responses carry the Cloud document fields plus `ok: true`, `command: "app create"`, and `unchanged`.
+
+### App MCP
+
+`noesora app mcp` is a stdio MCP server with three read tools and one create tool. The host configuration needs no token:
+
+```json
+{
+  "mcpServers": {
+    "noesora-app": {
+      "command": "noesora",
+      "args": ["app", "mcp"]
+    }
+  }
+}
+```
+
+Its tools are `kb_search`, `kb_list_documents`, `kb_get_document`, and `kb_create_document` (`title`, `markdown`). `kb_create_document` creates one personal Cloud KB document and returns the saved Cloud document JSON. It never updates or deletes documents. The read-only `noesora cloud mcp` server is unchanged and still exposes only `kb_search`, `kb_list_documents`, and `kb_get_document`.
 
 Security: OAuth access and refresh tokens stay in the OS keyring. They are never written to the account sidecar, files, environment variables, or logs. The device code stays in process memory and is not printed. `cloud logout` removes the keyring credential and account metadata, and asks the provider to revoke tokens when its metadata advertises a revocation endpoint. A failed revocation does not block local removal. TLS is required except for explicit loopback test origins. `cloud connect --json` prints device instructions to stderr and one JSON result to stdout. Cloud JSON failures are one object with `ok:false`, `code`, and `error`, and exit 2. Non-JSON `noesora status` hints at `cloud connect` only when account metadata is absent. JSON output has no Cloud hint.
 

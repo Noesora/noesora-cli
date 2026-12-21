@@ -75,8 +75,8 @@ pub(crate) fn sync_with_token(
     for record in records {
         let doc_id = doc_id_for_record(&record.id);
         match sync_record(store, &api, token, &record, &doc_id) {
-            Ok(PutOutcome::Created) => summary.created += 1,
-            Ok(PutOutcome::Unchanged) => summary.unchanged += 1,
+            Ok(PutOutcome::Created(_)) => summary.created += 1,
+            Ok(PutOutcome::Unchanged(_)) => summary.unchanged += 1,
             Ok(PutOutcome::Conflict(error)) | Err(error) => {
                 summary.failed += 1;
                 summary.errors.push(SyncRecordError {
@@ -260,15 +260,8 @@ pub(crate) fn doc_id_for_record(record_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(DOCUMENT_ID_DOMAIN);
     hasher.update(record_id.as_bytes());
-    let mut bytes: [u8; 32] = hasher.finalize().into();
-    // Custom name-based UUID-like value: version 8 and RFC 4122 variant bits.
-    bytes[6] = (bytes[6] & 0x0f) | 0x80;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    format!(
-        "doc_{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
-        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+    let bytes: [u8; 32] = hasher.finalize().into();
+    super::format_doc_uuid(&bytes)
 }
 
 pub(crate) fn summary_text(summary: &SyncSummary) -> String {
