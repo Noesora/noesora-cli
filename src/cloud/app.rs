@@ -17,6 +17,7 @@ use super::{app_doc_id, CloudError, CloudOutput, DEFAULT_APP_ORIGIN};
 
 pub(crate) const MAX_TITLE_UTF16_UNITS: usize = 200;
 pub(crate) const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_LIST_LIMIT: usize = 100;
 
 pub(crate) struct CreatedDocument {
     pub(crate) document: Value,
@@ -92,7 +93,7 @@ pub(crate) fn validate_create_fields(title: &str, markdown: &str) -> Result<(), 
     {
         return Err(CloudError::new(
             "INVALID_ARGUMENT",
-            "Cloud KB titles must be non-empty, at most 200 characters, and contain no NUL.",
+            "Cloud KB titles must be non-empty, at most 200 UTF-16 code units, and contain no NUL.",
         ));
     }
     if markdown.is_empty() || markdown.len() > MAX_MARKDOWN_BYTES || markdown.contains('\0') {
@@ -187,11 +188,11 @@ fn connected(store: &Store) -> Result<(CloudApi, String), CloudError> {
     Ok((api, token))
 }
 
-fn validate_limit(limit: Option<usize>) -> Result<(), CloudError> {
-    if limit == Some(0) {
+pub(crate) fn validate_limit(limit: Option<usize>) -> Result<(), CloudError> {
+    if matches!(limit, Some(0)) || limit.is_some_and(|value| value > MAX_LIST_LIMIT) {
         return Err(CloudError::new(
             "INVALID_ARGUMENT",
-            "Cloud KB document limit must be positive.",
+            "Cloud KB document limit must be between 1 and 100.",
         ));
     }
     Ok(())
@@ -241,24 +242,40 @@ fn read_create_body(
         ));
     }
     if let Some(path) = file {
-        let bytes = fs::read(path).map_err(|_| {
+        let file = fs::File::open(path).map_err(|_| {
             CloudError::new("CLOUD_LOCAL_IO", "Could not read the Cloud note file.")
         })?;
-        return String::from_utf8(bytes).map_err(|_| {
-            CloudError::new("INVALID_ARGUMENT", "Cloud KB Markdown must be valid UTF-8.")
-        });
+        return read_limited(
+            file,
+            CloudError::new("CLOUD_LOCAL_IO", "Could not read the Cloud note file."),
+        );
     }
     if stdin {
-        let mut markdown = String::new();
-        io::stdin().read_to_string(&mut markdown).map_err(|_| {
+        return read_limited(
+            io::stdin().lock(),
             CloudError::new(
                 "CLOUD_LOCAL_IO",
                 "Could not read Cloud note Markdown from stdin.",
-            )
-        })?;
-        return Ok(markdown);
+            ),
+        );
     }
     Ok(body.join("\n"))
+}
+
+fn read_limited<R: Read>(reader: R, read_error: CloudError) -> Result<String, CloudError> {
+    let mut bytes = Vec::new();
+    reader
+        .take((MAX_MARKDOWN_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| read_error)?;
+    if bytes.len() > MAX_MARKDOWN_BYTES {
+        return Err(CloudError::new(
+            "INVALID_ARGUMENT",
+            "Cloud KB Markdown must be non-empty, at most 256 KiB, and contain no NUL.",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| CloudError::new("INVALID_ARGUMENT", "Cloud KB Markdown must be valid UTF-8."))
 }
 
 #[cfg(target_os = "macos")]
@@ -332,6 +349,7 @@ mod tests {
     #[test]
     fn app_doc_id_is_stable_uuid_shaped_and_input_sensitive() {
         let id = app_doc_id("Title", "Body");
+        assert_eq!(id, "doc_aecb0623-54f5-8413-a19a-d1eb7b5343a8");
         assert_eq!(id, app_doc_id("Title", "Body"));
         assert!(api::is_doc_id(&id), "{id}");
         assert_eq!(id.len(), 40);
@@ -400,6 +418,36 @@ mod tests {
         assert_eq!(err.code, "INVALID_ARGUMENT");
         let err = create(&temp.store, "", None, false, &["Body".to_owned()]).unwrap_err();
         assert_eq!(err.code, "INVALID_ARGUMENT");
+        let oversized = dir.join("oversized.md");
+        fs::write(&oversized, "b".repeat(MAX_MARKDOWN_BYTES + 1)).expect("write oversized file");
+        let err = create(&temp.store, "Title", Some(&oversized), false, &[]).unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn read_limited_stops_after_one_over_limit_byte() {
+        let max_body = "a".repeat(MAX_MARKDOWN_BYTES);
+        let ok = read_limited(
+            max_body.as_bytes(),
+            CloudError::new("CLOUD_LOCAL_IO", "fixture read error"),
+        )
+        .expect("body at limit is accepted");
+        assert_eq!(ok.len(), MAX_MARKDOWN_BYTES);
+        let mut over = max_body.into_bytes();
+        over.push(b'b');
+        let err = read_limited(
+            over.as_slice(),
+            CloudError::new("CLOUD_LOCAL_IO", "fixture read error"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENT");
+        let infinite = io::repeat(b'a');
+        let err = read_limited(
+            infinite,
+            CloudError::new("CLOUD_LOCAL_IO", "fixture read error"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "INVALID_ARGUMENT");
     }
 
     #[test]
@@ -446,6 +494,12 @@ mod tests {
         let temp = TempStore::new();
         assert_eq!(
             list(&temp.store, None, Some(0)).unwrap_err().code,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(
+            list(&temp.store, None, Some(MAX_LIST_LIMIT + 1))
+                .unwrap_err()
+                .code,
             "INVALID_ARGUMENT"
         );
         assert_eq!(

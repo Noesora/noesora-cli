@@ -122,7 +122,7 @@ struct KbGetDocumentArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct KbCreateDocumentArgs {
-    /// One-line note title, at most 200 characters.
+    /// One-line note title, at most 200 UTF-16 code units.
     title: String,
     /// Note Markdown body, at most 256 KiB UTF-8.
     markdown: String,
@@ -282,8 +282,8 @@ impl AppMcp {
         &self,
         Parameters(args): Parameters<KbListDocumentsArgs>,
     ) -> CallToolResult {
-        if args.limit == Some(0) {
-            return invalid_argument("Cloud KB document limit must be positive.");
+        if let Err(error) = super::app::validate_limit(args.limit) {
+            return invalid_argument(&error.message);
         }
         let offset = args.offset;
         let limit = args.limit;
@@ -827,6 +827,15 @@ mod tests {
                 "INVALID_ARGUMENT"
             );
         }
+        let list = runtime.block_on(mcp.kb_list_documents(Parameters(KbListDocumentsArgs {
+            offset: None,
+            limit: Some(101),
+        })));
+        assert_eq!(list.is_error, Some(true));
+        assert_eq!(
+            list.structured_content.expect("error body")["code"],
+            "INVALID_ARGUMENT"
+        );
         assert!(server.finish().is_empty());
     }
 }

@@ -329,9 +329,13 @@ fn app_commands_require_login_and_reject_bad_arguments() {
     assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
     assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
 
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 6] = [
         (
             &["app", "list", "--limit", "0", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (
+            &["app", "list", "--limit", "101", "--json"],
             "INVALID_ARGUMENT",
         ),
         (
