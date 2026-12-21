@@ -4,20 +4,25 @@
 //! server keep their existing offline behavior.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Subcommand;
 use noesora_engine::Store;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 pub(crate) mod api;
+pub(crate) mod app;
 pub(crate) mod auth;
 pub(crate) mod local;
 pub(crate) mod mcp;
 pub(crate) mod sync;
 
 pub(crate) const DEFAULT_API_ORIGIN: &str = "https://api.noesora.xyz";
+pub(crate) const DEFAULT_APP_ORIGIN: &str = "https://app.noesora.xyz";
 pub(crate) const API_ORIGIN_ENV: &str = "NOESORA_CLOUD_API_ORIGIN";
+const APP_DOC_ID_DOMAIN: &[u8] = b"noesora.cloud-kb.app-doc-id/v1\0";
 
 #[derive(Subcommand)]
 pub(crate) enum CloudCommand {
@@ -34,6 +39,57 @@ pub(crate) enum CloudCommand {
     /// Remove the stored Cloud credential and account metadata.
     Logout,
     /// Serve the personal Cloud KB as a read-only MCP stdio server.
+    Mcp,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AppCommand {
+    /// Open the personal Cloud app in the default browser.
+    Open {
+        /// Print the app URL without launching a browser.
+        #[arg(long)]
+        print: bool,
+    },
+    /// Show the local Cloud connection state and app origin.
+    Status,
+    /// List Cloud KB document summaries.
+    List {
+        /// Zero-based document offset.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Maximum documents to return (Cloud KB default 20, maximum 100).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Read one Cloud KB document by doc_id.
+    Get {
+        /// Cloud KB document ID returned by `app list` or `app search`.
+        doc_id: String,
+    },
+    /// Search Cloud KB notes for cited spans.
+    Search {
+        /// Search query text.
+        query: String,
+        /// hybrid (default), text, or semantic.
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
+    },
+    /// Create a Markdown note in the personal Cloud KB.
+    Create {
+        /// One-line note title.
+        #[arg(long)]
+        title: String,
+        /// Read Markdown from a file.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["stdin", "body"])]
+        file: Option<PathBuf>,
+        /// Read Markdown from standard input.
+        #[arg(long, conflicts_with = "body")]
+        stdin: bool,
+        /// Markdown body passed as arguments; joined with newlines.
+        #[arg(value_name = "BODY")]
+        body: Vec<String>,
+    },
+    /// Serve the personal Cloud app as an MCP stdio server with read and create tools.
     Mcp,
 }
 
@@ -71,6 +127,7 @@ impl CloudError {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct CloudOutput {
     pub(crate) payload: Value,
     pub(crate) text: String,
@@ -121,6 +178,68 @@ pub(crate) fn run(command: CloudCommand, json_output: bool) -> ExitCode {
         Ok(output) => emit_output(json_output, output),
         Err(err) => emit_error(json_output, err),
     }
+}
+
+pub(crate) fn run_app(command: AppCommand, json_output: bool) -> ExitCode {
+    match command {
+        AppCommand::Mcp => return mcp::run_app(),
+        AppCommand::Open { print } => {
+            return match app::open(print) {
+                Ok(output) => emit_output(json_output, output),
+                Err(err) => emit_error(json_output, err),
+            };
+        }
+        _ => {}
+    }
+    let store = match crate::config::open_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return emit_error(
+                json_output,
+                CloudError::new("CLOUD_LOCAL_STORE", err.to_string()),
+            )
+        }
+    };
+    let result = match command {
+        AppCommand::Status => app::status(&store),
+        AppCommand::List { offset, limit } => app::list(&store, offset, limit),
+        AppCommand::Get { doc_id } => app::get(&store, &doc_id),
+        AppCommand::Search { query, mode } => app::search(&store, &query, &mode),
+        AppCommand::Create {
+            title,
+            file,
+            stdin,
+            body,
+        } => app::create(&store, &title, file.as_deref(), stdin, &body),
+        AppCommand::Open { .. } | AppCommand::Mcp => unreachable!("handled above"),
+    };
+    match result {
+        Ok(output) => emit_output(json_output, output),
+        Err(err) => emit_error(json_output, err),
+    }
+}
+
+/// Format 32 digest bytes as a Cloud KB document id: version 8 and RFC 4122 variant bits.
+pub(crate) fn format_doc_uuid(bytes: &[u8; 32]) -> String {
+    let mut bytes = *bytes;
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "doc_{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Stable Cloud KB document ID for an app-created note.
+pub(crate) fn app_doc_id(title: &str, markdown: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(APP_DOC_ID_DOMAIN);
+    hasher.update((title.len() as u32).to_be_bytes());
+    hasher.update(title.as_bytes());
+    hasher.update(markdown.as_bytes());
+    let bytes: [u8; 32] = hasher.finalize().into();
+    format_doc_uuid(&bytes)
 }
 
 fn emit_output(json_output: bool, output: CloudOutput) -> ExitCode {

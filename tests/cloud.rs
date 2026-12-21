@@ -133,7 +133,7 @@ fn help_discovers_optional_cloud_and_its_subcommands() {
     assert!(text.contains("cloud"), "{text}");
     assert!(text.contains("noesora cloud connect"), "{text}");
     assert!(
-        text.contains("Only Cloud commands use the network"),
+        text.contains("Only Cloud and app commands use the network"),
         "{text}"
     );
 
@@ -235,4 +235,159 @@ fn invalid_cloud_origin_fails_as_json_without_network() {
     assert_eq!(value["ok"], false);
     assert_eq!(value["code"], "INVALID_CLOUD_ORIGIN");
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+}
+
+#[test]
+fn app_commands_are_in_help_and_open_print_needs_no_account() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+
+    let help = output(&mut bin(&home, &cwd).arg("--help"), "top-level help");
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).expect("UTF-8 help");
+    assert!(text.contains("app"), "{text}");
+    assert!(text.contains("noesora app --help"), "{text}");
+
+    let app_help = output(&mut bin(&home, &cwd).args(["app", "--help"]), "app help");
+    assert!(app_help.status.success());
+    let text = String::from_utf8(app_help.stdout).expect("UTF-8 app help");
+    for command in ["open", "status", "list", "get", "search", "create", "mcp"] {
+        assert!(text.contains(command), "missing {command}: {text}");
+    }
+    let create_help = output(
+        &mut bin(&home, &cwd).args(["app", "create", "--help"]),
+        "app create help",
+    );
+    assert!(create_help.status.success());
+    let text = String::from_utf8(create_help.stdout).expect("UTF-8 create help");
+    for flag in ["--title", "--file", "--stdin"] {
+        assert!(text.contains(flag), "missing {flag}: {text}");
+    }
+    let open_help = output(
+        &mut bin(&home, &cwd).args(["app", "open", "--help"]),
+        "app open help",
+    );
+    assert!(open_help.status.success());
+    assert!(String::from_utf8_lossy(&open_help.stdout).contains("--print"));
+
+    let printed = output(
+        &mut bin(&home, &cwd).args(["app", "open", "--print"]),
+        "app open print",
+    );
+    assert!(printed.status.success(), "{printed:?}");
+    assert_eq!(
+        String::from_utf8(printed.stdout).expect("UTF-8 open print"),
+        "https://app.noesora.xyz\n"
+    );
+    assert!(printed.stderr.is_empty());
+
+    let (json, value) = json_output(
+        &mut bin(&home, &cwd).args(["app", "open", "--print", "--json"]),
+        "app open print JSON",
+    );
+    assert!(json.status.success(), "{json:?}");
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "app open");
+    assert_eq!(value["url"], "https://app.noesora.xyz");
+    assert_eq!(value["opened"], false);
+}
+
+#[test]
+fn app_commands_require_login_and_reject_bad_arguments() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    init(&home, &cwd);
+
+    let (status, value) = json_output(
+        &mut bin(&home, &cwd).args(["app", "status", "--json"]),
+        "app status JSON without an account",
+    );
+    assert!(status.status.success());
+    assert!(status.stderr.is_empty());
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["command"], "app status");
+    assert_eq!(value["connected"], false);
+    assert_eq!(value["app_origin"], "https://app.noesora.xyz");
+    let text_status = output(
+        &mut bin(&home, &cwd).args(["app", "status"]),
+        "app status text without an account",
+    );
+    assert!(text_status.status.success());
+    let text = String::from_utf8(text_status.stdout).expect("UTF-8 app status");
+    assert!(text.contains("Cloud: not connected"), "{text}");
+    assert!(text.contains("App: https://app.noesora.xyz"), "{text}");
+
+    let (list, value) = json_output(
+        &mut bin(&home, &cwd).args(["app", "list", "--json"]),
+        "app list JSON without an account",
+    );
+    assert_eq!(list.status.code(), Some(2), "{list:?}");
+    assert!(list.stderr.is_empty(), "{list:?}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
+    assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
+
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["app", "list", "--limit", "0", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (
+            &["app", "get", "../not-a-doc", "--json"],
+            "INVALID_CLOUD_DOCUMENT_ID",
+        ),
+        (&["app", "search", "", "--json"], "INVALID_ARGUMENT"),
+        (
+            &["app", "search", "needle", "--mode", "bogus", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (
+            &["app", "create", "--title", "Title", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+    ];
+    for (args, expected) in cases {
+        let (out, value) = json_output(&mut bin(&home, &cwd).args(args), "app invalid argument");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        assert_eq!(value["ok"], false, "{args:?}");
+        assert_eq!(value["code"], expected, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+    }
+
+    let (blank_title, value) = json_output(
+        &mut bin(&home, &cwd).args(["app", "create", "--title", "  ", "Body", "--json"]),
+        "app create blank title",
+    );
+    assert_eq!(blank_title.status.code(), Some(2));
+    assert_eq!(value["code"], "INVALID_ARGUMENT");
+
+    let missing = fixture.dir("cwd").join("missing.md");
+    let (out, value) = json_output(
+        &mut bin(&home, &cwd).args([
+            "app",
+            "create",
+            "--title",
+            "Title",
+            "--file",
+            missing.to_str().expect("UTF-8 path"),
+            "--json",
+        ]),
+        "app create missing file",
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(value["code"], "CLOUD_LOCAL_IO");
+
+    let mcp = output(
+        &mut bin(&home, &cwd).args(["app", "mcp"]),
+        "app mcp without an account",
+    );
+    assert_eq!(mcp.status.code(), Some(2), "{mcp:?}");
+    assert!(
+        mcp.stdout.is_empty(),
+        "MCP stdout must stay protocol-only: {mcp:?}"
+    );
+    assert!(String::from_utf8_lossy(&mcp.stderr).contains("Cloud is not connected"));
 }

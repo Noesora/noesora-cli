@@ -1,4 +1,4 @@
-//! Read-only personal Cloud KB MCP stdio server.
+//! Personal Cloud KB MCP stdio servers: read-only Cloud MCP and read-create app MCP.
 //!
 //! Stdout is reserved for MCP protocol frames; startup failures and diagnostics go to stderr.
 
@@ -20,9 +20,18 @@ use super::auth::{self, CloudAccountV1, CredentialStore, OsCredentialStore};
 use super::CloudError;
 
 const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. This server is read-only. It searches and reads only the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents.";
+const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents.";
 
 pub(crate) fn run() -> ExitCode {
-    match serve() {
+    emit_run(serve())
+}
+
+pub(crate) fn run_app() -> ExitCode {
+    emit_run(serve_app())
+}
+
+fn emit_run(result: Result<(), String>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(
@@ -35,13 +44,35 @@ pub(crate) fn run() -> ExitCode {
     }
 }
 
-fn serve() -> Result<(), String> {
+fn connected_account() -> Result<(CloudAccountV1, CloudApi), String> {
     let store: Store = crate::config::open_store().map_err(|err| err.to_string())?;
     let account = auth::load_account(&store)
         .map_err(|err| err.message)?
         .ok_or_else(|| "Cloud is not connected. Run `noesora cloud connect` first.".to_owned())?;
     let api = CloudApi::new(&account.api_origin).map_err(|err| err.message)?;
+    Ok((account, api))
+}
+
+fn serve() -> Result<(), String> {
+    let (account, api) = connected_account()?;
     let service = CloudMcp::new(account, api, Arc::new(OsCredentialStore));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())?;
+    runtime.block_on(async {
+        let running = service
+            .serve(rmcp::transport::stdio())
+            .await
+            .map_err(|err| err.to_string())?;
+        running.waiting().await.map_err(|err| err.to_string())?;
+        Ok(())
+    })
+}
+
+fn serve_app() -> Result<(), String> {
+    let (account, api) = connected_account()?;
+    let service = AppMcp::new(account, api, Arc::new(OsCredentialStore));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -89,6 +120,31 @@ struct KbGetDocumentArgs {
     doc_id: String,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct KbCreateDocumentArgs {
+    /// One-line note title, at most 200 characters.
+    title: String,
+    /// Note Markdown body, at most 256 KiB UTF-8.
+    markdown: String,
+}
+
+async fn api_call<F>(
+    account: CloudAccountV1,
+    api: CloudApi,
+    credentials: Arc<dyn CredentialStore>,
+    call: F,
+) -> CallToolResult
+where
+    F: FnOnce(&CloudApi, &str) -> Result<Value, CloudError> + Send + 'static,
+{
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, CloudError> {
+        let token = auth::access_token_for(credentials.as_ref(), &account)?;
+        call(&api, &token)
+    })
+    .await;
+    api_result(result)
+}
+
 #[tool_router]
 impl CloudMcp {
     pub(crate) fn new(
@@ -116,15 +172,13 @@ impl CloudMcp {
             return invalid_argument("Cloud KB search mode must be hybrid, text, or semantic.");
         }
         let query = args.query;
-        let account = self.account.clone();
-        let api = self.api.clone();
-        let credentials = self.credentials.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<Value, CloudError> {
-            let token = auth::access_token_for(credentials.as_ref(), &account)?;
-            api.search(&token, &query, &mode)
-        })
-        .await;
-        api_result(result)
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.search(token, &query, &mode),
+        )
+        .await
     }
 
     #[tool(
@@ -137,15 +191,15 @@ impl CloudMcp {
         if args.limit == Some(0) {
             return invalid_argument("Cloud KB document limit must be positive.");
         }
-        let account = self.account.clone();
-        let api = self.api.clone();
-        let credentials = self.credentials.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<Value, CloudError> {
-            let token = auth::access_token_for(credentials.as_ref(), &account)?;
-            api.list_documents(&token, args.offset, args.limit)
-        })
-        .await;
-        api_result(result)
+        let offset = args.offset;
+        let limit = args.limit;
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.list_documents(token, offset, limit),
+        )
+        .await
     }
 
     #[tool(
@@ -159,15 +213,13 @@ impl CloudMcp {
             return invalid_argument("Cloud KB document IDs must match doc_<uuid>.");
         }
         let doc_id = args.doc_id;
-        let account = self.account.clone();
-        let api = self.api.clone();
-        let credentials = self.credentials.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<Value, CloudError> {
-            let token = auth::access_token_for(credentials.as_ref(), &account)?;
-            api.get_document(&token, &doc_id)
-        })
-        .await;
-        api_result(result)
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.get_document(token, &doc_id),
+        )
+        .await
     }
 }
 
@@ -176,6 +228,124 @@ impl ServerHandler for CloudMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(CLOUD_INSTRUCTIONS)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AppMcp {
+    account: CloudAccountV1,
+    api: CloudApi,
+    credentials: Arc<dyn CredentialStore>,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router]
+impl AppMcp {
+    pub(crate) fn new(
+        account: CloudAccountV1,
+        api: CloudApi,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> Self {
+        Self {
+            account,
+            api,
+            credentials,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Search the personal Cloud KB for cited evidence. Returns the Cloud KB search response JSON unchanged: schema, mode, hits (doc_id, title, scope, trust_tier, locator, span_start, span_end, doc_sha256, text), refused, and reason. A refusal or no hits means there is no evidence; do not guess."
+    )]
+    async fn kb_search(&self, Parameters(args): Parameters<KbSearchArgs>) -> CallToolResult {
+        let mode = args.mode.unwrap_or_else(|| "hybrid".to_owned());
+        if args.query.is_empty() {
+            return invalid_argument("Cloud KB search query must be non-empty.");
+        }
+        if !matches!(mode.as_str(), "hybrid" | "text" | "semantic") {
+            return invalid_argument("Cloud KB search mode must be hybrid, text, or semantic.");
+        }
+        let query = args.query;
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.search(token, &query, &mode),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), and next_offset. Optional offset and limit page through the list."
+    )]
+    async fn kb_list_documents(
+        &self,
+        Parameters(args): Parameters<KbListDocumentsArgs>,
+    ) -> CallToolResult {
+        if args.limit == Some(0) {
+            return invalid_argument("Cloud KB document limit must be positive.");
+        }
+        let offset = args.offset;
+        let limit = args.limit;
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.list_documents(token, offset, limit),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read one personal Cloud KB document by doc_id. Returns the Cloud KB document response JSON unchanged: schema, doc_id, metadata, and markdown. This tool never modifies the document."
+    )]
+    async fn kb_get_document(
+        &self,
+        Parameters(args): Parameters<KbGetDocumentArgs>,
+    ) -> CallToolResult {
+        if !super::api::is_doc_id(&args.doc_id) {
+            return invalid_argument("Cloud KB document IDs must match doc_<uuid>.");
+        }
+        let doc_id = args.doc_id;
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.get_document(token, &doc_id),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Create one personal Cloud KB document from a title and Markdown. Returns the saved Cloud KB document response JSON unchanged: schema, doc_id, title, sha256, byte_length, revision, scope, trust_tier, timestamps, and markdown. The document ID is derived from the title and Markdown, so repeating the same call returns the same document. This tool never updates or deletes documents."
+    )]
+    async fn kb_create_document(
+        &self,
+        Parameters(args): Parameters<KbCreateDocumentArgs>,
+    ) -> CallToolResult {
+        if let Err(error) = super::app::validate_create_fields(&args.title, &args.markdown) {
+            return invalid_argument(&error.message);
+        }
+        let title = args.title;
+        let markdown = args.markdown;
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| {
+                super::app::create_document_with(api, token, &title, &markdown)
+                    .map(|created| created.document)
+            },
+        )
+        .await
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for AppMcp {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(APP_INSTRUCTIONS)
     }
 }
 
@@ -519,5 +689,144 @@ mod tests {
             requests[2].headers.get("authorization").map(String::as_str),
             Some("Bearer refreshed-access")
         );
+    }
+
+    #[test]
+    fn app_tool_router_exposes_read_and_create_tools_with_bounded_instructions() {
+        let (account, credentials) = fixture();
+        let api = CloudApi::new(&account.api_origin).expect("API client");
+        let mcp = AppMcp::new(account, api, credentials);
+        let router = AppMcp::tool_router();
+        let mut names: Vec<String> = router
+            .list_all()
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "kb_create_document",
+                "kb_get_document",
+                "kb_list_documents",
+                "kb_search"
+            ]
+        );
+        let info = ServerHandler::get_info(&mcp);
+        let instructions = info.instructions.unwrap_or_default();
+        assert!(instructions.contains("never updates or deletes"));
+        assert!(instructions.contains("personal"));
+        assert!(instructions.contains("doc_sha256"));
+        for tool in router.list_all() {
+            assert!(
+                !tool.name.contains("delete") && !tool.name.contains("update"),
+                "unexpected mutation tool {}",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn app_kb_create_document_sends_exact_write_and_repeats_unchanged() {
+        let title = "MCP create note";
+        let markdown = "# MCP create note\n\nCreated through the app MCP.\n";
+        let doc_id = super::super::app_doc_id(title, markdown);
+        let saved = json!({
+            "schema": "noesora.cloud-kb.document/v1",
+            "doc_id": doc_id,
+            "title": title,
+            "sha256": format!("sha256:{}", "d".repeat(64)),
+            "byte_length": markdown.len(),
+            "revision": 1,
+            "scope": "personal",
+            "trust_tier": "personal-unattested",
+            "created_at": "2026-12-21T00:00:00.000Z",
+            "updated_at": "2026-12-21T00:00:00.000Z",
+            "markdown": markdown,
+        });
+        let server = TestServer::start(vec![
+            TestReply::status_json(201, saved.clone()),
+            TestReply::status_json(200, saved.clone()),
+        ]);
+        let account = test_account(&server.origin);
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(
+                    &account,
+                    "fixture-access-token",
+                    u64::MAX - 1,
+                    Some("refresh"),
+                ),
+            )
+            .expect("seed memory credential");
+        let api = CloudApi::new(&server.origin).expect("API client");
+        let mcp = AppMcp::new(account, api, credentials);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let first = runtime.block_on(mcp.kb_create_document(Parameters(KbCreateDocumentArgs {
+            title: title.to_owned(),
+            markdown: markdown.to_owned(),
+        })));
+        assert_eq!(first.is_error, Some(false));
+        assert_eq!(first.structured_content, Some(saved.clone()));
+        let second = runtime.block_on(mcp.kb_create_document(Parameters(KbCreateDocumentArgs {
+            title: title.to_owned(),
+            markdown: markdown.to_owned(),
+        })));
+        assert_eq!(second.is_error, Some(false));
+        assert_eq!(second.structured_content, Some(saved));
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.method, "PUT");
+            assert_eq!(request.path, format!("/v1/me/kb/documents/{doc_id}"));
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some("Bearer fixture-access-token")
+            );
+            let body: Value = serde_json::from_slice(&request.body).expect("PUT body JSON");
+            assert_eq!(
+                body,
+                json!({
+                    "schema": "noesora.cloud-kb.document-write/v1",
+                    "title": title,
+                    "markdown": markdown,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn app_create_rejects_bad_arguments_without_network() {
+        let server = TestServer::start(vec![]);
+        let account = test_account(&server.origin);
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let api = CloudApi::new(&server.origin).expect("API client");
+        let mcp = AppMcp::new(account, api, credentials);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let cases = [
+            ("  ".to_owned(), "Body".to_owned()),
+            ("Title".to_owned(), String::new()),
+            ("a".repeat(201), "Body".to_owned()),
+            ("Title".to_owned(), "b".repeat(256 * 1024 + 1)),
+        ];
+        for (title, markdown) in cases {
+            let result = runtime.block_on(
+                mcp.kb_create_document(Parameters(KbCreateDocumentArgs { title, markdown })),
+            );
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(
+                result.structured_content.expect("error body")["code"],
+                "INVALID_ARGUMENT"
+            );
+        }
+        assert!(server.finish().is_empty());
     }
 }

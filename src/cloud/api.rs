@@ -34,8 +34,8 @@ pub(crate) struct AuthMetadata {
 
 #[derive(Debug)]
 pub(crate) enum PutOutcome {
-    Created,
-    Unchanged,
+    Created(Value),
+    Unchanged(Value),
     Conflict(CloudError),
 }
 
@@ -176,8 +176,8 @@ impl CloudApi {
         let response = self.send(Method::PUT, url, Some(token), Some(&body))?;
         let (status, value) = read_json(status_and_body(response)?)?;
         match status {
-            201 => Ok(PutOutcome::Created),
-            200 => Ok(PutOutcome::Unchanged),
+            201 => Ok(PutOutcome::Created(value)),
+            200 => Ok(PutOutcome::Unchanged(value)),
             409 => {
                 let error = public_error(status, &value, Some("DOCUMENT_REVISION_MISMATCH"));
                 Ok(PutOutcome::Conflict(error))

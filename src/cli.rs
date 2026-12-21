@@ -14,7 +14,7 @@ use crate::{config, mcp, memory_policy::MemoryPolicy};
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Optional Cloud: run `noesora cloud connect` to sign in and sync note and handoff records to your personal Cloud Knowledge Base.\nOnly Cloud commands use the network. Local commands and local MCP stay offline."
+    after_help = "Optional Cloud: run `noesora cloud connect` to sign in and sync note and handoff records to your personal Cloud Knowledge Base.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOnly Cloud and app commands use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -111,6 +111,11 @@ enum Command {
     Cloud {
         #[command(subcommand)]
         action: crate::cloud::CloudCommand,
+    },
+    /// Control the personal Cloud app and serve a read-write app MCP server.
+    App {
+        #[command(subcommand)]
+        action: crate::cloud::AppCommand,
     },
 }
 
@@ -273,6 +278,7 @@ pub fn run() -> ExitCode {
             }
         }
         Command::Cloud { action } => crate::cloud::run(action, json),
+        Command::App { action } => crate::cloud::run_app(action, json),
         command => match config::open_store() {
             Ok(store) => {
                 if json {
@@ -550,7 +556,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             }
             Err(err) => fail(json_output, err),
         },
-        Command::Cloud { .. } | Command::Mcp { .. } | Command::Tui => {
+        Command::Cloud { .. } | Command::App { .. } | Command::Mcp { .. } | Command::Tui => {
             unreachable!("handled before opening the store")
         }
     }
