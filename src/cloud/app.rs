@@ -311,10 +311,7 @@ pub(crate) fn validate_limit(limit: Option<usize>) -> Result<(), CloudError> {
 
 fn validate_doc_id(doc_id: &str) -> Result<(), CloudError> {
     if !api::is_doc_id(doc_id) {
-        return Err(CloudError::new(
-            "INVALID_CLOUD_DOCUMENT_ID",
-            "Cloud KB document IDs must match doc_<uuid>.",
-        ));
+        return Err(api::invalid_document_id());
     }
     Ok(())
 }
@@ -354,11 +351,17 @@ fn read_create_body(
     }
     if let Some(path) = file {
         let file = fs::File::open(path).map_err(|_| {
-            CloudError::new("CLOUD_LOCAL_IO", "Could not read the Cloud note file.")
+            CloudError::new(
+                "CLOUD_LOCAL_IO",
+                "Could not open the Cloud note file. Check the path and file permissions, then retry.",
+            )
         })?;
         return read_limited(
             file,
-            CloudError::new("CLOUD_LOCAL_IO", "Could not read the Cloud note file."),
+            CloudError::new(
+                "CLOUD_LOCAL_IO",
+                "Could not read the Cloud note file. Check the file and retry.",
+            ),
         );
     }
     if stdin {
@@ -366,7 +369,7 @@ fn read_create_body(
             io::stdin().lock(),
             CloudError::new(
                 "CLOUD_LOCAL_IO",
-                "Could not read Cloud note Markdown from stdin.",
+                "Could not read Cloud note Markdown from stdin. Pipe Markdown to stdin or pass --file <PATH> or BODY.",
             ),
         );
     }
@@ -613,9 +616,12 @@ mod tests {
                 .code,
             "INVALID_ARGUMENT"
         );
-        assert_eq!(
-            get(&temp.store, "../not-a-doc").unwrap_err().code,
-            "INVALID_CLOUD_DOCUMENT_ID"
+        let bad_id = get(&temp.store, "../not-a-doc").unwrap_err();
+        assert_eq!(bad_id.code, "INVALID_CLOUD_DOCUMENT_ID");
+        assert!(
+            bad_id.message.contains("noesora app list"),
+            "{}",
+            bad_id.message
         );
         assert_eq!(
             search(&temp.store, "", "hybrid").unwrap_err().code,

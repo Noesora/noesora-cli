@@ -118,10 +118,7 @@ impl CloudApi {
 
     pub(crate) fn get_document(&self, token: &str, doc_id: &str) -> Result<Value, CloudError> {
         if !is_doc_id(doc_id) {
-            return Err(CloudError::new(
-                "INVALID_CLOUD_DOCUMENT_ID",
-                "Cloud KB document IDs must match doc_<uuid>.",
-            ));
+            return Err(invalid_document_id());
         }
         let url = self.endpoint(&format!("/v1/me/kb/documents/{doc_id}"))?;
         self.get_json_url(url, Some(token))
@@ -166,10 +163,7 @@ impl CloudApi {
         markdown: &str,
     ) -> Result<PutOutcome, CloudError> {
         if !is_doc_id(doc_id) {
-            return Err(CloudError::new(
-                "INVALID_CLOUD_DOCUMENT_ID",
-                "Cloud KB document IDs must match doc_<uuid>.",
-            ));
+            return Err(invalid_document_id());
         }
         let url = self.endpoint(&format!("/v1/me/kb/documents/{doc_id}"))?;
         let body = DocumentWrite {
@@ -223,9 +217,15 @@ impl CloudApi {
         }
         request.send().map_err(|error| {
             if error.is_timeout() {
-                CloudError::new("CLOUD_OFFLINE", "Cloud request timed out.")
+                CloudError::new(
+                    "CLOUD_OFFLINE",
+                    "Cloud request timed out. Check your network and retry.",
+                )
             } else {
-                CloudError::new("CLOUD_OFFLINE", "Cloud could not be reached.")
+                CloudError::new(
+                    "CLOUD_OFFLINE",
+                    "Cloud could not be reached. Check your network and retry.",
+                )
             }
         })
     }
@@ -243,7 +243,12 @@ fn status_and_body(response: Response) -> Result<RawResponse, CloudError> {
         .to_owned();
     let bytes = response
         .bytes()
-        .map_err(|_| CloudError::new("CLOUD_OFFLINE", "Cloud response was interrupted."))?
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "Cloud response was interrupted. Retry the request.",
+            )
+        })?
         .to_vec();
     Ok((status, bytes, content_type))
 }
@@ -259,7 +264,7 @@ fn read_json(raw: RawResponse) -> Result<(u16, Value), CloudError> {
     if !is_json {
         return Err(CloudError::new(
             "CLOUD_HTTP_ERROR",
-            format!("Cloud returned HTTP {status} without a JSON response."),
+            format!("Cloud returned HTTP {status} without a JSON response. Retry the request; if it repeats, run `noesora cloud status`."),
         )
         .with_http(status));
     }
@@ -304,6 +309,13 @@ pub(crate) fn is_doc_id(value: &str) -> bool {
         }
     }
     true
+}
+
+pub(crate) fn invalid_document_id() -> CloudError {
+    CloudError::new(
+        "INVALID_CLOUD_DOCUMENT_ID",
+        "Cloud KB document IDs must match doc_<uuid>. Run `noesora app list` to get a valid doc_id.",
+    )
 }
 
 pub(crate) fn parse_origin(value: &str) -> Result<Url, CloudError> {

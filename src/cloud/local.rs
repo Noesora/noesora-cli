@@ -28,18 +28,21 @@ pub(crate) fn read_account_bytes(store: &Store) -> Result<Option<Vec<u8>>, Cloud
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(CloudError::new(
             "CLOUD_LOCAL_IO",
-            "Could not read Cloud account metadata.",
+            "Could not read Cloud account metadata. Check permissions on the Noesora store, or run `noesora cloud connect` to rebuild it.",
         )),
     }
 }
 
 pub(crate) fn write_account_bytes(store: &Store, bytes: &[u8]) -> Result<(), CloudError> {
     let path = account_path(store);
-    let directory = path
-        .parent()
-        .ok_or_else(|| CloudError::new("CLOUD_LOCAL_IO", "Cloud account path has no parent."))?;
+    let directory = path.parent().ok_or_else(|| {
+        CloudError::new(
+            "CLOUD_LOCAL_IO",
+            "Cloud account path has no parent. Check the Noesora store path and retry.",
+        )
+    })?;
     fs::create_dir_all(directory)
-        .map_err(|_| CloudError::new("CLOUD_LOCAL_IO", "Could not create Cloud sidecar folder."))?;
+        .map_err(|_| CloudError::new("CLOUD_LOCAL_IO", "Could not create Cloud sidecar folder. Check permissions on the Noesora store and retry."))?;
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = directory.join(format!(
         ".account.json.{}.{}.tmp",
@@ -65,7 +68,7 @@ pub(crate) fn write_account_bytes(store: &Store, bytes: &[u8]) -> Result<(), Clo
         let _ = fs::remove_file(&temporary);
         return Err(CloudError::new(
             "CLOUD_LOCAL_IO",
-            format!("Could not write Cloud account metadata: {error}"),
+            format!("Could not write Cloud account metadata: {error}. Check permissions on the Noesora store and retry."),
         ));
     }
     Ok(())
@@ -77,7 +80,7 @@ pub(crate) fn remove_account(store: &Store) -> Result<bool, CloudError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(CloudError::new(
             "CLOUD_LOCAL_IO",
-            "Could not remove Cloud account metadata.",
+            "Could not remove Cloud account metadata. Check permissions on the Noesora store and retry.",
         )),
     }
 }

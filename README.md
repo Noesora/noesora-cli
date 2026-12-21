@@ -91,7 +91,7 @@ Limits: only `note` and `handoff` records are sent. Raw sessions, transcripts, t
 }
 ```
 
-The server reads the keyring credential for the stored account and refreshes it near expiry. Its tools are `kb_search` (`query`, optional `mode`: `hybrid` default, `text`, or `semantic`), `kb_list_documents` (optional `offset` and `limit`), and `kb_get_document` (`doc_id`). Every call goes to the live Cloud API and returns the API response JSON in structured content. The server exposes only these three read-only tools. Its instructions require citations from returned fields and a clear no-evidence statement when search refuses or returns no hits. Stdout carries MCP protocol frames only; diagnostics go to stderr.
+The server reads the keyring credential for the stored account and refreshes it near expiry. Its tools are `kb_search` (`query`, optional `mode`: `hybrid` default, `text`, or `semantic`), `kb_list_documents` (optional `offset` and `limit`), and `kb_get_document` (`doc_id`). Every call goes to the live Cloud API and returns the API response JSON in structured content. The server exposes only these three read-only tools. Its instructions require citations from returned fields, a clear no-evidence statement when search refuses or returns no hits, and a stop-and-ask-user handoff for login or credential errors. Stdout carries MCP protocol frames only; diagnostics go to stderr.
 
 ### App commands
 
@@ -107,7 +107,7 @@ noesora app create --title <TITLE> [--file <PATH> | --stdin | BODY...]
 noesora app billing
 ```
 
-`app open` launches `https://app.noesora.xyz` in the default browser; `--print` prints the URL only. `app status` reports the local connection state, API origin, and app origin. `app list`, `app get`, and `app search` return the Cloud API response fields. `app search` defaults to `hybrid`. Input errors return `INVALID_ARGUMENT` or `INVALID_CLOUD_DOCUMENT_ID` with exit 2 before any network call; a missing account returns `CLOUD_LOGIN_REQUIRED`.
+`app open` launches `https://app.noesora.xyz` in the default browser; `--print` prints the URL only. `app status` reports the local connection state, API origin, and app origin. `app list`, `app get`, and `app search` return the Cloud API response fields. `app search` defaults to `hybrid`. Input errors return `INVALID_ARGUMENT` or `INVALID_CLOUD_DOCUMENT_ID` with exit 2 before any network call; a missing account returns `CLOUD_LOGIN_REQUIRED`. When a failure needs user action, the `error` text names the next command or step, for example `noesora cloud connect` or `noesora app list`.
 
 `app billing` is read-only `GET /v1/me/billing`. JSON output returns the billing overview fields plus `ok: true` and `command: "app billing"`. Text output prints plan, usage, payment method, credits, and invoices. A missing route, 503, or malformed body returns a typed error and exit 2, never fake zero usage or credits. Live billing requires the cloud deploy that includes `b60d1f9`.
 
