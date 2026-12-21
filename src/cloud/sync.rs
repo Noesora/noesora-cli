@@ -31,6 +31,15 @@ pub(crate) struct SyncSummary {
     pub(crate) failed: usize,
     pub(crate) records: usize,
     pub(crate) errors: Vec<SyncRecordError>,
+    pub(crate) nodes_created: usize,
+    pub(crate) nodes_updated: usize,
+    pub(crate) nodes_unchanged: usize,
+    pub(crate) edges_created: usize,
+    pub(crate) edges_updated: usize,
+    pub(crate) edges_unchanged: usize,
+    pub(crate) failed_batches: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) brain_errors: Vec<super::brain_sync::BrainSyncError>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,7 +63,17 @@ struct RecordRow {
 
 pub(crate) fn sync(store: &Store) -> Result<CloudOutput, CloudError> {
     let (account, token) = auth::authenticated_token(store)?;
-    let summary = sync_with_token(store, &account, &token)?;
+    let mut summary = sync_with_token(store, &account, &token)?;
+    let api = CloudApi::new(&account.api_origin)?;
+    let brain = super::brain_sync::sync_brain(store, &api, &token)?;
+    summary.nodes_created = brain.nodes_created;
+    summary.nodes_updated = brain.nodes_updated;
+    summary.nodes_unchanged = brain.nodes_unchanged;
+    summary.edges_created = brain.edges_created;
+    summary.edges_updated = brain.edges_updated;
+    summary.edges_unchanged = brain.edges_unchanged;
+    summary.failed_batches = brain.failed_batches;
+    summary.brain_errors = brain.errors;
     Ok(sync_output(summary))
 }
 
@@ -71,6 +90,14 @@ pub(crate) fn sync_with_token(
         failed: 0,
         records: records.len(),
         errors: Vec::new(),
+        nodes_created: 0,
+        nodes_updated: 0,
+        nodes_unchanged: 0,
+        edges_created: 0,
+        edges_updated: 0,
+        edges_unchanged: 0,
+        failed_batches: 0,
+        brain_errors: Vec::new(),
     };
     for record in records {
         let doc_id = doc_id_for_record(&record.id);
@@ -266,13 +293,19 @@ pub(crate) fn doc_id_for_record(record_id: &str) -> String {
 
 pub(crate) fn summary_text(summary: &SyncSummary) -> String {
     format!(
-        "Cloud KB sync: {} records, {} created, {} unchanged, {} failed.",
-        summary.records, summary.created, summary.unchanged, summary.failed
+        "Cloud sync: {} records, {} created, {} unchanged, {} failed; brain {} nodes, {} edges, {} failed batches.",
+        summary.records,
+        summary.created,
+        summary.unchanged,
+        summary.failed,
+        summary.nodes_created + summary.nodes_updated + summary.nodes_unchanged,
+        summary.edges_created + summary.edges_updated + summary.edges_unchanged,
+        summary.failed_batches
     )
 }
 
 pub(crate) fn diagnostics(summary: &SyncSummary) -> Vec<String> {
-    summary
+    let mut lines = summary
         .errors
         .iter()
         .map(|error| {
@@ -285,7 +318,18 @@ pub(crate) fn diagnostics(summary: &SyncSummary) -> Vec<String> {
                 error.record_id, error.doc_id, error.code, error.error, status
             )
         })
-        .collect()
+        .collect::<Vec<_>>();
+    for error in &summary.brain_errors {
+        let status = error
+            .http_status
+            .map(|status| format!(" [HTTP {status}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "brain batch {} failed: {}: {}{}",
+            error.batch, error.code, error.error, status
+        ));
+    }
+    lines
 }
 
 fn unsafe_record_path() -> CloudError {
@@ -296,7 +340,7 @@ fn unsafe_record_path() -> CloudError {
 }
 
 fn sync_output(summary: SyncSummary) -> CloudOutput {
-    let failed = summary.failed > 0;
+    let failed = summary.failed > 0 || summary.failed_batches > 0;
     let text = summary_text(&summary);
     let diagnostics = diagnostics(&summary);
     let mut payload = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
@@ -307,8 +351,8 @@ fn sync_output(summary: SyncSummary) -> CloudOutput {
             object.insert(
                 "error".to_owned(),
                 Value::String(format!(
-                    "{} record(s) failed to sync to the Cloud KB.",
-                    summary.failed
+                    "{} record(s), {} brain batch(es) failed to sync to the Cloud.",
+                    summary.failed, summary.failed_batches
                 )),
             );
             object.insert(
