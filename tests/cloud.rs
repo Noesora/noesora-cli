@@ -252,7 +252,9 @@ fn app_commands_are_in_help_and_open_print_needs_no_account() {
     let app_help = output(&mut bin(&home, &cwd).args(["app", "--help"]), "app help");
     assert!(app_help.status.success());
     let text = String::from_utf8(app_help.stdout).expect("UTF-8 app help");
-    for command in ["open", "status", "list", "get", "search", "create", "mcp"] {
+    for command in [
+        "open", "status", "list", "get", "search", "create", "billing", "mcp",
+    ] {
         assert!(text.contains(command), "missing {command}: {text}");
     }
     let create_help = output(
@@ -318,6 +320,16 @@ fn app_commands_require_login_and_reject_bad_arguments() {
     let text = String::from_utf8(text_status.stdout).expect("UTF-8 app status");
     assert!(text.contains("Cloud: not connected"), "{text}");
     assert!(text.contains("App: https://app.noesora.xyz"), "{text}");
+
+    let (billing, value) = json_output(
+        &mut bin(&home, &cwd).args(["app", "billing", "--json"]),
+        "app billing JSON without an account",
+    );
+    assert_eq!(billing.status.code(), Some(2), "{billing:?}");
+    assert!(billing.stderr.is_empty(), "{billing:?}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
+    assert_eq!(String::from_utf8_lossy(&billing.stdout).lines().count(), 1);
 
     let (list, value) = json_output(
         &mut bin(&home, &cwd).args(["app", "list", "--json"]),
@@ -394,4 +406,27 @@ fn app_commands_require_login_and_reject_bad_arguments() {
         "MCP stdout must stay protocol-only: {mcp:?}"
     );
     assert!(String::from_utf8_lossy(&mcp.stderr).contains("Cloud is not connected"));
+}
+
+#[test]
+fn cloud_premium_skill_manifest_documents_commands_and_citations() {
+    let skill = include_str!("../skills/noesora-cloud/SKILL.md");
+    assert!(skill.starts_with("---\nname: noesora-cloud\n"));
+    for needle in [
+        "noesora app status",
+        "noesora cloud connect",
+        "noesora app list",
+        "noesora app get",
+        "noesora app search",
+        "noesora app create",
+        "noesora app billing",
+        "noesora app mcp",
+        "doc_sha256",
+        "no_evidence",
+        "never updates or deletes",
+        "no payment write exists",
+    ] {
+        assert!(skill.contains(needle), "missing {needle}");
+    }
+    assert!(!skill.contains("noesora app delete"));
 }

@@ -127,6 +127,10 @@ impl CloudApi {
         self.get_json_url(url, Some(token))
     }
 
+    pub(crate) fn get_billing_overview(&self, token: &str) -> Result<Value, CloudError> {
+        self.get_json("/v1/me/billing", Some(token))
+    }
+
     pub(crate) fn search(
         &self,
         token: &str,
