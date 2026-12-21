@@ -371,6 +371,14 @@ fn app_commands_require_login_and_reject_bad_arguments() {
         assert_eq!(value["ok"], false, "{args:?}");
         assert_eq!(value["code"], expected, "{args:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+        if expected == "INVALID_CLOUD_DOCUMENT_ID" {
+            assert!(
+                value["error"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("noesora app list")),
+                "{args:?}: {value:?}"
+            );
+        }
     }
 
     let (blank_title, value) = json_output(
@@ -429,4 +437,21 @@ fn cloud_premium_skill_manifest_documents_commands_and_citations() {
         assert!(skill.contains(needle), "missing {needle}");
     }
     assert!(!skill.contains("noesora app delete"));
+}
+
+#[test]
+fn shipped_cloud_skill_documents_failure_follow_up() {
+    let skill = include_str!("../skills/noesora-cloud/SKILL.md");
+    for needle in [
+        "## Failures and follow-up",
+        "CLOUD_LOGIN_REQUIRED",
+        "CLOUD_OFFLINE",
+        "INVALID_CLOUD_DOCUMENT_ID",
+        "noesora app list",
+        "kb_list_documents",
+        "DOCUMENT_REVISION_MISMATCH",
+        "noesora cloud connect",
+    ] {
+        assert!(skill.contains(needle), "skill missing: {needle}");
+    }
 }

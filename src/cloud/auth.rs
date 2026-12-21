@@ -64,14 +64,14 @@ impl CredentialStore for OsCredentialStore {
         let tokens: StoredTokensV1 = serde_json::from_str(&secret).map_err(|_| {
             CloudError::new(
                 "CLOUD_CREDENTIAL_INVALID",
-                "The OS keyring contains an invalid Cloud credential.",
+                "The OS keyring contains an invalid Cloud credential. Run `noesora cloud logout` then `noesora cloud connect`.",
             )
         })?;
         validate_stored_tokens(&tokens)?;
         if tokens.api_origin != api_origin {
             return Err(CloudError::new(
                 "CLOUD_CREDENTIAL_MISMATCH",
-                "The OS keyring credential belongs to a different Cloud origin.",
+                "The OS keyring credential belongs to a different Cloud origin. Run `noesora cloud logout` then `noesora cloud connect`.",
             ));
         }
         Ok(Some(tokens))
@@ -106,7 +106,7 @@ fn keyring_entry(api_origin: &str) -> Result<Entry, CloudError> {
 fn secure_storage_error() -> CloudError {
     CloudError::new(
         "CLOUD_SECURE_STORAGE_UNAVAILABLE",
-        "The operating system keyring is unavailable. No credential was written to a file or environment variable.",
+        "The operating system keyring is unavailable. Unlock the OS keyring, then run `noesora cloud connect` again. No credential was written to a file or environment variable.",
     )
 }
 
@@ -120,7 +120,7 @@ fn validate_stored_tokens(tokens: &StoredTokensV1) -> Result<(), CloudError> {
     {
         return Err(CloudError::new(
             "CLOUD_CREDENTIAL_INVALID",
-            "The OS keyring Cloud credential is invalid.",
+            "The OS keyring Cloud credential is invalid. Run `noesora cloud logout` then `noesora cloud connect`.",
         ));
     }
     Ok(())
@@ -133,7 +133,7 @@ fn validate_binding(account: &CloudAccountV1, tokens: &StoredTokensV1) -> Result
     {
         return Err(CloudError::new(
             "CLOUD_CREDENTIAL_MISMATCH",
-            "The OS keyring Cloud credential does not match the stored account metadata.",
+            "The OS keyring Cloud credential does not match the stored account metadata. Run `noesora cloud logout` then `noesora cloud connect`.",
         ));
     }
     Ok(())
@@ -146,7 +146,7 @@ pub(crate) fn load_account(store: &Store) -> Result<Option<CloudAccountV1>, Clou
     let account: CloudAccountV1 = serde_json::from_slice(&bytes).map_err(|_| {
         CloudError::new(
             "CLOUD_ACCOUNT_INVALID",
-            "Cloud account metadata is malformed.",
+            "Cloud account metadata is malformed. Run `noesora cloud logout` then `noesora cloud connect` to rebuild it.",
         )
     })?;
     validate_account(&account)?;
@@ -157,7 +157,7 @@ fn validate_account(account: &CloudAccountV1) -> Result<(), CloudError> {
     let origin = api::parse_origin(&account.api_origin).map_err(|_| {
         CloudError::new(
             "CLOUD_ACCOUNT_INVALID",
-            "Cloud account metadata has an invalid API origin.",
+            "Cloud account metadata has an invalid API origin. Run `noesora cloud logout` then `noesora cloud connect` to rebuild it.",
         )
     })?;
     if account.schema != ACCOUNT_SCHEMA
@@ -167,7 +167,7 @@ fn validate_account(account: &CloudAccountV1) -> Result<(), CloudError> {
     {
         return Err(CloudError::new(
             "CLOUD_ACCOUNT_INVALID",
-            "Cloud account metadata does not match the supported account schema.",
+            "Cloud account metadata does not match the supported account schema. Run `noesora cloud logout` then `noesora cloud connect` to rebuild it.",
         ));
     }
     Ok(())
@@ -175,7 +175,7 @@ fn validate_account(account: &CloudAccountV1) -> Result<(), CloudError> {
 
 pub(crate) fn save_account(store: &Store, account: &CloudAccountV1) -> Result<(), CloudError> {
     let bytes = serde_json::to_vec(account).map_err(|_| {
-        CloudError::new("CLOUD_LOCAL_IO", "Could not encode Cloud account metadata.")
+        CloudError::new("CLOUD_LOCAL_IO", "Could not encode Cloud account metadata. Retry the command; if it repeats, run `noesora cloud logout` then `noesora cloud connect`.")
     })?;
     local::write_account_bytes(store, &bytes)
 }
@@ -1388,6 +1388,16 @@ mod tests {
         let error = access_token_for(&credentials, &account)
             .expect_err("mismatched binding must be rejected before refresh");
         assert_eq!(error.code, "CLOUD_CREDENTIAL_MISMATCH");
+        assert!(
+            error.message.contains("noesora cloud logout"),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("noesora cloud connect"),
+            "{}",
+            error.message
+        );
         assert!(server.finish().is_empty());
     }
 

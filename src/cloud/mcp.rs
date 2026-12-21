@@ -19,8 +19,8 @@ use super::api::CloudApi;
 use super::auth::{self, CloudAccountV1, CredentialStore, OsCredentialStore};
 use super::CloudError;
 
-const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. This server is read-only. It searches and reads only the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents.";
-const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents. billing_overview reads the plan, usage, credits, and invoices and never changes payment, credit, or invoice records.";
+const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. This server is read-only. It searches and reads only the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, stop and tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
+const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents. billing_overview reads the plan, usage, credits, and invoices and never changes payment, credit, or invoice records. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. If kb_create_document returns DOCUMENT_REVISION_MISMATCH, do not overwrite or retry with changed content; report the conflict to the user. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, stop and tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
 
 pub(crate) fn run() -> ExitCode {
     emit_run(serve())
@@ -185,7 +185,7 @@ impl CloudMcp {
     }
 
     #[tool(
-        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), and next_offset. Optional offset and limit page through the list."
+        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), and next_offset. Optional offset and limit page through the list. Use returned doc_id values with kb_get_document."
     )]
     async fn kb_list_documents(
         &self,
@@ -206,14 +206,14 @@ impl CloudMcp {
     }
 
     #[tool(
-        description = "Read one personal Cloud KB document by doc_id. Returns the Cloud KB document response JSON unchanged: schema, doc_id, metadata, and markdown. This tool never modifies the document."
+        description = "Read one personal Cloud KB document by doc_id. Returns the Cloud KB document response JSON unchanged: schema, doc_id, metadata, and markdown. This tool never modifies the document. Use kb_list_documents or kb_search first to get a valid doc_id."
     )]
     async fn kb_get_document(
         &self,
         Parameters(args): Parameters<KbGetDocumentArgs>,
     ) -> CallToolResult {
         if !super::api::is_doc_id(&args.doc_id) {
-            return invalid_argument("Cloud KB document IDs must match doc_<uuid>.");
+            return invalid_argument("Cloud KB document IDs must match doc_<uuid>. Call kb_list_documents to get a valid doc_id.");
         }
         let doc_id = args.doc_id;
         api_call(
@@ -279,7 +279,7 @@ impl AppMcp {
     }
 
     #[tool(
-        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), and next_offset. Optional offset and limit page through the list."
+        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), and next_offset. Optional offset and limit page through the list. Use returned doc_id values with kb_get_document."
     )]
     async fn kb_list_documents(
         &self,
@@ -300,14 +300,14 @@ impl AppMcp {
     }
 
     #[tool(
-        description = "Read one personal Cloud KB document by doc_id. Returns the Cloud KB document response JSON unchanged: schema, doc_id, metadata, and markdown. This tool never modifies the document."
+        description = "Read one personal Cloud KB document by doc_id. Returns the Cloud KB document response JSON unchanged: schema, doc_id, metadata, and markdown. This tool never modifies the document. Use kb_list_documents or kb_search first to get a valid doc_id."
     )]
     async fn kb_get_document(
         &self,
         Parameters(args): Parameters<KbGetDocumentArgs>,
     ) -> CallToolResult {
         if !super::api::is_doc_id(&args.doc_id) {
-            return invalid_argument("Cloud KB document IDs must match doc_<uuid>.");
+            return invalid_argument("Cloud KB document IDs must match doc_<uuid>. Call kb_list_documents to get a valid doc_id.");
         }
         let doc_id = args.doc_id;
         api_call(
@@ -320,7 +320,7 @@ impl AppMcp {
     }
 
     #[tool(
-        description = "Create one personal Cloud KB document from a title and Markdown. Returns the saved Cloud KB document response JSON unchanged: schema, doc_id, title, sha256, byte_length, revision, scope, trust_tier, timestamps, and markdown. The document ID is derived from the title and Markdown, so repeating the same call returns the same document. This tool never updates or deletes documents."
+        description = "Create one personal Cloud KB document from a title and Markdown. Returns the saved Cloud KB document response JSON unchanged: schema, doc_id, title, sha256, byte_length, revision, scope, trust_tier, timestamps, and markdown. The document ID is derived from the title and Markdown, so repeating the same call returns the same document. This tool never updates or deletes documents. If it returns DOCUMENT_REVISION_MISMATCH, do not overwrite or retry with changed content; report the conflict to the user."
     )]
     async fn kb_create_document(
         &self,
@@ -465,6 +465,8 @@ mod tests {
         assert!(instructions.contains("no evidence"));
         assert!(instructions.contains("doc_sha256"));
         assert!(instructions.contains("do not guess"));
+        assert!(instructions.contains("noesora cloud connect"));
+        assert!(instructions.contains("kb_list_documents"));
         for tool in router.list_all() {
             assert!(
                 !tool.name.contains("write") && !tool.name.contains("delete"),
@@ -641,6 +643,14 @@ mod tests {
             doc_id: "../not-a-doc".to_owned(),
         })));
         assert_eq!(bad_id.is_error, Some(true));
+        let bad_id_body = bad_id.structured_content.expect("bad id body");
+        assert_eq!(bad_id_body["code"], "INVALID_ARGUMENT");
+        assert!(
+            bad_id_body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("kb_list_documents")),
+            "{bad_id_body}"
+        );
         let bad_limit = runtime.block_on(mcp.kb_list_documents(Parameters(KbListDocumentsArgs {
             offset: None,
             limit: Some(0),
@@ -739,6 +749,9 @@ mod tests {
         assert!(instructions.contains("never changes payment, credit, or invoice records"));
         assert!(instructions.contains("personal"));
         assert!(instructions.contains("doc_sha256"));
+        assert!(instructions.contains("noesora cloud connect"));
+        assert!(instructions.contains("kb_list_documents"));
+        assert!(instructions.contains("DOCUMENT_REVISION_MISMATCH"));
         for tool in router.list_all() {
             assert!(
                 !tool.name.contains("delete") && !tool.name.contains("update"),
