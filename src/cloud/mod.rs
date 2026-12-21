@@ -89,7 +89,9 @@ pub(crate) enum AppCommand {
         #[arg(value_name = "BODY")]
         body: Vec<String>,
     },
-    /// Serve the personal Cloud app as an MCP stdio server with read and create tools.
+    /// Read the personal Cloud billing overview.
+    Billing,
+    /// Serve the personal Cloud app as an MCP stdio server with read, create, and billing tools.
     Mcp,
 }
 
@@ -211,6 +213,7 @@ pub(crate) fn run_app(command: AppCommand, json_output: bool) -> ExitCode {
             stdin,
             body,
         } => app::create(&store, &title, file.as_deref(), stdin, &body),
+        AppCommand::Billing => app::billing(&store),
         AppCommand::Open { .. } | AppCommand::Mcp => unreachable!("handled above"),
     };
     match result {

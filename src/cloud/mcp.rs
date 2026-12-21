@@ -20,7 +20,7 @@ use super::auth::{self, CloudAccountV1, CredentialStore, OsCredentialStore};
 use super::CloudError;
 
 const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. This server is read-only. It searches and reads only the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents.";
-const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents.";
+const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents. billing_overview reads the plan, usage, credits, and invoices and never changes payment, credit, or invoice records.";
 
 pub(crate) fn run() -> ExitCode {
     emit_run(serve())
@@ -127,6 +127,9 @@ struct KbCreateDocumentArgs {
     /// Note Markdown body, at most 256 KiB UTF-8.
     markdown: String,
 }
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BillingOverviewArgs {}
 
 async fn api_call<F>(
     account: CloudAccountV1,
@@ -336,6 +339,22 @@ impl AppMcp {
                 super::app::create_document_with(api, token, &title, &markdown)
                     .map(|created| created.document)
             },
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Read the personal Cloud billing overview. Returns the Cloud API response JSON unchanged: schema, plan, usage, payment_method, credits, and invoices. This tool is read-only and never creates, changes, or deletes payment, credit, or invoice records."
+    )]
+    async fn billing_overview(
+        &self,
+        Parameters(_args): Parameters<BillingOverviewArgs>,
+    ) -> CallToolResult {
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.get_billing_overview(token),
         )
         .await
     }
@@ -706,6 +725,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "billing_overview",
                 "kb_create_document",
                 "kb_get_document",
                 "kb_list_documents",
@@ -715,6 +735,8 @@ mod tests {
         let info = ServerHandler::get_info(&mcp);
         let instructions = info.instructions.unwrap_or_default();
         assert!(instructions.contains("never updates or deletes"));
+        assert!(instructions.contains("billing_overview"));
+        assert!(instructions.contains("never changes payment, credit, or invoice records"));
         assert!(instructions.contains("personal"));
         assert!(instructions.contains("doc_sha256"));
         for tool in router.list_all() {
@@ -837,5 +859,53 @@ mod tests {
             "INVALID_ARGUMENT"
         );
         assert!(server.finish().is_empty());
+    }
+
+    #[test]
+    fn app_billing_overview_calls_get_billing_and_returns_api_json() {
+        let response = json!({
+            "schema": "noesora.billing-overview/v1",
+            "plan": {
+                "id": "personal-alpha",
+                "name": "Personal Alpha",
+                "access": "invite_only",
+                "live_billing": false,
+            },
+            "usage": { "documents": 2, "chunks": 3, "markdown_bytes": 456 },
+            "payment_method": null,
+            "credits": [],
+            "invoices": [],
+        });
+        let server = TestServer::start(vec![TestReply::json(response.clone())]);
+        let account = test_account(&server.origin);
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(
+                    &account,
+                    "fixture-access-token",
+                    u64::MAX - 1,
+                    Some("refresh"),
+                ),
+            )
+            .expect("seed memory credential");
+        let api = CloudApi::new(&server.origin).expect("API client");
+        let mcp = AppMcp::new(account, api, credentials);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let result = runtime.block_on(mcp.billing_overview(Parameters(BillingOverviewArgs {})));
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(result.structured_content, Some(response));
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/me/billing");
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer fixture-access-token")
+        );
     }
 }

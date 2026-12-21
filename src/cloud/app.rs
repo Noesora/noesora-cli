@@ -73,6 +73,17 @@ pub(crate) fn search(store: &Store, query: &str, mode: &str) -> Result<CloudOutp
     search_with(&api, &token, query, mode)
 }
 
+pub(crate) fn billing(store: &Store) -> Result<CloudOutput, CloudError> {
+    let (api, token) = connected(store)?;
+    billing_with(&api, &token)
+}
+
+pub(crate) fn billing_with(api: &CloudApi, token: &str) -> Result<CloudOutput, CloudError> {
+    let value = api.get_billing_overview(token)?;
+    let text = format_billing_text(&value)?;
+    Ok(CloudOutput::success("app billing", value, text))
+}
+
 pub(crate) fn create(
     store: &Store,
     title: &str,
@@ -149,6 +160,106 @@ pub(crate) fn create_with(
         format!("Saved Cloud KB note: {doc_id}")
     };
     Ok(CloudOutput::success("app create", payload, text))
+}
+
+fn format_billing_text(value: &Value) -> Result<String, CloudError> {
+    let object = value.as_object().ok_or_else(billing_integrity)?;
+    if !has_exact_keys(
+        object,
+        &[
+            "schema",
+            "plan",
+            "usage",
+            "payment_method",
+            "credits",
+            "invoices",
+        ],
+    ) || object.get("schema").and_then(Value::as_str) != Some("noesora.billing-overview/v1")
+    {
+        return Err(billing_integrity());
+    }
+
+    let plan = object
+        .get("plan")
+        .and_then(Value::as_object)
+        .filter(|plan| {
+            has_exact_keys(plan, &["id", "name", "access", "live_billing"])
+                && plan.get("id").and_then(Value::as_str) == Some("personal-alpha")
+                && plan.get("name").and_then(Value::as_str) == Some("Personal Alpha")
+                && plan.get("access").and_then(Value::as_str) == Some("invite_only")
+                && plan.get("live_billing") == Some(&Value::Bool(false))
+        })
+        .ok_or_else(billing_integrity)?;
+    let _ = plan;
+
+    let usage_line = match object.get("usage") {
+        Some(Value::Null) => {
+            "Usage: unavailable while Cloud KB storage is not configured.".to_owned()
+        }
+        Some(Value::Object(usage))
+            if has_exact_keys(usage, &["documents", "chunks", "markdown_bytes"]) =>
+        {
+            let documents = billing_count(usage.get("documents"))?;
+            let chunks = billing_count(usage.get("chunks"))?;
+            let markdown_bytes = billing_count(usage.get("markdown_bytes"))?;
+            format!(
+                "Usage: {documents} documents · {chunks} chunks · {} Markdown stored",
+                format_markdown_bytes(markdown_bytes)
+            )
+        }
+        _ => return Err(billing_integrity()),
+    };
+
+    if object.get("payment_method") != Some(&Value::Null)
+        || object
+            .get("credits")
+            .and_then(Value::as_array)
+            .is_none_or(|credits| !credits.is_empty())
+        || object
+            .get("invoices")
+            .and_then(Value::as_array)
+            .is_none_or(|invoices| !invoices.is_empty())
+    {
+        return Err(billing_integrity());
+    }
+
+    Ok(format!(
+        "Plan: Personal Alpha (invite only, live billing off)
+{usage_line}
+Payment method: none
+Credits: none
+Invoices: none"
+    ))
+}
+
+fn has_exact_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+}
+
+fn billing_count(value: Option<&Value>) -> Result<u64, CloudError> {
+    value
+        .and_then(Value::as_u64)
+        .filter(|count| *count <= 9_007_199_254_740_991)
+        .ok_or_else(billing_integrity)
+}
+
+fn format_markdown_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kb = (bytes as f64 / 1024.0 * 10.0).round() / 10.0;
+    if (kb.fract()).abs() < f64::EPSILON {
+        format!("{} KB", kb as u64)
+    } else {
+        format!("{kb:.1} KB")
+    }
+}
+
+fn billing_integrity() -> CloudError {
+    CloudError::new(
+        "CLOUD_INTEGRITY",
+        "Cloud billing overview did not match its contract.",
+    )
 }
 
 fn list_with(
@@ -660,5 +771,166 @@ mod tests {
         let query = query_fields(&format!("?{query}"));
         assert_eq!(query["q"], "needle");
         assert_eq!(query["mode"], "semantic");
+    }
+
+    fn billing_fixture(usage: Value) -> Value {
+        json!({
+            "schema": "noesora.billing-overview/v1",
+            "plan": {
+                "id": "personal-alpha",
+                "name": "Personal Alpha",
+                "access": "invite_only",
+                "live_billing": false,
+            },
+            "usage": usage,
+            "payment_method": null,
+            "credits": [],
+            "invoices": [],
+        })
+    }
+
+    #[test]
+    fn billing_with_formats_plan_usage_and_read_only_states() {
+        let with_usage = billing_fixture(json!({
+            "documents": 2,
+            "chunks": 3,
+            "markdown_bytes": 1260,
+        }));
+        let without_usage = billing_fixture(Value::Null);
+        let server = TestServer::start(vec![
+            TestReply::json(with_usage.clone()),
+            TestReply::json(without_usage.clone()),
+        ]);
+        let api = CloudApi::new(&server.origin).expect("API client");
+
+        let first = billing_with(&api, "fixture-access-token").expect("billing output");
+        assert_eq!(first.payload["ok"], true);
+        assert_eq!(first.payload["command"], "app billing");
+        assert_eq!(first.payload["schema"], "noesora.billing-overview/v1");
+        assert_eq!(first.payload["plan"]["name"], "Personal Alpha");
+        assert_eq!(first.payload["usage"]["documents"], 2);
+        assert_eq!(
+            first.text,
+            "Plan: Personal Alpha (invite only, live billing off)\nUsage: 2 documents · 3 chunks · 1.2 KB Markdown stored\nPayment method: none\nCredits: none\nInvoices: none"
+        );
+
+        let second = billing_with(&api, "fixture-access-token").expect("null usage output");
+        assert_eq!(second.payload["usage"], Value::Null);
+        assert!(second
+            .text
+            .contains("Usage: unavailable while Cloud KB storage is not configured."));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/v1/me/billing");
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some("Bearer fixture-access-token")
+            );
+        }
+    }
+
+    #[test]
+    fn billing_maps_missing_route_errors_and_rejects_malformed_bodies() {
+        let server = TestServer::start(vec![
+            TestReply::status_json(
+                404,
+                json!({
+                    "schema": "noesora.error/v1",
+                    "code": "RESOURCE_NOT_FOUND",
+                    "message": "The requested resource was not found.",
+                }),
+            ),
+            TestReply::status_json(
+                503,
+                json!({
+                    "schema": "noesora.error/v1",
+                    "code": "SERVICE_UNAVAILABLE",
+                    "message": "Billing usage is temporarily unavailable.",
+                }),
+            ),
+            TestReply::json(billing_fixture(json!({
+                "documents": 1,
+                "chunks": 1,
+                "markdown_bytes": 5,
+                "unexpected": true,
+            }))),
+        ]);
+        let api = CloudApi::new(&server.origin).expect("API client");
+        let missing = billing_with(&api, "fixture-access-token").unwrap_err();
+        assert_eq!(missing.code, "RESOURCE_NOT_FOUND");
+        assert_eq!(missing.http_status, Some(404));
+        let unavailable = billing_with(&api, "fixture-access-token").unwrap_err();
+        assert_eq!(unavailable.code, "SERVICE_UNAVAILABLE");
+        assert_eq!(unavailable.http_status, Some(503));
+        let malformed = billing_with(&api, "fixture-access-token").unwrap_err();
+        assert_eq!(malformed.code, "CLOUD_INTEGRITY");
+        let _ = server.finish();
+
+        let valid = billing_fixture(json!({
+            "documents": 1,
+            "chunks": 1,
+            "markdown_bytes": 5,
+        }));
+        let invalid_cases = [
+            json!("not an object"),
+            json!({ "schema": "noesora.billing-overview/v2" }),
+            {
+                let mut value = valid.clone();
+                value.as_object_mut().unwrap().remove("credits");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["plan"]["access"] = json!("public");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["plan"]["live_billing"] = json!(true);
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["usage"]["documents"] = json!(-1);
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["usage"]["chunks"] = json!(1.5);
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["payment_method"] = json!({"brand": "visa"});
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["credits"] = json!(["$5"]);
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["invoices"] = json!([{}]);
+                value
+            },
+        ];
+        for invalid in invalid_cases {
+            let err = format_billing_text(&invalid).unwrap_err();
+            assert_eq!(err.code, "CLOUD_INTEGRITY");
+        }
+    }
+
+    #[test]
+    fn billing_requires_login_before_network_and_formats_byte_units() {
+        let temp = TempStore::new();
+        let err = billing(&temp.store).unwrap_err();
+        assert_eq!(err.code, "CLOUD_LOGIN_REQUIRED");
+        assert_eq!(format_markdown_bytes(512), "512 B");
+        assert_eq!(format_markdown_bytes(1024), "1 KB");
+        assert_eq!(format_markdown_bytes(1536), "1.5 KB");
     }
 }
