@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 pub(crate) mod api;
 pub(crate) mod app;
 pub(crate) mod auth;
+pub(crate) mod autosync;
+pub(crate) mod brain_sync;
 pub(crate) mod local;
 pub(crate) mod mcp;
 pub(crate) mod sync;
@@ -34,12 +36,27 @@ pub(crate) enum CloudCommand {
     },
     /// Show whether this store is connected to a personal Cloud KB.
     Status,
-    /// Push local note and handoff records to the personal Cloud KB.
+    /// Sync local notes, handoffs, sessions, messages, and passages to the personal Cloud.
     Sync,
+    /// Manage automatic background sync on macOS.
+    Autosync {
+        #[command(subcommand)]
+        action: AutosyncCommand,
+    },
     /// Remove the stored Cloud credential and account metadata.
     Logout,
     /// Serve the personal Cloud KB as a read-only MCP stdio server.
     Mcp,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum AutosyncCommand {
+    /// Install and load the macOS LaunchAgent that runs cloud sync every 60 seconds.
+    Enable,
+    /// Unload and remove the autosync LaunchAgent.
+    Disable,
+    /// Show autosync state, loaded state, paths, and last log line.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -173,6 +190,11 @@ pub(crate) fn run(command: CloudCommand, json_output: bool) -> ExitCode {
         CloudCommand::Connect { api_origin } => auth::connect(&store, api_origin.as_deref()),
         CloudCommand::Status => auth::status(&store),
         CloudCommand::Sync => sync::sync(&store),
+        CloudCommand::Autosync { action } => match action {
+            AutosyncCommand::Enable => autosync::enable(&store),
+            AutosyncCommand::Disable => autosync::disable(&store),
+            AutosyncCommand::Status => autosync::status(&store),
+        },
         CloudCommand::Logout => auth::logout(&store),
         CloudCommand::Mcp => unreachable!("handled above"),
     };

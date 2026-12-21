@@ -16,7 +16,8 @@ Run `noesora app status` (add `--json` for scripts). If Cloud is not connected, 
 - Read and search: `noesora app list`, `noesora app get <doc_id>`, `noesora app search "<query>" --mode hybrid|text|semantic`.
 - Create a note: `noesora app create --title "<title>" --stdin` (or `--file <path>` or positional body). Create only. The same title and Markdown returns the same document with `unchanged: true`; different bytes are a new document. Never claim the CLI can update or delete a Cloud document.
 - Billing: `noesora app billing`. Read-only plan, usage, payment method, credits, and invoices. Never claim a payment action; no payment write exists.
-- Sync local notes and handoffs: `noesora cloud sync`. It is one-way push only.
+- Sync local notes, handoffs, sessions, messages, and passages: `noesora cloud sync`. It is one-way push only; local embeddings are not uploaded and Atlas auto-embeds node text.
+- Background sync: `noesora cloud autosync status|enable|disable`. Check status first; enable installs a macOS LaunchAgent that runs `cloud sync` every 60 seconds. Never claim autosync is enabled unless status says loaded.
 
 Every command accepts `--json`. Failures are one JSON object with `ok: false`, `code`, and `error`, exit 2.
 
@@ -33,6 +34,7 @@ Every Cloud CLI failure in `--json` mode is one object with `ok: false`, `code`,
 | `CLOUD_OFFLINE` | Network timeout or unreachable API. | Check connectivity and retry once. If it repeats, report the error and stop. |
 | `DOCUMENT_REVISION_MISMATCH` | The same document ID already exists with different content. | Do not overwrite or retry with changed content. Report the conflict and ask the user how to proceed. Cloud KB has no update or delete. |
 | `CLOUD_ACCOUNT_INVALID`, `CLOUD_LOCAL_IO` | Account metadata or a local store file is unreadable or unwritable. | Report the error. Ask the user to check store permissions or reconnect with `noesora cloud logout` then `noesora cloud connect`. |
+| `CLOUD_AUTOSYNC_FAILED` | The macOS LaunchAgent plist or `launchctl` load failed. | Report the error and ask the user to check `~/Library/LaunchAgents` permissions and rerun `noesora cloud autosync enable`. |
 | `CLOUD_HTTP_ERROR`, `CLOUD_INTEGRITY` | Unexpected API response or malformed payload. | Retry once only for `CLOUD_HTTP_ERROR`. For integrity errors, report the error and do not invent data. |
 
 - If any tool returns a login or credential error, stop and hand the next action to the user.

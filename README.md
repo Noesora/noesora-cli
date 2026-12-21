@@ -72,9 +72,21 @@ noesora cloud mcp
 
 `cloud connect` runs the OAuth 2.0 Device Authorization Grant for the public CLI client. It reads `/v1/auth/metadata` from `https://api.noesora.xyz`, discovers the issuer's endpoints, prints the verification URI, user code, and complete verification link, then polls at the server interval with slow_down and expiry handling. Tokens are stored only in the OS keyring. Non-secret account metadata (`api_origin`, `issuer`, `client_id`) is in `$NOESORA_HOME/store/cloud/account.json`. After login, `cloud connect` runs an initial one-way sync and prints an MCP host hint. `--api-origin <url>` selects another HTTPS origin; HTTP is accepted only for explicit loopback test servers. The `NOESORA_CLOUD_API_ORIGIN` environment variable overrides `cloud connect` for tests.
 
-`cloud sync` sends local `note` and `handoff` records only. Each record becomes one personal Cloud KB document: the title is the record title and `markdown` is the complete canonical record file, including front matter. The document ID is derived from the local record ID with domain-separated SHA-256 and stable UUID-like version and variant bits. Records are read with `Store::query` in pages of 100. The pinned Engine revision has no `passages.record_current` column; its `records` table contains only current records. Sync is one-way: it never pulls or deletes Cloud documents. Re-running sync is idempotent. HTTP 201 counts as created and HTTP 200 counts as unchanged. HTTP 409 `DOCUMENT_REVISION_MISMATCH` is a per-record error and the record is not overwritten. Other records continue. The summary reports `created`, `unchanged`, `failed`, `records`, and exits 2 if any record failed. Local record files are read through safe store-relative paths and checked against the indexed SHA-256 hash before upload.
+`cloud sync` sends local `note` and `handoff` records as Cloud KB documents, then sends sessions, messages, and passages as Cloud Brain nodes and structural edges. Each record document keeps the existing title, canonical Markdown, and deterministic document ID. Brain nodes use deterministic IDs derived from local session, message, and passage IDs; text is sanitized, capped at 64 KiB, and hashed locally. No local embedding vectors are uploaded; the Cloud derives semantic edges with Atlas Vector Search on `text`. Records are read with `Store::query` in pages of 100; sessions, messages, and passages are read in pages of 100 and sent in batches of at most 200 nodes or 512 KiB. Sync is one-way: it never pulls or deletes Cloud data. Re-running sync is idempotent. HTTP 409 `DOCUMENT_REVISION_MISMATCH` is a per-record error and the record is not overwritten. The summary reports document counts, `nodes_created`, `nodes_updated`, `nodes_unchanged`, `edges_created`, `edges_updated`, `edges_unchanged`, `failed`, `failed_batches`, and `errors`, and exits 2 if any record or brain batch failed.
 
 Limits: only `note` and `handoff` records are sent. Raw sessions, transcripts, tool output, and organisation sync are outside this slice. Titles are limited to 200 characters and Markdown to 256 KiB. There is no remote delete or pull. This uses the existing personal Cloud KB API and adds no server endpoint.
+
+### Autonomous Cloud sync
+
+After one-time setup, the CLI can keep local memory synced without a manual `cloud sync` command. macOS uses a per-user LaunchAgent at `~/Library/LaunchAgents/xyz.noesora.cloud-autosync.plist` with `RunAtLoad` and a 60-second interval running the installed `noesora --json cloud sync`. The plist stores no credentials; logs go to `$NOESORA_HOME/logs/autosync.log`.
+
+```bash
+noesora cloud autosync enable
+noesora cloud autosync status
+noesora cloud autosync disable
+```
+
+`enable` writes and loads the job. `status` reports plist/loaded state and the last log line. `disable` unloads and removes the plist. Linux and Windows schedulers are not part of this slice. Failures are logged and retried on the next interval; local data is never deleted.
 
 ### Cloud MCP
 

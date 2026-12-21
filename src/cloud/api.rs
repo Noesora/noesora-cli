@@ -184,6 +184,20 @@ impl CloudApi {
         }
     }
 
+    pub(crate) fn post_brain_sync(
+        &self,
+        token: &str,
+        body: &impl Serialize,
+    ) -> Result<Value, CloudError> {
+        let url = self.endpoint("/v1/me/brain/sync")?;
+        let response = self.send(Method::POST, url, Some(token), Some(body))?;
+        let (status, value) = read_json(status_and_body(response)?)?;
+        if !(200..300).contains(&status) {
+            return Err(public_error(status, &value, None));
+        }
+        Ok(value)
+    }
+
     fn get_json(&self, path: &str, token: Option<&str>) -> Result<Value, CloudError> {
         let url = self.endpoint(path)?;
         self.get_json_url(url, token)
