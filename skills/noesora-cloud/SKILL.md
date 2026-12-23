@@ -27,7 +27,7 @@ Every Cloud CLI failure in `--json` mode is one object with `ok: false`, `code`,
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `CLOUD_LOGIN_REQUIRED`, `CLOUD_TOKEN_EXPIRED`, `CLOUD_CREDENTIAL_INVALID`, `CLOUD_CREDENTIAL_MISMATCH` | The Cloud account or keyring credential is missing, expired, or stale. | Stop. Tell the user to run `noesora cloud connect`. If the credential is corrupt or mismatched, tell them to run `noesora cloud logout` first. Retry only after the user confirms. |
+| `CLOUD_LOGIN_REQUIRED`, `CLOUD_TOKEN_EXPIRED`, `CLOUD_CREDENTIAL_INVALID`, `CLOUD_CREDENTIAL_MISMATCH` | The Cloud account or keyring credential is missing, expired, or stale. | Stop. In MCP, run the two-step `connect` then `connect_status` flow below. In a terminal, tell the user to run `noesora cloud connect`. If the credential is corrupt or mismatched, tell them to run `noesora cloud logout` first. Retry only after the connection completes. |
 | `CLOUD_SECURE_STORAGE_UNAVAILABLE` | The OS keyring is locked or unavailable. | Tell the user to unlock the keyring and run `noesora cloud connect` again. Never write a token to a file or environment variable. |
 | `INVALID_CLOUD_DOCUMENT_ID` (CLI) or `INVALID_ARGUMENT` with a `doc_id` message (MCP) | The `doc_id` is not `doc_<uuid>`. | Run `noesora app list` in the CLI or call `kb_list_documents` in MCP to get a valid `doc_id`, then retry. |
 | `INVALID_ARGUMENT` | Input does not meet the Cloud limits or shape. | Fix the input from the message: title at most 200 UTF-16 units, Markdown non-empty and at most 256 KiB, `limit` 1 to 100, mode `hybrid`, `text`, or `semantic`, and exactly one body source (`BODY`, `--file`, or `--stdin`). |
@@ -36,6 +36,8 @@ Every Cloud CLI failure in `--json` mode is one object with `ok: false`, `code`,
 | `CLOUD_ACCOUNT_INVALID`, `CLOUD_LOCAL_IO` | Account metadata or a local store file is unreadable or unwritable. | Report the error. Ask the user to check store permissions or reconnect with `noesora cloud logout` then `noesora cloud connect`. |
 | `CLOUD_AUTOSYNC_FAILED` | The macOS LaunchAgent plist or `launchctl` load failed. | Report the error and ask the user to check `~/Library/LaunchAgents` permissions and rerun `noesora cloud autosync enable`. |
 | `CLOUD_HTTP_ERROR`, `CLOUD_INTEGRITY` | Unexpected API response or malformed payload. | Retry once only for `CLOUD_HTTP_ERROR`. For integrity errors, report the error and do not invent data. |
+| `OAUTH_ACCESS_DENIED`, `OAUTH_DEVICE_EXPIRED` | The MCP device sign-in was denied or its code expired. | Call `connect` again for a fresh link and user code. Never reuse or invent a code. |
+| `CLOUD_ALREADY_CONNECTED` | The store is already signed in to that Cloud origin. | Nothing to do; the kb tools are already enabled. Use `noesora cloud logout` first to switch accounts or origins. |
 
 - If any tool returns a login or credential error, stop and hand the next action to the user.
 - Never retry a write after an unknown outcome before checking `noesora app list` for the created document.
@@ -62,4 +64,13 @@ Run `noesora app mcp` as the one MCP server for the full premium surface:
 
 It exposes `kb_search`, `kb_list_documents`, `kb_get_document`, `kb_create_document`, and `billing_overview`. `kb_create_document` only creates documents; it never updates or deletes documents. `billing_overview` is read-only.
 
-`noesora cloud mcp` is a separate read-only server with only `kb_search`, `kb_list_documents`, and `kb_get_document`.
+`noesora cloud mcp` is a separate read-only server exposing `kb_search`, `kb_list_documents`, and `kb_get_document`, plus `connect` and `connect_status` for the two-step sign-in below. Its kb tools never create, update, or delete documents.
+
+## Connect from an agent (MCP device grant)
+
+`noesora cloud mcp` starts even when Cloud is not connected, so an agent can sign the user in without a terminal:
+
+1. Call `connect`. It returns `status: "authorization_required"` with `verification_uri`, `verification_uri_complete`, `user_code`, `interval`, and `expires_in`. Show the user the link and the user code exactly as returned and ask them to open the link and authorize. Never invent a code and never claim authorization happened before `connect_status` says so.
+2. Call `connect_status` — optionally with `{"wait_seconds": 30}` (maximum 600; the default `0` checks once) — after the user says they authorized, or poll it periodically. While the user has not finished it returns `status: "authorization_pending"` with `retry_after_seconds`. On success it returns `status: "connected"`, stores the token in the OS keyring, and enables `kb_search`, `kb_list_documents`, and `kb_get_document` against the shared Cloud KB.
+
+`OAUTH_ACCESS_DENIED` or `OAUTH_DEVICE_EXPIRED` ends that grant; call `connect` again for a fresh link. `CLOUD_ALREADY_CONNECTED` means the store is already signed in. The device code never leaves the CLI process and never appears in tool output. In a terminal, `noesora cloud connect` remains the same one-shot flow, and `noesora cloud sync` still pushes local records.
