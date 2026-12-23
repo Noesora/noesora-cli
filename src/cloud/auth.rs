@@ -180,7 +180,7 @@ pub(crate) fn save_account(store: &Store, account: &CloudAccountV1) -> Result<()
     local::write_account_bytes(store, &bytes)
 }
 
-fn selected_origin(api_origin: Option<&str>) -> String {
+pub(crate) fn selected_origin(api_origin: Option<&str>) -> String {
     api_origin
         .map(str::to_owned)
         .or_else(|| {
@@ -213,43 +213,18 @@ where
     S: FnMut(Duration),
     N: FnMut() -> Instant,
 {
-    let api = CloudApi::new(origin)?;
-    let api_origin = api.origin().to_owned();
-    if let Some(account) = load_account(store)? {
-        if account.api_origin != api_origin {
-            return Err(CloudError::new(
-                "CLOUD_ORIGIN_MISMATCH",
-                "Log out of the stored Cloud origin before switching Cloud origins.",
-            ));
-        }
-        if credentials.load(&api_origin)?.is_some() {
-            return Err(CloudError::new(
-                "CLOUD_ALREADY_CONNECTED",
-                "Cloud is already connected. Run `noesora cloud sync` to update, or `noesora cloud logout` first.",
-            ));
-        }
-    }
-    let metadata = api.get_auth_metadata()?;
-    let account = CloudAccountV1 {
-        schema: ACCOUNT_SCHEMA.to_owned(),
-        api_origin: api_origin.clone(),
-        issuer: metadata.issuer.clone(),
-        client_id: metadata.client_id.clone(),
-    };
-    validate_account(&account)?;
-    let oauth = discover_oauth(&metadata.issuer)?;
-    let device = request_device_authorization(&oauth, &metadata, &api_origin)?;
-    eprintln!(
-        "{}",
-        crate::cli::clean_terminal(&device_instructions(&device))
-    );
-    let token = poll_device_tokens(&oauth, &metadata.client_id, &device, &mut sleep, &mut now)?;
-    let stored = stored_tokens(&api_origin, &metadata.issuer, &metadata.client_id, token)?;
-    save_account(store, &account)?;
-    if let Err(error) = credentials.save(&api_origin, &stored) {
-        let _ = local::remove_account(store);
-        return Err(error);
-    }
+    let session = begin_device_grant(store, origin, credentials)?;
+    eprintln!("{}", crate::cli::clean_terminal(&session.instructions()));
+    let token = poll_device_tokens(
+        &session.oauth,
+        &session.account.client_id,
+        &session.device,
+        &mut sleep,
+        &mut now,
+    )?;
+    let account = session.account.clone();
+    let api_origin = account.api_origin.clone();
+    let stored = persist_connected(store, credentials, &account, token)?;
     let summary = match super::sync::sync_with_token(store, &account, &stored.access_token) {
         Ok(summary) => summary,
         Err(error) => {
@@ -296,6 +271,171 @@ where
     }
     output.diagnostics = super::sync::diagnostics(&summary);
     Ok(output)
+}
+
+/// Public details of a started device grant. Never includes the device code.
+pub(crate) struct DeviceGrantInfo {
+    pub(crate) verification_uri: String,
+    pub(crate) verification_uri_complete: Option<String>,
+    pub(crate) user_code: String,
+    pub(crate) interval: u64,
+    pub(crate) expires_in: u64,
+}
+
+/// An in-progress OAuth device grant. The device code stays in process memory
+/// only and is never serialized, printed, or returned to callers.
+pub(crate) struct DeviceGrantSession {
+    pub(crate) account: CloudAccountV1,
+    oauth: OAuthMetadata,
+    device: DeviceAuthorization,
+    started: Instant,
+    interval: Duration,
+}
+
+impl DeviceGrantSession {
+    pub(crate) fn info(&self) -> DeviceGrantInfo {
+        DeviceGrantInfo {
+            verification_uri: self.device.verification_uri.clone(),
+            verification_uri_complete: self.device.verification_uri_complete.clone(),
+            user_code: self.device.user_code.clone(),
+            interval: self.device.interval,
+            expires_in: self.device.expires_in,
+        }
+    }
+
+    pub(crate) fn instructions(&self) -> String {
+        device_instructions(&self.device)
+    }
+}
+
+pub(crate) enum DeviceGrantPoll {
+    Pending { retry_after_seconds: u64 },
+    Complete { account: CloudAccountV1 },
+}
+
+/// Start a device grant: refuse a prior connection, fetch Cloud auth metadata
+/// and OAuth discovery, and request a device authorization code.
+pub(crate) fn begin_device_grant(
+    store: &Store,
+    origin: &str,
+    credentials: &dyn CredentialStore,
+) -> Result<DeviceGrantSession, CloudError> {
+    let api = CloudApi::new(origin)?;
+    let api_origin = api.origin().to_owned();
+    if let Some(account) = load_account(store)? {
+        if account.api_origin != api_origin {
+            return Err(CloudError::new(
+                "CLOUD_ORIGIN_MISMATCH",
+                "Log out of the stored Cloud origin before switching Cloud origins.",
+            ));
+        }
+        if credentials.load(&api_origin)?.is_some() {
+            return Err(CloudError::new(
+                "CLOUD_ALREADY_CONNECTED",
+                "Cloud is already connected. Run `noesora cloud sync` to update, or `noesora cloud logout` first.",
+            ));
+        }
+    }
+    let metadata = api.get_auth_metadata()?;
+    let account = CloudAccountV1 {
+        schema: ACCOUNT_SCHEMA.to_owned(),
+        api_origin: api_origin.clone(),
+        issuer: metadata.issuer.clone(),
+        client_id: metadata.client_id.clone(),
+    };
+    validate_account(&account)?;
+    let oauth = discover_oauth(&metadata.issuer)?;
+    let device = request_device_authorization(&oauth, &metadata, &api_origin)?;
+    let interval = Duration::from_secs(device.interval);
+    Ok(DeviceGrantSession {
+        account,
+        oauth,
+        device,
+        started: Instant::now(),
+        interval,
+    })
+}
+
+/// Exchange the device code until the grant completes, the call budget runs
+/// out, or the grant expires. A zero budget makes a single attempt.
+pub(crate) fn poll_device_grant<S, N>(
+    session: &mut DeviceGrantSession,
+    store: &Store,
+    credentials: &dyn CredentialStore,
+    budget: Duration,
+    mut sleep: S,
+    mut now: N,
+) -> Result<DeviceGrantPoll, CloudError>
+where
+    S: FnMut(Duration),
+    N: FnMut() -> Instant,
+{
+    let budget_deadline = now().checked_add(budget);
+    let device_deadline = session
+        .started
+        .checked_add(Duration::from_secs(session.device.expires_in))
+        .ok_or_else(|| {
+            CloudError::new(
+                "CLOUD_INTEGRITY",
+                "OAuth device authorization expiry is out of range.",
+            )
+        })?;
+    loop {
+        if now() >= device_deadline {
+            return Err(device_expired());
+        }
+        match exchange_device_token(&session.oauth, &session.account.client_id, &session.device)? {
+            DeviceExchange::Token(token) => {
+                persist_connected(store, credentials, &session.account, token)?;
+                return Ok(DeviceGrantPoll::Complete {
+                    account: session.account.clone(),
+                });
+            }
+            DeviceExchange::Pending => {}
+            DeviceExchange::SlowDown => {
+                session.interval = session.interval.saturating_add(Duration::from_secs(5));
+            }
+        }
+        let current = now();
+        let next_attempt = current
+            .checked_add(session.interval)
+            .unwrap_or(device_deadline);
+        if next_attempt >= device_deadline {
+            return Err(device_expired());
+        }
+        if budget_deadline.is_some_and(|limit| next_attempt >= limit) {
+            return Ok(DeviceGrantPoll::Pending {
+                retry_after_seconds: session.interval.as_secs(),
+            });
+        }
+        let mut wait = session.interval;
+        if let Some(limit) = budget_deadline {
+            wait = wait.min(limit.saturating_duration_since(current));
+        }
+        sleep(wait.min(device_deadline.saturating_duration_since(current)));
+    }
+}
+
+/// Build the stored credential, save the account sidecar, then bind the
+/// credential; a credential-save failure removes the sidecar again.
+fn persist_connected(
+    store: &Store,
+    credentials: &dyn CredentialStore,
+    account: &CloudAccountV1,
+    response: TokenResponse,
+) -> Result<StoredTokensV1, CloudError> {
+    let stored = stored_tokens(
+        &account.api_origin,
+        &account.issuer,
+        &account.client_id,
+        response,
+    )?;
+    save_account(store, account)?;
+    if let Err(error) = credentials.save(&account.api_origin, &stored) {
+        let _ = local::remove_account(store);
+        return Err(error);
+    }
+    Ok(stored)
 }
 
 pub(crate) fn status(store: &Store) -> Result<CloudOutput, CloudError> {
@@ -747,6 +887,50 @@ fn device_instructions(device: &DeviceAuthorization) -> String {
     text
 }
 
+enum DeviceExchange {
+    Token(TokenResponse),
+    Pending,
+    SlowDown,
+}
+
+/// One device-code exchange at the token endpoint. Errors are final OAuth
+/// failures; `Pending` and `SlowDown` mean the caller should poll again.
+fn exchange_device_token(
+    oauth: &OAuthMetadata,
+    client_id: &str,
+    device: &DeviceAuthorization,
+) -> Result<DeviceExchange, CloudError> {
+    let response = oauth_http_client()?
+        .post(&oauth.token_endpoint)
+        .header(ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", DEVICE_GRANT),
+            ("device_code", device.device_code.as_str()),
+            ("client_id", client_id),
+        ])
+        .send()
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "OAuth token endpoint could not be reached; no token success was assumed.",
+            )
+        })?;
+    match token_endpoint_response(response)? {
+        Ok(token) => Ok(DeviceExchange::Token(token)),
+        Err(code) if code == "authorization_pending" => Ok(DeviceExchange::Pending),
+        Err(code) if code == "slow_down" => Ok(DeviceExchange::SlowDown),
+        Err(code) if code == "access_denied" => Err(CloudError::new(
+            "OAUTH_ACCESS_DENIED",
+            "Cloud device authorization was denied.",
+        )),
+        Err(code) if code == "expired_token" => Err(device_expired()),
+        Err(_) => Err(CloudError::new(
+            "OAUTH_TOKEN_FAILED",
+            "OAuth device authorization failed.",
+        )),
+    }
+}
+
 fn poll_device_tokens<S, N>(
     oauth: &OAuthMetadata,
     client_id: &str,
@@ -777,39 +961,11 @@ where
         if now() >= deadline {
             return Err(device_expired());
         }
-        let response = oauth_http_client()?
-            .post(&oauth.token_endpoint)
-            .header(ACCEPT, "application/json")
-            .form(&[
-                ("grant_type", DEVICE_GRANT),
-                ("device_code", device.device_code.as_str()),
-                ("client_id", client_id),
-            ])
-            .send()
-            .map_err(|_| {
-                CloudError::new(
-                    "CLOUD_OFFLINE",
-                    "OAuth token endpoint could not be reached; no token success was assumed.",
-                )
-            })?;
-        match token_endpoint_response(response)? {
-            Ok(token) => return Ok(token),
-            Err(code) if code == "authorization_pending" => continue,
-            Err(code) if code == "slow_down" => {
+        match exchange_device_token(oauth, client_id, device)? {
+            DeviceExchange::Token(token) => return Ok(token),
+            DeviceExchange::Pending => {}
+            DeviceExchange::SlowDown => {
                 interval = interval.saturating_add(Duration::from_secs(5));
-            }
-            Err(code) if code == "access_denied" => {
-                return Err(CloudError::new(
-                    "OAUTH_ACCESS_DENIED",
-                    "Cloud device authorization was denied.",
-                ))
-            }
-            Err(code) if code == "expired_token" => return Err(device_expired()),
-            Err(_) => {
-                return Err(CloudError::new(
-                    "OAUTH_TOKEN_FAILED",
-                    "OAuth device authorization failed.",
-                ))
             }
         }
     }

@@ -200,17 +200,132 @@ fn cloud_json_failures_are_single_parseable_objects_and_exit_2() {
     assert_eq!(text_sync.status.code(), Some(2), "{text_sync:?}");
     assert!(text_sync.stdout.is_empty(), "{text_sync:?}");
     assert!(String::from_utf8_lossy(&text_sync.stderr).contains("noesora:"));
+}
 
-    let mcp = output(
-        &mut bin(&home, &cwd).args(["cloud", "mcp"]),
-        "cloud mcp without an account",
+#[test]
+fn cloud_mcp_starts_unauthenticated_and_exposes_two_step_connect() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    init(&home, &cwd);
+
+    let mut child = bin(&home, &cwd)
+        .args(["cloud", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn noesora cloud mcp");
+    struct Pipe {
+        stdin: std::process::ChildStdin,
+        reader: BufReader<std::process::ChildStdout>,
+        next_id: u64,
+    }
+
+    impl Pipe {
+        fn send(&mut self, message: &Value) {
+            writeln!(self.stdin, "{message}").expect("write MCP request");
+            self.stdin.flush().expect("flush MCP request");
+        }
+
+        fn request(&mut self, method: &str, params: Value) -> Value {
+            self.next_id += 1;
+            let id = self.next_id;
+            self.send(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = self.reader.read_line(&mut line).expect("read MCP response");
+                assert!(read > 0, "cloud MCP stdout closed before responding");
+                let frame: Value =
+                    serde_json::from_str(line.trim()).expect("MCP stdout is protocol JSON");
+                if frame["id"] == serde_json::json!(id) {
+                    return frame;
+                }
+            }
+        }
+    }
+
+    let mut pipe = Pipe {
+        stdin: child.stdin.take().expect("child stdin"),
+        reader: BufReader::new(child.stdout.take().expect("child stdout")),
+        next_id: 0,
+    };
+
+    let initialized = pipe.request(
+        "initialize",
+        serde_json::json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "noesora-cloud-test", "version": "1"},
+        }),
     );
-    assert_eq!(mcp.status.code(), Some(2), "{mcp:?}");
     assert!(
-        mcp.stdout.is_empty(),
-        "MCP stdout must stay protocol-only: {mcp:?}"
+        initialized["result"]["capabilities"]["tools"].is_object(),
+        "{initialized}"
     );
-    assert!(String::from_utf8_lossy(&mcp.stderr).contains("Cloud is not connected"));
+    let instructions = initialized["result"]["instructions"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(instructions.contains("connect_status"), "{instructions}");
+    assert!(instructions.contains("read-only"), "{instructions}");
+
+    pipe.send(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+    }));
+
+    let tools = pipe.request("tools/list", serde_json::json!({}));
+    let mut names: Vec<String> = tools["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name").to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "connect",
+            "connect_status",
+            "kb_get_document",
+            "kb_list_documents",
+            "kb_search"
+        ]
+    );
+
+    // The kb tools are gated until connect/connect_status complete, without
+    // any network call.
+    let gated = pipe.request(
+        "tools/call",
+        serde_json::json!({"name": "kb_search", "arguments": {"query": "needle"}}),
+    );
+    assert_eq!(gated["result"]["isError"], true, "{gated}");
+    let text = gated["result"]["content"][0]["text"]
+        .as_str()
+        .expect("error text");
+    assert!(text.contains("CLOUD_LOGIN_REQUIRED"), "{text}");
+    assert!(text.contains("connect"), "{text}");
+
+    drop(pipe);
+    let status = child.wait().expect("wait for cloud mcp");
+    assert!(status.success(), "cloud mcp exited with {status}");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("child stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert!(stderr.is_empty(), "cloud mcp stderr: {stderr}");
 }
 
 #[test]

@@ -4,12 +4,13 @@
 
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use noesora_engine::Store;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
-    model::{CallToolResult, ServerCapabilities, ServerConfig},
+    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig},
     schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt,
 };
 use serde::Deserialize;
@@ -19,7 +20,7 @@ use super::api::CloudApi;
 use super::auth::{self, CloudAccountV1, CredentialStore, OsCredentialStore};
 use super::CloudError;
 
-const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. This server is read-only. It searches and reads only the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, stop and tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
+const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. The kb tools are read-only: they search and read only the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. Sign-in is two steps: call connect, show the user the returned verification link and user code, wait for them to authorize, then call connect_status (optionally with wait_seconds) until it returns status connected; the token is stored in the OS keyring and the kb tools become enabled. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, run that connect flow or tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
 const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents. billing_overview reads the plan, usage, credits, and invoices and never changes payment, credit, or invoice records. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. If kb_create_document returns DOCUMENT_REVISION_MISMATCH, do not overwrite or retry with changed content; report the conflict to the user. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, stop and tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
 
 pub(crate) fn run() -> ExitCode {
@@ -54,8 +55,13 @@ fn connected_account() -> Result<(CloudAccountV1, CloudApi), String> {
 }
 
 fn serve() -> Result<(), String> {
-    let (account, api) = connected_account()?;
-    let service = CloudMcp::new(account, api, Arc::new(OsCredentialStore));
+    let store: Store = crate::config::open_store().map_err(|err| err.to_string())?;
+    let account = auth::load_account(&store).map_err(|err| err.message)?;
+    let api = match &account {
+        Some(account) => Some(CloudApi::new(&account.api_origin).map_err(|err| err.message)?),
+        None => None,
+    };
+    let service = CloudMcp::new(store, account, api, Arc::new(OsCredentialStore));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -87,10 +93,18 @@ fn serve_app() -> Result<(), String> {
     })
 }
 
+const MAX_CONNECT_WAIT_SECONDS: u64 = 600;
+
+struct CloudMcpState {
+    account: Option<CloudAccountV1>,
+    api: Option<CloudApi>,
+    pending_connect: Option<auth::DeviceGrantSession>,
+}
+
 #[derive(Clone)]
 pub(crate) struct CloudMcp {
-    account: CloudAccountV1,
-    api: CloudApi,
+    store: Store,
+    state: Arc<Mutex<CloudMcpState>>,
     credentials: Arc<dyn CredentialStore>,
     tool_router: ToolRouter<Self>,
 }
@@ -131,6 +145,20 @@ struct KbCreateDocumentArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct BillingOverviewArgs {}
 
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ConnectArgs {
+    /// Optional HTTPS Cloud API origin. Defaults to the configured Noesora Cloud origin.
+    #[serde(default)]
+    api_origin: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ConnectStatusArgs {
+    /// Seconds to keep polling within this call before returning authorization_pending. 0 (default) checks once. Maximum 600.
+    #[serde(default)]
+    wait_seconds: Option<u64>,
+}
+
 async fn api_call<F>(
     account: CloudAccountV1,
     api: CloudApi,
@@ -151,15 +179,28 @@ where
 #[tool_router]
 impl CloudMcp {
     pub(crate) fn new(
-        account: CloudAccountV1,
-        api: CloudApi,
+        store: Store,
+        account: Option<CloudAccountV1>,
+        api: Option<CloudApi>,
         credentials: Arc<dyn CredentialStore>,
     ) -> Self {
         Self {
-            account,
-            api,
+            store,
+            state: Arc::new(Mutex::new(CloudMcpState {
+                account,
+                api,
+                pending_connect: None,
+            })),
             credentials,
             tool_router: Self::tool_router(),
+        }
+    }
+
+    fn connected(&self) -> Result<(CloudAccountV1, CloudApi), CallToolResult> {
+        let state = self.state.lock().expect("cloud MCP state lock");
+        match (state.account.clone(), state.api.clone()) {
+            (Some(account), Some(api)) => Ok((account, api)),
+            _ => Err(cloud_error(not_connected())),
         }
     }
 
@@ -175,12 +216,13 @@ impl CloudMcp {
             return invalid_argument("Cloud KB search mode must be hybrid, text, or semantic.");
         }
         let query = args.query;
-        api_call(
-            self.account.clone(),
-            self.api.clone(),
-            self.credentials.clone(),
-            move |api, token| api.search(token, &query, &mode),
-        )
+        let (account, api) = match self.connected() {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+        api_call(account, api, self.credentials.clone(), move |api, token| {
+            api.search(token, &query, &mode)
+        })
         .await
     }
 
@@ -196,12 +238,13 @@ impl CloudMcp {
         }
         let offset = args.offset;
         let limit = args.limit;
-        api_call(
-            self.account.clone(),
-            self.api.clone(),
-            self.credentials.clone(),
-            move |api, token| api.list_documents(token, offset, limit),
-        )
+        let (account, api) = match self.connected() {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+        api_call(account, api, self.credentials.clone(), move |api, token| {
+            api.list_documents(token, offset, limit)
+        })
         .await
     }
 
@@ -216,13 +259,116 @@ impl CloudMcp {
             return invalid_argument("Cloud KB document IDs must match doc_<uuid>. Call kb_list_documents to get a valid doc_id.");
         }
         let doc_id = args.doc_id;
-        api_call(
-            self.account.clone(),
-            self.api.clone(),
-            self.credentials.clone(),
-            move |api, token| api.get_document(token, &doc_id),
-        )
+        let (account, api) = match self.connected() {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+        api_call(account, api, self.credentials.clone(), move |api, token| {
+            api.get_document(token, &doc_id)
+        })
         .await
+    }
+
+    #[tool(
+        description = "Start signing in to the user's personal Noesora Cloud (step 1 of 2, OAuth device grant). Returns verification_uri, verification_uri_complete, user_code, interval, and expires_in. Show the verification link and user code to the user exactly as returned and ask them to open the link and authorize; never invent a code or claim authorization happened. Then call connect_status (step 2) to finish. The device code stays in CLI process memory and is never returned."
+    )]
+    async fn connect(&self, Parameters(args): Parameters<ConnectArgs>) -> CallToolResult {
+        let store = self.store.clone();
+        let credentials = Arc::clone(&self.credentials);
+        let state = Arc::clone(&self.state);
+        let api_origin = args.api_origin;
+        let result = tokio::task::spawn_blocking(move || -> Result<(String, Value), CloudError> {
+            let origin = auth::selected_origin(api_origin.as_deref());
+            let session = auth::begin_device_grant(&store, &origin, credentials.as_ref())?;
+            let info = session.info();
+            let mut text = session.instructions();
+            text.push_str("\nAfter the user authorizes, call connect_status to finish sign-in.");
+            let payload = json!({
+                "ok": true,
+                "status": "authorization_required",
+                "verification_uri": info.verification_uri,
+                "verification_uri_complete": info.verification_uri_complete,
+                "user_code": info.user_code,
+                "interval": info.interval,
+                "expires_in": info.expires_in,
+                "message": "Show the verification link and user code to the user, wait for authorization, then call connect_status.",
+            });
+            state
+                .lock()
+                .expect("cloud MCP state lock")
+                .pending_connect = Some(session);
+            Ok((text, payload))
+        })
+        .await;
+        text_result(result)
+    }
+
+    #[tool(
+        description = "Finish the device sign-in started by connect (step 2 of 2). Exchanges the device code until the user authorizes or this call's wait_seconds budget runs out (0 = single check, maximum 600). Returns status authorization_pending with retry_after_seconds while waiting; call again after the user opens the verification link. On success it stores the token in the OS keyring, saves the account, and returns status connected, which enables kb_search, kb_list_documents, and kb_get_document. OAUTH_ACCESS_DENIED or OAUTH_DEVICE_EXPIRED ends the grant; start a new one with connect."
+    )]
+    async fn connect_status(
+        &self,
+        Parameters(args): Parameters<ConnectStatusArgs>,
+    ) -> CallToolResult {
+        let wait_seconds = args.wait_seconds.unwrap_or(0).min(MAX_CONNECT_WAIT_SECONDS);
+        let store = self.store.clone();
+        let credentials = Arc::clone(&self.credentials);
+        let state = Arc::clone(&self.state);
+        let result = tokio::task::spawn_blocking(move || -> Result<(String, Value), CloudError> {
+            {
+                let locked = state.lock().expect("cloud MCP state lock");
+                if let Some(account) = locked.account.as_ref() {
+                    return Ok(connected_result(account));
+                }
+            }
+            let mut session = state
+                .lock()
+                .expect("cloud MCP state lock")
+                .pending_connect
+                .take()
+                .ok_or_else(no_sign_in_progress)?;
+            match auth::poll_device_grant(
+                &mut session,
+                &store,
+                credentials.as_ref(),
+                Duration::from_secs(wait_seconds),
+                std::thread::sleep,
+                Instant::now,
+            ) {
+                Ok(auth::DeviceGrantPoll::Complete { account }) => {
+                    let api = CloudApi::new(&account.api_origin)?;
+                    let mut locked = state.lock().expect("cloud MCP state lock");
+                    locked.account = Some(account.clone());
+                    locked.api = Some(api);
+                    locked.pending_connect = None;
+                    Ok(connected_result(&account))
+                }
+                Ok(auth::DeviceGrantPoll::Pending {
+                    retry_after_seconds,
+                }) => {
+                    restore_pending_connect(&state, session);
+                    Ok((
+                        format!(
+                            "Waiting for the user to authorize. Call connect_status again in about {retry_after_seconds}s."
+                        ),
+                        json!({
+                            "ok": true,
+                            "status": "authorization_pending",
+                            "retry_after_seconds": retry_after_seconds,
+                        }),
+                    ))
+                }
+                Err(error) => {
+                    if error.code == "CLOUD_OFFLINE" {
+                        // A network blip must not consume the pending grant.
+                        restore_pending_connect(&state, session);
+                    }
+                    Err(error)
+                }
+            }
+        })
+        .await;
+        text_result(result)
     }
 }
 
@@ -400,11 +546,64 @@ fn invalid_argument(message: &str) -> CallToolResult {
     }))
 }
 
+fn not_connected() -> CloudError {
+    CloudError::new(
+        "CLOUD_LOGIN_REQUIRED",
+        "Cloud is not connected. Call the connect tool, show the user the verification link and user code, then call connect_status until it reports connected.",
+    )
+}
+
+fn no_sign_in_progress() -> CloudError {
+    CloudError::new(
+        "CLOUD_LOGIN_REQUIRED",
+        "No Cloud sign-in is in progress. Call the connect tool first.",
+    )
+}
+
+fn restore_pending_connect(state: &Arc<Mutex<CloudMcpState>>, session: auth::DeviceGrantSession) {
+    let mut locked = state.lock().expect("cloud MCP state lock");
+    if locked.pending_connect.is_none() {
+        locked.pending_connect = Some(session);
+    }
+}
+
+fn connected_result(account: &CloudAccountV1) -> (String, Value) {
+    (
+        format!("Connected to Noesora Cloud at {}.", account.api_origin),
+        json!({
+            "ok": true,
+            "status": "connected",
+            "api_origin": account.api_origin,
+            "issuer": account.issuer,
+            "client_id": account.client_id,
+            "message": "Cloud connected. kb_search, kb_list_documents, and kb_get_document are now enabled.",
+        }),
+    )
+}
+
+fn text_result(
+    result: Result<Result<(String, Value), CloudError>, tokio::task::JoinError>,
+) -> CallToolResult {
+    match result {
+        Ok(Ok((text, payload))) => {
+            let mut call = CallToolResult::success(vec![ContentBlock::text(text)]);
+            call.structured_content = Some(payload);
+            call
+        }
+        Ok(Err(error)) => cloud_error(error),
+        Err(error) => CallToolResult::structured_error(json!({
+            "ok": false,
+            "code": "CLOUD_MCP_WORKER_FAILED",
+            "error": error.to_string(),
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cloud::auth::{test_account, test_tokens, MemoryCredentialStore};
-    use crate::cloud::test_support::{query_fields, TestReply, TestServer};
+    use crate::cloud::test_support::{form_fields, query_fields, TempStore, TestReply, TestServer};
     use rmcp::handler::server::wrapper::Parameters;
     use serde_json::json;
 
@@ -422,11 +621,54 @@ mod tests {
         })
     }
 
+    fn auth_metadata(origin: &str) -> Value {
+        json!({
+            "schema": "noesora.auth-metadata/v1",
+            "issuer": origin,
+            "client_id": "fixture-public-client",
+            "api_origin": origin,
+            "required_scopes": ["user:org:read"],
+        })
+    }
+
+    fn device_reply(origin: &str, interval: u64, expires_in: u64) -> Value {
+        json!({
+            "device_code": "private-device-code",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": format!("{origin}/device"),
+            "verification_uri_complete": format!("{origin}/device?user_code=ABCD-EFGH"),
+            "expires_in": expires_in,
+            "interval": interval,
+        })
+    }
+
+    fn token_reply() -> Value {
+        json!({
+            "access_token": "fixture-access-token",
+            "refresh_token": "fixture-refresh-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_expires_in": 7200,
+        })
+    }
+
+    fn first_text(result: &CallToolResult) -> String {
+        result
+            .content
+            .first()
+            .expect("text content")
+            .as_text()
+            .expect("text block")
+            .text
+            .to_string()
+    }
+
     fn valid_doc_id() -> String {
         super::super::sync::doc_id_for_record("nte_fixture")
     }
 
-    fn fixture() -> (CloudAccountV1, Arc<MemoryCredentialStore>) {
+    fn fixture() -> (TempStore, CloudAccountV1, Arc<MemoryCredentialStore>) {
+        let temp = TempStore::new();
         let server = TestServer::start(vec![]);
         let account = test_account(&server.origin);
         let credentials = Arc::new(MemoryCredentialStore::default());
@@ -442,14 +684,14 @@ mod tests {
             )
             .expect("seed memory credential");
         let _ = server.finish();
-        (account, credentials)
+        (temp, account, credentials)
     }
 
     #[test]
-    fn tool_router_exposes_only_three_read_only_tools_and_read_only_instructions() {
-        let (account, credentials) = fixture();
+    fn tool_router_exposes_read_only_tools_plus_two_step_connect() {
+        let (temp, account, credentials) = fixture();
         let api = CloudApi::new(&account.api_origin).expect("API client");
-        let mcp = CloudMcp::new(account, api, credentials);
+        let mcp = CloudMcp::new(temp.store.clone(), Some(account), Some(api), credentials);
         let router = CloudMcp::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -457,7 +699,16 @@ mod tests {
             .map(|tool| tool.name.to_string())
             .collect();
         names.sort();
-        assert_eq!(names, ["kb_get_document", "kb_list_documents", "kb_search"]);
+        assert_eq!(
+            names,
+            [
+                "connect",
+                "connect_status",
+                "kb_get_document",
+                "kb_list_documents",
+                "kb_search"
+            ]
+        );
         let info = ServerHandler::get_info(&mcp);
         let instructions = info.instructions.unwrap_or_default();
         assert!(instructions.contains("read-only"));
@@ -467,6 +718,8 @@ mod tests {
         assert!(instructions.contains("do not guess"));
         assert!(instructions.contains("noesora cloud connect"));
         assert!(instructions.contains("kb_list_documents"));
+        assert!(instructions.contains("connect_status"));
+        assert!(instructions.contains("verification link"));
         for tool in router.list_all() {
             assert!(
                 !tool.name.contains("write") && !tool.name.contains("delete"),
@@ -510,7 +763,8 @@ mod tests {
             )
             .expect("seed memory credential");
         let api = CloudApi::new(&server.origin).expect("API client");
-        let mcp = CloudMcp::new(account, api, credentials);
+        let temp = TempStore::new();
+        let mcp = CloudMcp::new(temp.store.clone(), Some(account), Some(api), credentials);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -587,7 +841,8 @@ mod tests {
             )
             .expect("seed memory credential");
         let api = CloudApi::new(&server.origin).expect("API client");
-        let mcp = CloudMcp::new(account, api, credentials);
+        let temp = TempStore::new();
+        let mcp = CloudMcp::new(temp.store.clone(), Some(account), Some(api), credentials);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -620,7 +875,8 @@ mod tests {
         let account = test_account(&server.origin);
         let credentials = Arc::new(MemoryCredentialStore::default());
         let api = CloudApi::new(&server.origin).expect("API client");
-        let mcp = CloudMcp::new(account, api, credentials);
+        let temp = TempStore::new();
+        let mcp = CloudMcp::new(temp.store.clone(), Some(account), Some(api), credentials);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -689,9 +945,11 @@ mod tests {
             )
             .expect("seed expired memory credential");
         let api = CloudApi::new(&server.origin).expect("API client");
+        let temp = TempStore::new();
         let mcp = CloudMcp::new(
-            account.clone(),
-            api,
+            temp.store.clone(),
+            Some(account.clone()),
+            Some(api),
             Arc::clone(&credentials) as Arc<dyn CredentialStore>,
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -722,7 +980,7 @@ mod tests {
 
     #[test]
     fn app_tool_router_exposes_read_and_create_tools_with_bounded_instructions() {
-        let (account, credentials) = fixture();
+        let (_temp, account, credentials) = fixture();
         let api = CloudApi::new(&account.api_origin).expect("API client");
         let mcp = AppMcp::new(account, api, credentials);
         let router = AppMcp::tool_router();
@@ -920,5 +1178,233 @@ mod tests {
             requests[0].headers.get("authorization").map(String::as_str),
             Some("Bearer fixture-access-token")
         );
+    }
+
+    fn connect_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime")
+    }
+
+    fn unconnected_mcp(temp: &TempStore, credentials: Arc<MemoryCredentialStore>) -> CloudMcp {
+        CloudMcp::new(
+            temp.store.clone(),
+            None,
+            None,
+            credentials as Arc<dyn CredentialStore>,
+        )
+    }
+
+    #[test]
+    fn connect_returns_verification_link_and_code_and_gates_kb_tools() {
+        let temp = TempStore::new();
+        let server = TestServer::start_with(|origin| {
+            vec![
+                TestReply::json(auth_metadata(origin)),
+                TestReply::json(discovery_metadata(origin)),
+                TestReply::json(device_reply(origin, 5, 60)),
+            ]
+        });
+        let origin = server.origin.clone();
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let mcp = unconnected_mcp(&temp, Arc::clone(&credentials));
+        let runtime = connect_runtime();
+
+        let gated = runtime.block_on(mcp.kb_search(Parameters(KbSearchArgs {
+            query: "needle".to_owned(),
+            mode: None,
+        })));
+        assert_eq!(gated.is_error, Some(true));
+        assert_eq!(
+            gated.structured_content.expect("gated body")["code"],
+            "CLOUD_LOGIN_REQUIRED"
+        );
+
+        let result = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
+            api_origin: Some(origin.clone()),
+        })));
+        assert_eq!(result.is_error, Some(false));
+        let text = first_text(&result);
+        let payload = result.structured_content.expect("connect payload");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["status"], "authorization_required");
+        assert_eq!(payload["verification_uri"], format!("{origin}/device"));
+        assert_eq!(
+            payload["verification_uri_complete"],
+            format!("{origin}/device?user_code=ABCD-EFGH")
+        );
+        assert_eq!(payload["user_code"], "ABCD-EFGH");
+        assert_eq!(payload["interval"], 5);
+        assert_eq!(payload["expires_in"], 60);
+        assert!(text.contains(&format!("{origin}/device")), "{text}");
+        assert!(text.contains("ABCD-EFGH"), "{text}");
+        assert!(text.contains("connect_status"), "{text}");
+        assert!(!text.contains("private-device-code"), "{text}");
+        assert!(!payload.to_string().contains("private-device-code"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].path, "/v1/auth/metadata");
+        assert_eq!(requests[1].path, "/.well-known/openid-configuration");
+        assert_eq!(requests[2].path, "/oauth/device_authorization");
+        let form = form_fields(&requests[2].body);
+        assert_eq!(form["client_id"], "fixture-public-client");
+        assert_eq!(form["scope"], "user:org:read offline_access");
+        assert_eq!(form["resource"], origin);
+    }
+
+    #[test]
+    fn connect_status_completes_grant_stores_token_and_enables_kb_tools() {
+        let temp = TempStore::new();
+        let search_response = json!({
+            "schema": "noesora.cloud-kb.search/v1",
+            "mode": "hybrid",
+            "hits": [],
+            "refused": false,
+            "reason": null,
+        });
+        let server = TestServer::start_with(|origin| {
+            vec![
+                TestReply::json(auth_metadata(origin)),
+                TestReply::json(discovery_metadata(origin)),
+                TestReply::json(device_reply(origin, 5, 600)),
+                TestReply::json(token_reply()),
+                TestReply::json(search_response.clone()),
+            ]
+        });
+        let origin = server.origin.clone();
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let mcp = unconnected_mcp(&temp, Arc::clone(&credentials));
+        let runtime = connect_runtime();
+
+        let started = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
+            api_origin: Some(origin.clone()),
+        })));
+        assert_eq!(
+            started.structured_content.expect("connect payload")["status"],
+            "authorization_required"
+        );
+
+        let done = runtime.block_on(mcp.connect_status(Parameters(ConnectStatusArgs {
+            wait_seconds: Some(0),
+        })));
+        assert_eq!(done.is_error, Some(false));
+        assert!(first_text(&done).contains("Connected to Noesora Cloud"));
+        let payload = done.structured_content.expect("connect_status payload");
+        assert_eq!(payload["status"], "connected");
+        assert_eq!(payload["api_origin"], origin);
+
+        let stored = credentials
+            .load(&origin)
+            .expect("load credential")
+            .expect("token stored after connect");
+        assert_eq!(stored.access_token, "fixture-access-token");
+        assert_eq!(
+            stored.refresh_token.as_deref(),
+            Some("fixture-refresh-token")
+        );
+        let sidecar = std::fs::read_to_string(temp.store.root().join("cloud/account.json"))
+            .expect("account sidecar written");
+        assert!(sidecar.contains("fixture-public-client"));
+        assert!(!sidecar.contains("fixture-access-token"));
+        assert!(!sidecar.contains("private-device-code"));
+
+        // Idempotent once connected, without further network calls.
+        let again = runtime
+            .block_on(mcp.connect_status(Parameters(ConnectStatusArgs { wait_seconds: None })));
+        assert_eq!(again.is_error, Some(false));
+        assert_eq!(
+            again.structured_content.expect("payload")["status"],
+            "connected"
+        );
+        let reconnect = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
+            api_origin: Some(origin.clone()),
+        })));
+        assert_eq!(reconnect.is_error, Some(true));
+        assert_eq!(
+            reconnect.structured_content.expect("payload")["code"],
+            "CLOUD_ALREADY_CONNECTED"
+        );
+
+        // The kb tools are enabled and use the freshly stored token.
+        let search = runtime.block_on(mcp.kb_search(Parameters(KbSearchArgs {
+            query: "needle".to_owned(),
+            mode: None,
+        })));
+        assert_eq!(search.is_error, Some(false));
+        assert_eq!(search.structured_content, Some(search_response));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[3].method, "POST");
+        assert_eq!(requests[3].path, "/oauth/token");
+        let form = form_fields(&requests[3].body);
+        assert_eq!(
+            form["grant_type"],
+            "urn:ietf:params:oauth:grant-type:device_code"
+        );
+        assert_eq!(form["device_code"], "private-device-code");
+        assert_eq!(form["client_id"], "fixture-public-client");
+        assert_eq!(requests[4].path, "/v1/me/kb/search?q=needle&mode=hybrid");
+        assert_eq!(
+            requests[4].headers.get("authorization").map(String::as_str),
+            Some("Bearer fixture-access-token")
+        );
+    }
+
+    #[test]
+    fn connect_status_reports_pending_then_denial_and_clears_the_grant() {
+        let temp = TempStore::new();
+        let server = TestServer::start_with(|origin| {
+            vec![
+                TestReply::json(auth_metadata(origin)),
+                TestReply::json(discovery_metadata(origin)),
+                TestReply::json(device_reply(origin, 5, 600)),
+                TestReply::status_json(400, json!({"error": "authorization_pending"})),
+                TestReply::status_json(400, json!({"error": "access_denied"})),
+            ]
+        });
+        let origin = server.origin.clone();
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let mcp = unconnected_mcp(&temp, Arc::clone(&credentials));
+        let runtime = connect_runtime();
+
+        let started = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
+            api_origin: Some(origin.clone()),
+        })));
+        assert_eq!(started.is_error, Some(false));
+
+        let pending = runtime.block_on(mcp.connect_status(Parameters(ConnectStatusArgs {
+            wait_seconds: Some(0),
+        })));
+        assert_eq!(pending.is_error, Some(false));
+        let payload = pending.structured_content.expect("pending payload");
+        assert_eq!(payload["status"], "authorization_pending");
+        assert_eq!(payload["retry_after_seconds"], 5);
+        assert!(credentials.load(&origin).expect("load").is_none());
+
+        let denied = runtime.block_on(mcp.connect_status(Parameters(ConnectStatusArgs {
+            wait_seconds: Some(0),
+        })));
+        assert_eq!(denied.is_error, Some(true));
+        let body = denied.structured_content.expect("denied body");
+        assert_eq!(body["code"], "OAUTH_ACCESS_DENIED");
+
+        // The grant is cleared; a new connect is required.
+        let cleared = runtime.block_on(mcp.connect_status(Parameters(ConnectStatusArgs {
+            wait_seconds: Some(0),
+        })));
+        assert_eq!(cleared.is_error, Some(true));
+        assert_eq!(
+            cleared.structured_content.expect("cleared body")["code"],
+            "CLOUD_LOGIN_REQUIRED"
+        );
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(requests[3].path, "/oauth/token");
+        assert_eq!(requests[4].path, "/oauth/token");
+        assert!(credentials.load(&origin).expect("load").is_none());
     }
 }
