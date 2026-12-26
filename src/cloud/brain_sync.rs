@@ -5,12 +5,14 @@
 //! Atlas Vector Search.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use noesora_engine::Store;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::api::CloudApi;
+use super::pacing::Pacer;
 use super::CloudError;
 
 pub(crate) const BRAIN_SYNC_SCHEMA: &str = "noesora.brain.sync/v1";
@@ -85,6 +87,23 @@ pub(crate) fn sync_brain(
     api: &CloudApi,
     token: &str,
 ) -> Result<BrainSyncSummary, CloudError> {
+    let mut pacer = Pacer::new(super::pacing::configured_pause());
+    sync_brain_with(store, api, token, &mut pacer)
+}
+
+/// Syncs the local brain to the Cloud, pacing each batch request.
+///
+/// Takes a generic [`Pacer`] so tests can inject their own sleep implementation
+/// instead of blocking, mirroring the injectable-sleep convention in auth.rs.
+pub(crate) fn sync_brain_with<S>(
+    store: &Store,
+    api: &CloudApi,
+    token: &str,
+    pacer: &mut Pacer<S>,
+) -> Result<BrainSyncSummary, CloudError>
+where
+    S: FnMut(Duration),
+{
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut edge_keys = BTreeSet::new();
@@ -100,6 +119,7 @@ pub(crate) fn sync_brain(
             nodes: chunk,
             edges: &[],
         };
+        pacer.step();
         apply_batch(api, token, &body, batch_number, &mut summary);
     }
     for chunk in edges.chunks(MAX_EDGES) {
@@ -109,6 +129,7 @@ pub(crate) fn sync_brain(
             nodes: &[],
             edges: chunk,
         };
+        pacer.step();
         apply_batch(api, token, &body, batch_number, &mut summary);
     }
     Ok(summary)
