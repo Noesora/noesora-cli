@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::{Component, Path};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use noesora_engine::Store;
 use serde::Serialize;
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 use super::api::{CloudApi, PutOutcome};
 use super::auth::CloudAccountV1;
+use super::pacing::Pacer;
 use super::{auth, CloudError, CloudOutput};
 
 const PAGE_SIZE: usize = 100;
@@ -82,6 +84,20 @@ pub(crate) fn sync_with_token(
     account: &CloudAccountV1,
     token: &str,
 ) -> Result<SyncSummary, CloudError> {
+    let mut pacer = Pacer::new(super::pacing::configured_pause());
+    sync_with_token_with(store, account, token, &mut pacer)
+}
+
+/// Sync records to the Cloud KB, pacing between record PUT requests.
+pub(crate) fn sync_with_token_with<S>(
+    store: &Store,
+    account: &CloudAccountV1,
+    token: &str,
+    pacer: &mut Pacer<S>,
+) -> Result<SyncSummary, CloudError>
+where
+    S: FnMut(Duration),
+{
     let api = CloudApi::new(&account.api_origin)?;
     let records = enumerate_records(store)?;
     let mut summary = SyncSummary {
@@ -100,6 +116,7 @@ pub(crate) fn sync_with_token(
         brain_errors: Vec::new(),
     };
     for record in records {
+        pacer.step();
         let doc_id = doc_id_for_record(&record.id);
         match sync_record(store, &api, token, &record, &doc_id) {
             Ok(PutOutcome::Created(_)) => summary.created += 1,

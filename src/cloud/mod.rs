@@ -19,6 +19,7 @@ pub(crate) mod autosync;
 pub(crate) mod brain_sync;
 pub(crate) mod local;
 pub(crate) mod mcp;
+pub(crate) mod pacing;
 pub(crate) mod sync;
 
 pub(crate) const DEFAULT_API_ORIGIN: &str = "https://api.noesora.xyz";
