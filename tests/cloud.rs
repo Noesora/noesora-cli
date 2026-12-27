@@ -184,6 +184,8 @@ fn cloud_json_failures_are_single_parseable_objects_and_exit_2() {
     assert_eq!(value["command"], "cloud status");
     assert_eq!(value["connected"], false);
     assert_eq!(value["api_origin"], Value::Null);
+    assert_eq!(value["last_sync"], Value::Null);
+    assert!(value["pending_records"].is_number() || value["pending_records"].is_null());
 
     let text_status = output(
         &mut bin(&home, &cwd).args(["cloud", "status"]),
