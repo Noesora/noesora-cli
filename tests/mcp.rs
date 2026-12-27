@@ -974,7 +974,7 @@ fn remember_tool_upserts_decisions_by_identity() {
         "remember",
         json!({
             "title":"Cache policy",
-            "body":"Use an in-process LRU cache; the shared Redis layer was rejected.",
+            "body":"Use an in-process LRU cache; the shared store was rejected.",
             "status":"done",
             "project":"infra"
         }),
@@ -985,7 +985,10 @@ fn remember_tool_upserts_decisions_by_identity() {
     assert_eq!(second["structuredContent"]["revision"], 2);
     assert_eq!(second["structuredContent"]["updated"], true);
 
-    let records = session.call("query", json!({"sql":"SELECT COUNT(*) AS count FROM records"}));
+    let records = session.call(
+        "query",
+        json!({"sql":"SELECT COUNT(*) AS count FROM records"}),
+    );
     assert_eq!(records["isError"], false, "{records}");
     assert_eq!(records["structuredContent"]["rows"], json!([["1"]]));
 
@@ -1002,7 +1005,7 @@ fn remember_tool_upserts_decisions_by_identity() {
         "remember",
         json!({
             "title":"Cache policy",
-            "body":"Use an in-process LRU cache; the shared Redis layer was rejected.",
+            "body":"Use an in-process LRU cache; the shared store was rejected.",
             "status":"done",
             "project":"infra"
         }),
@@ -1017,7 +1020,7 @@ fn remember_tool_upserts_decisions_by_identity() {
         "note",
         json!({
             "title":"cache   policy",
-            "body":"Use an in-process LRU cache; the shared Redis layer was rejected.",
+            "body":"Use an in-process LRU cache; the shared store was rejected.",
             "status":"done",
             "project":"infra"
         }),
@@ -1026,7 +1029,10 @@ fn remember_tool_upserts_decisions_by_identity() {
     assert_eq!(note["structuredContent"]["id"], first_id);
     assert_eq!(note["structuredContent"]["updated"], false);
 
-    let records = session.call("query", json!({"sql":"SELECT COUNT(*) AS count FROM records"}));
+    let records = session.call(
+        "query",
+        json!({"sql":"SELECT COUNT(*) AS count FROM records"}),
+    );
     assert_eq!(records["structuredContent"]["rows"], json!([["1"]]));
     session.finish();
 }

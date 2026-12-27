@@ -229,6 +229,7 @@ impl Noesora {
                     client,
                     scope,
                     limit: args.limit.unwrap_or(10),
+                    source_namespace: None,
                 };
                 match store.search(&args.query, mode, &filters) {
                     Ok(found) => structured(&search_payload(found)),

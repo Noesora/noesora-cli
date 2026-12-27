@@ -544,6 +544,7 @@ impl App {
                 client: None,
                 scope: ContentScope::Conversation,
                 limit: SEARCH_LIMIT,
+                source_namespace: None,
             };
             WorkerPayload::Search(
                 store
@@ -1266,8 +1267,12 @@ fn draw_session_list(frame: &mut Frame, app: &App, area: Rect) {
 fn session_item(session: &SessionSummary) -> ListItem<'static> {
     let title = clean(&session.title);
     let project = clean(&session.project);
-    let client = session.client.to_string();
-    let updated = clean(&session.updated_at);
+    let client = session
+        .client
+        .map(|c| c.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let updated = clean(session.updated_at.as_deref().unwrap_or("-"));
     ListItem::new(Text::from(vec![
         Line::styled(
             title,
@@ -1302,7 +1307,7 @@ fn draw_transcript(frame: &mut Frame, app: &App, area: Rect) {
                 "{} · project {} · source {}\nSnapshot {}",
                 clean(&page.session.id),
                 clean(&page.session.project),
-                page.session.client,
+                page.session.client.map(|c| c.as_str()).unwrap_or("unknown"),
                 clean(&page.session.snapshot),
             ),
             Some(page),
@@ -2114,7 +2119,7 @@ fn draw_search_list(frame: &mut Frame, app: &App, area: Rect) {
                 Line::from(format!(
                     "{} · {} · {}",
                     clean(&hit.project),
-                    clean(&hit.client),
+                    clean(hit.client.map(|c| c.as_str()).unwrap_or("unknown")),
                     clean(&hit.kind)
                 )),
             ]))
@@ -2196,7 +2201,7 @@ Index coverage: {}/{} passages · {}{}",
         clean(&hit.kind),
         clean(&hit.role),
         clean(&hit.project),
-        clean(&hit.client),
+        clean(hit.client.map(|c| c.as_str()).unwrap_or("unknown")),
         clean(hit.session_id.as_deref().unwrap_or("approved record")),
         clean(&hit.path),
         hit.span[0],
@@ -2277,11 +2282,13 @@ mod tests {
     fn test_session() -> SessionSummary {
         SessionSummary {
             id: "session-1".to_owned(),
-            client: noesora_engine::Client::Codex,
+            source_namespace: "fixture".to_owned(),
+            external_id: "session-1".to_owned(),
+            client: Some(noesora_engine::Client::Codex),
             project: "project".to_owned(),
             title: "Transcript fixture".to_owned(),
-            created_at: "2026-10-21T00:00:00Z".to_owned(),
-            updated_at: "2026-10-21T00:00:00Z".to_owned(),
+            created_at: Some("2026-10-21T00:00:00Z".to_owned()),
+            updated_at: Some("2026-10-21T00:00:00Z".to_owned()),
             messages: 0,
             snapshot: "snapshot-1".to_owned(),
         }

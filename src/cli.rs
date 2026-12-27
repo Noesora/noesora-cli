@@ -730,6 +730,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 client: client.map(Into::into),
                 scope: scope.into(),
                 limit: usize::from(limit),
+                source_namespace: None,
             };
             match store.search(&query, mode.into(), &filters) {
                 Ok(response) => {
@@ -1010,10 +1011,10 @@ fn format_sessions(sessions: &[noesora_engine::SessionSummary], offset: usize) -
             offset + index + 1,
             clean_terminal(&session.id),
             clean_terminal(&session.project),
-            session.client,
+            session.client.map(|c| c.as_str()).unwrap_or("unknown"),
             clean_terminal(&session.title),
             session.messages,
-            clean_terminal(&session.updated_at),
+            clean_terminal(session.updated_at.as_deref().unwrap_or("-")),
         );
     }
     output
@@ -1027,7 +1028,7 @@ Messages {}–{} of {}
 ",
         clean_terminal(&page.session.id),
         clean_terminal(&page.session.project),
-        page.session.client,
+        page.session.client.map(|c| c.as_str()).unwrap_or("unknown"),
         clean_terminal(&page.session.snapshot),
         page.offset.saturating_add(1),
         page.offset.saturating_add(page.messages.len()),
@@ -1132,7 +1133,7 @@ Field: {}
                 clean_terminal(&hit.title),
                 clean_terminal(&hit.kind),
                 clean_terminal(&hit.project),
-                clean_terminal(&hit.client),
+                clean_terminal(hit.client.map(|c| c.as_str()).unwrap_or("unknown")),
                 clean_terminal(&hit.session_id.as_deref().unwrap_or("approved record")),
                 clean_terminal(&hit.id),
                 clean_terminal(&hit.kind),

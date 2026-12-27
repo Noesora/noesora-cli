@@ -1587,6 +1587,8 @@ fn init_auto_discovers_sources_and_reports_autosync_state() {
         .as_str()
         .is_some_and(|error| error.contains("HOME")));
     assert_eq!(report["discovered"], json!([]));
+}
+
 #[test]
 fn note_upserts_same_identity_in_place_with_bumped_revision() {
     let fixture = Fixture::new();
@@ -1597,7 +1599,12 @@ fn note_upserts_same_identity_in_place_with_bumped_revision() {
 
     let (first_run, first) = json_output(
         &mut bin(&home, &cwd).args([
-            "note", "--json", "--title", "Cache policy", "--project", "infra",
+            "note",
+            "--json",
+            "--title",
+            "Cache policy",
+            "--project",
+            "infra",
             "Use Redis for the shared cache.",
         ]),
         "first note",
@@ -1610,7 +1617,12 @@ fn note_upserts_same_identity_in_place_with_bumped_revision() {
     // A case/whitespace title variant with new content updates the same record in place.
     let (second_run, second) = json_output(
         &mut bin(&home, &cwd).args([
-            "note", "--json", "--title", "cache  POLICY", "--project", "infra",
+            "note",
+            "--json",
+            "--title",
+            "cache  POLICY",
+            "--project",
+            "infra",
             "Use an in-process LRU cache.",
         ]),
         "second note",
@@ -1622,11 +1634,7 @@ fn note_upserts_same_identity_in_place_with_bumped_revision() {
     assert_eq!(second["updated"], true);
 
     let (count_run, count) = json_output(
-        &mut bin(&home, &cwd).args([
-            "query",
-            "SELECT COUNT(*) AS count FROM records",
-            "--json",
-        ]),
+        &mut bin(&home, &cwd).args(["query", "SELECT COUNT(*) AS count FROM records", "--json"]),
         "record count",
     );
     assert_success(&count_run, "record count");
@@ -1635,7 +1643,12 @@ fn note_upserts_same_identity_in_place_with_bumped_revision() {
     // An identical rewrite is a dedup no-op: same revision, no new bytes.
     let (replay_run, replay) = json_output(
         &mut bin(&home, &cwd).args([
-            "note", "--json", "--title", "cache  POLICY", "--project", "infra",
+            "note",
+            "--json",
+            "--title",
+            "cache  POLICY",
+            "--project",
+            "infra",
             "Use an in-process LRU cache.",
         ]),
         "replay note",
