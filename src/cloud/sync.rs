@@ -227,8 +227,9 @@ fn sync_record(
             "Canonical record Markdown is not valid UTF-8.",
         )
     })?;
-    validate_document(&record.title, markdown)?;
-    api.put_document(token, doc_id, &record.title, markdown)
+    let cloud_title = sanitize_cloud_title(&record.title);
+    validate_document(&cloud_title, markdown)?;
+    api.put_document(token, doc_id, &cloud_title, markdown)
 }
 
 fn read_canonical_bytes(store: &Store, record: &RecordRow) -> Result<Vec<u8>, CloudError> {
@@ -298,6 +299,30 @@ fn read_canonical_bytes(store: &Store, record: &RecordRow) -> Result<Vec<u8>, Cl
         ));
     }
     Ok(bytes)
+}
+
+fn sanitize_cloud_title(title: &str) -> String {
+    let cleaned = title.replace('\0', " ");
+    let trimmed = cleaned.trim();
+    let base = if trimmed.is_empty() {
+        "Untitled record"
+    } else {
+        trimmed
+    };
+    if base.encode_utf16().count() <= MAX_TITLE_UTF16_UNITS {
+        return base.to_owned();
+    }
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in base.chars() {
+        let next = units + ch.len_utf16();
+        if next > MAX_TITLE_UTF16_UNITS {
+            break;
+        }
+        out.push(ch);
+        units = next;
+    }
+    out.trim_end().to_owned()
 }
 
 fn validate_document(title: &str, markdown: &str) -> Result<(), CloudError> {
@@ -682,15 +707,22 @@ mod tests {
             .expect_err("non record kind is rejected");
         assert_eq!(error.code, "UNSUPPORTED_RECORD_KIND");
 
+        // An oversized title is clamped for the Cloud rather than poisoning sync;
+        // every rejected record above must not have uploaded (only this one PUT).
         let mut row = good_row.clone();
         row.title = "x".repeat(201);
-        let error = sync_record(&temp.store, &api, "token", &row, &doc_id)
-            .expect_err("oversized title is rejected");
-        assert_eq!(error.code, "INVALID_CLOUD_DOCUMENT");
-
-        assert!(
-            server.finish().is_empty(),
-            "rejected records must not upload"
+        sync_record(&temp.store, &api, "token", &row, &doc_id)
+            .expect("oversized title is clamped and uploaded");
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1, "rejected records must not upload");
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("PUT body JSON");
+        assert_eq!(
+            body["title"]
+                .as_str()
+                .expect("title")
+                .encode_utf16()
+                .count(),
+            200
         );
     }
 
@@ -723,5 +755,25 @@ mod tests {
             .map(|request| request.path.as_str())
             .collect();
         assert_eq!(paths.len(), 101);
+    }
+
+    #[test]
+    fn cloud_title_is_clamped_and_sanitized() {
+        let long = format!("{{\"goal\":\"{}\"}}", "x".repeat(400));
+        let clamped = sanitize_cloud_title(&long);
+        assert!(clamped.encode_utf16().count() <= MAX_TITLE_UTF16_UNITS);
+        assert!(!clamped.is_empty());
+
+        assert_eq!(sanitize_cloud_title("  "), "Untitled record");
+        assert_eq!(sanitize_cloud_title("a\0b"), "a b");
+        assert_eq!(sanitize_cloud_title("Cache policy"), "Cache policy");
+    }
+
+    #[test]
+    fn sanitized_long_title_passes_validation() {
+        let raw = "y".repeat(300);
+        let title = sanitize_cloud_title(&raw);
+        assert_eq!(title.encode_utf16().count(), MAX_TITLE_UTF16_UNITS);
+        assert!(validate_document(&title, "body").is_ok());
     }
 }
