@@ -776,4 +776,28 @@ mod tests {
         assert_eq!(title.encode_utf16().count(), MAX_TITLE_UTF16_UNITS);
         assert!(validate_document(&title, "body").is_ok());
     }
+
+    #[test]
+    fn sanitize_cloud_title_respects_utf16_boundaries_for_astral_chars() {
+        let emoji = "😀";
+        assert_eq!(emoji.encode_utf16().count(), 2);
+
+        // 199 ASCII + one astral character (2 units) = 201 > 200: emoji dropped.
+        let dropped_input = format!("{}😀", "a".repeat(199));
+        let dropped = sanitize_cloud_title(&dropped_input);
+        assert_eq!(dropped, "a".repeat(199));
+        assert_eq!(dropped.encode_utf16().count(), 199);
+        assert!(std::str::from_utf8(dropped.as_bytes()).is_ok());
+        assert!(validate_document(&dropped, "body").is_ok());
+
+        // 198 ASCII + emoji (2 units) = 200: emoji kept, trailing ASCII dropped.
+        let kept_input = format!("{}😀b", "a".repeat(198));
+        let kept = sanitize_cloud_title(&kept_input);
+        let expected = format!("{}😀", "a".repeat(198));
+        assert_eq!(kept, expected);
+        assert_eq!(kept.encode_utf16().count(), 200);
+        assert!(kept.ends_with(emoji));
+        assert!(std::str::from_utf8(kept.as_bytes()).is_ok());
+        assert!(validate_document(&kept, "body").is_ok());
+    }
 }
