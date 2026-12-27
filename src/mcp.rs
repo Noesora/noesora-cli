@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 use noesora_engine::{
     Client, ContentScope, RecordInput, SearchFilters, SearchMode, SearchResponse, Store,
+    UpsertedRecord,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -19,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::{config, memory_policy::MemoryPolicy};
 
-const OWNER_INSTRUCTIONS: &str = "Noesora local archive. Search returns source-cited evidence or an explicit no-evidence refusal; query is read-only; notes and handoffs write approved records; session tools read raw imported history. Owner connections use the global NOESORA_HOME store.";
+const OWNER_INSTRUCTIONS: &str = "Noesora local archive. Search returns source-cited evidence or an explicit no-evidence refusal; query is read-only; remember upserts durable decisions by identity, and notes and handoffs write approved records; session tools read raw imported history. Owner connections use the global NOESORA_HOME store.";
 const PROJECT_READ_ONLY_INSTRUCTIONS: &str = "Noesora managed MCP connection. Read-only access is limited to the exact configured project. Only search, session_list, and session_read are available; SQL and approved-record writes are disabled. All tools use the global NOESORA_HOME store.";
 const ALL_READ_ONLY_INSTRUCTIONS: &str = "Noesora managed MCP connection. Read-only access spans all projects only because this connection explicitly selected --all-projects. Only search, session_list, and session_read are available; SQL and approved-record writes are disabled. All tools use the global NOESORA_HOME store.";
 const EMPTY_SECTION: &str = "None";
@@ -114,6 +115,24 @@ struct NoteArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct RememberArgs {
+    /// One-line title; with the project it forms the stable upsert identity.
+    title: String,
+    /// Decision or fact body; replaces the stored body when the identity already exists.
+    #[serde(default)]
+    body: String,
+    /// open (default), done, or blocked.
+    #[serde(default)]
+    status: Option<String>,
+    /// Paths this decision is about.
+    #[serde(default)]
+    files: Vec<String>,
+    /// Optional project metadata.
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct HandoffArgs {
     /// One-line title.
     title: String,
@@ -183,7 +202,7 @@ impl Noesora {
     pub(crate) fn new(store: Store, policy: MemoryPolicy) -> Self {
         let mut tool_router = Self::tool_router();
         if policy.managed() {
-            for name in ["query", "note", "handoff"] {
+            for name in ["query", "note", "handoff", "remember"] {
                 tool_router.disable_route(name);
             }
         }
@@ -244,7 +263,9 @@ impl Noesora {
         respond(result)
     }
 
-    #[tool(description = "Write a durable approved note record into the global store.")]
+    #[tool(
+        description = "Write a durable approved note record into the global store. Writing the same project + title again updates the existing record in place (bumped revision) instead of creating a duplicate."
+    )]
     async fn note(&self, Parameters(args): Parameters<NoteArgs>) -> CallToolResult {
         if !self.policy.owner_tools() {
             return managed_tool_denied();
@@ -260,8 +281,33 @@ impl Noesora {
                     project: args.project.unwrap_or_else(|| "local".to_owned()),
                     files: args.files,
                 };
-                let written = store.write_record(&input).map_err(|err| err.to_string())?;
-                structured(&written_payload("note", written))
+                let upserted = store.upsert_record(&input).map_err(|err| err.to_string())?;
+                structured(&upserted_payload("note", upserted))
+            })
+            .await;
+        respond(result)
+    }
+
+    #[tool(
+        description = "Remember a durable decision or fact, upserted by identity (project + title). Writing the same decision again updates the existing record in place with a bumped revision instead of creating a duplicate; identical payloads are a no-op."
+    )]
+    async fn remember(&self, Parameters(args): Parameters<RememberArgs>) -> CallToolResult {
+        if !self.policy.owner_tools() {
+            return managed_tool_denied();
+        }
+        let result = self
+            .blocking(move |store| {
+                let status = parse_status(args.status.as_deref(), "open")?;
+                let input = RecordInput {
+                    title: args.title,
+                    body: args.body,
+                    kind: "note".to_owned(),
+                    status,
+                    project: args.project.unwrap_or_else(|| "local".to_owned()),
+                    files: args.files,
+                };
+                let upserted = store.upsert_record(&input).map_err(|err| err.to_string())?;
+                structured(&upserted_payload("remember", upserted))
             })
             .await;
         respond(result)
@@ -443,6 +489,19 @@ fn written_payload(command: &'static str, written: noesora_engine::WrittenRecord
         "path": written.path,
         "kind": written.kind,
         "project": written.project,
+    })
+}
+
+fn upserted_payload(command: &'static str, upserted: UpsertedRecord) -> Value {
+    json!({
+        "ok": true,
+        "command": command,
+        "id": upserted.id,
+        "path": upserted.path,
+        "kind": upserted.kind,
+        "project": upserted.project,
+        "revision": upserted.revision,
+        "updated": upserted.updated,
     })
 }
 

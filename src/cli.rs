@@ -762,10 +762,25 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 project: project.unwrap_or_else(|| "local".to_owned()),
                 files,
             };
-            match store.write_record(&input) {
-                Ok(written) => {
-                    let text = format!("Wrote note {} at {}", written.id, written.path.display());
-                    emit_command(json_output, "note", written, text)
+            match store.upsert_record(&input) {
+                Ok(upserted) => {
+                    let text = if !upserted.updated {
+                        format!(
+                            "Note {} unchanged at {}",
+                            upserted.id,
+                            upserted.path.display()
+                        )
+                    } else if upserted.revision > 1 {
+                        format!(
+                            "Updated note {} (revision {}) at {}",
+                            upserted.id,
+                            upserted.revision,
+                            upserted.path.display()
+                        )
+                    } else {
+                        format!("Wrote note {} at {}", upserted.id, upserted.path.display())
+                    };
+                    emit_command(json_output, "note", upserted, text)
                 }
                 Err(err) => fail(json_output, err),
             }
