@@ -1658,3 +1658,56 @@ fn note_upserts_same_identity_in_place_with_bumped_revision() {
     assert_eq!(replay["revision"], 2);
     assert_eq!(replay["updated"], false);
 }
+
+#[test]
+fn records_ls_lists_stored_records_by_project() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("project");
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+
+    let note = bin(&home, &cwd)
+        .args([
+            "note",
+            "--title",
+            "Cache policy",
+            "--project",
+            "infra",
+            "Use LRU.",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&note, "note");
+    let other = bin(&home, &cwd)
+        .args([
+            "note",
+            "--title",
+            "Queue policy",
+            "--project",
+            "billing",
+            "Use SQS.",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&other, "other note");
+
+    let (all_run, all) = json_output(
+        &mut bin(&home, &cwd).args(["records", "ls", "--json"]),
+        "records ls",
+    );
+    assert_success(&all_run, "records ls");
+    assert_eq!(all["ok"], true);
+    assert_eq!(all["records"].as_array().unwrap().len(), 2);
+
+    let (infra_run, infra) = json_output(
+        &mut bin(&home, &cwd).args(["records", "ls", "--project", "infra", "--json"]),
+        "records ls project",
+    );
+    assert_success(&infra_run, "records ls project");
+    let records = infra["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["title"], "Cache policy");
+    assert_eq!(records[0]["kind"], "note");
+    assert_eq!(records[0]["revision"], 1);
+}
