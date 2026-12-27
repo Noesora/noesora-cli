@@ -38,9 +38,15 @@ Noesora is in invite-only beta. Prebuilt native binaries will ship with the firs
 
 ```bash
 git clone https://github.com/Noesora/noesora-cli.git
+cd noesora-cli
+cargo build --release --locked
 ```
 
+The binary is `target/release/noesora`. To put it on your `PATH`, run `cargo install --path .` instead. There is no npm package and no curl installer; a source build is the only way to install right now.
+
 Source builds require access to the private sibling engine, `../noesora-engine`, pinned to the exact commit in [`.github/engine-revision`](.github/engine-revision). See [Development](#development).
+
+For per-tool MCP configuration snippets and the full command surface, see [`docs/agent-guide.md`](docs/agent-guide.md).
 
 ## Quick start
 
@@ -76,12 +82,13 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 |---|---|
 | `noesora init` | Initialize the user-global store, auto-discover known tool session roots, and enable background autosync (`--no-autosync` opts out). |
 | `noesora status` | Show store and index status. |
-| `noesora note --title <T> <BODY>` | Write a durable approved note. |
+| `noesora note --title <T> <BODY>` | Write a durable approved note, upserted by project and title. |
 | `noesora search <Q> [--mode text\|semantic] [--scope conversation\|tools\|all]` | Cited local search. |
 | `noesora query '<SQL>'` | One read-only `SELECT`/`WITH`, row-capped. |
 | `noesora session import --client <omp\|claude-code\|codex> <FILE>` | Import one raw session JSONL file. |
 | `noesora source add --client <C> <ROOT>` / `source list` / `source discover [--dry-run]` / `source enable <ID>` / `source disable <ID>` / `sync` | Manage enabled roots, auto-detect known coding-tool session directories, and run a one-shot import. |
 | `noesora autosync enable [--interval <S>]` / `autosync status` / `autosync disable` / `autosync tick` | Background autosync: periodically import enabled roots and build embeddings. |
+| `noesora records ls [--project <P>]` | List approved records in the store. |
 | `noesora import-vault <DIR>` | Import existing Markdown records without modifying originals. |
 | `noesora model status` / `model install` / `index` | Manage the local embedding model and pending vectors. |
 | `noesora mcp [--managed --project <P> \| --managed --all-projects]` | Serve the local MCP server. |
@@ -90,7 +97,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 
 ### Search and citations
 
-Text is the default mode. Scope defaults to `conversation`; use `--scope tools` for tool messages or `--scope all` for both. All projects are searched unless `--project` narrows the search. The default limit is 10; `--limit` accepts 1 to 100. Each hit carries its source ID, type, title, project/client/session metadata, store-relative path, byte span, whole-file SHA-256, and quoted source text. A no-evidence result is an explicit refusal.
+Text is the default mode. Scope defaults to `conversation`; use `--scope tools` for tool messages or `--scope all` for both. All projects are searched unless `--project` narrows the search. The default limit is 10; `--limit` accepts 1 to 100. Each hit carries its source ID, type, title, project/client/session metadata, store-relative path, byte span, whole-file SHA-256, and quoted source text. A no-evidence result is an explicit refusal. When text mode finds nothing and the local model is installed, search falls back to semantic mode automatically; the refusal response carries a `hint` when that fallback was unavailable or also returned nothing.
 
 Semantic search is optional:
 
@@ -104,7 +111,7 @@ Text search and browsing keep working when the model is unavailable. In `--json`
 
 ### Session intake
 
-Imports preserve the source file and store raw history. They do not promote conversations into approved records. Roots are never discovered from the working directory. `source discover` scans the well-known session locations of supported coding tools read-only (OMP, Claude Code, and Codex are enabled automatically; Grok, OpenCode, and cursor-agent locations are reported but not enabled because the engine cannot parse their native formats yet). Disabled roots stay disabled across re-discovery, and nothing is ever imported from a root that is not enabled.
+Imports preserve the source file and store raw history. They do not promote conversations into approved records. Roots are never discovered from the working directory. `source discover` scans the well-known session locations of supported coding tools read-only (OMP, Claude Code, and Codex are enabled automatically; Grok, OpenCode, and cursor-agent locations are reported but not enabled because the engine cannot parse their native formats yet). Disabled roots stay disabled across re-discovery, and nothing is ever imported from a root that is not enabled. Local background autosync is available to run sync on an interval; `noesora init` auto-discovers known client session roots and enables autosync, and `--no-autosync` skips that.
 
 ```bash
 noesora session import --client claude-code /path/to/session.jsonl
@@ -112,8 +119,10 @@ noesora source discover --dry-run   # preview which roots would be enabled
 noesora source discover             # enable discovered native roots
 noesora source add --client omp /path/to/session-root
 noesora source list
+noesora source enable <ID>
 noesora source disable <ID>
 noesora sync
+noesora autosync status
 ```
 
 To keep memory current without a manual sync, enable background autosync. On macOS it installs a per-user LaunchAgent that runs `noesora autosync tick` on an interval (60 seconds by default): it imports every enabled source root and builds pending local embeddings. It never modifies the coding tools' own files and never uploads anything; Cloud uploads stay in the separately paced `cloud sync`.
@@ -125,7 +134,7 @@ noesora init                # enables autosync by default; --no-autosync opts ou
 
 ## MCP
 
-`noesora mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note` and `handoff` writes, and raw-history `session_list` and `session_read`.
+`noesora mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note`, `remember`, and `handoff` writes, and raw-history `session_list` and `session_read`. Both `note` and `remember` upsert by project and title; `handoff` takes a fixed schema. Per-tool MCP configuration snippets and the full command surface live in [`docs/agent-guide.md`](docs/agent-guide.md).
 
 ```json
 {
@@ -135,7 +144,7 @@ noesora init                # enables autosync by default; --no-autosync opts ou
 }
 ```
 
-Managed mode is read-only and requires exactly one explicit scope. It advertises only `search`, `session_list`, and `session_read`; `query`, `note`, and `handoff` are omitted from discovery and rejected by method guards.
+Managed mode is read-only and requires exactly one explicit scope. It advertises only `search`, `session_list`, and `session_read`; `query`, `note`, `remember`, and `handoff` are omitted from discovery and rejected by method guards.
 
 ```bash
 noesora mcp --managed --project /projects/harbor

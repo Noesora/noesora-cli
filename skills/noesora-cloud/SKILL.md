@@ -5,7 +5,7 @@ description: Use the signed-in Noesora Cloud account from the CLI or MCP for per
 
 # Noesora Cloud
 
-Noesora Cloud is optional and unlocks when you run `noesora cloud connect`. Local CLI commands stay offline. Never invent cloud data. Report only what the CLI or MCP tools return.
+Noesora Cloud is optional and unlocks when you run `noesora cloud connect`. Local CLI commands stay offline. Never invent cloud data. Report only what the CLI or MCP tools return. For installation, see the [README install section](../../README.md#install). For per-tool MCP configs, the remote bridge, and device-grant setup, see [docs/agent-guide.md](../../docs/agent-guide.md).
 
 ## Check the account
 
@@ -13,10 +13,10 @@ Run `noesora app status` (add `--json` for scripts). If Cloud is not connected, 
 
 ## CLI commands
 
-- Read and search: `noesora app list`, `noesora app get <doc_id>`, `noesora app search "<query>" --mode hybrid|text|semantic`.
+- Read and search: `noesora app list`, `noesora app get <doc_id>`, `noesora app search "<query>" --mode hybrid|text|semantic` (default `hybrid`). `--mode hybrid` is Cloud-only; the local `noesora search` supports `text` and `semantic` only.
 - Create a note: `noesora app create --title "<title>" --stdin` (or `--file <path>` or positional body). Create only. The same title and Markdown returns the same document with `unchanged: true`; different bytes are a new document. Never claim the CLI can update or delete a Cloud document.
 - Billing: `noesora app billing`. Read-only plan, usage, payment method, credits, and invoices. Never claim a payment action; no payment write exists.
-- Sync local notes, handoffs, sessions, messages, and passages: `noesora cloud sync`. It is one-way push only; local embeddings are not uploaded and Atlas auto-embeds node text.
+- Sync local notes, handoffs, sessions, messages, and passages: `noesora cloud sync`. It is one-way push only: `note` and `handoff` records sync as Cloud KB documents, and `session`, `message`, and `passage` records sync as Brain nodes. Local snapshot files and local embedding vectors are not uploaded; Atlas auto-embeds node text.
 - Background sync: `noesora cloud autosync status|enable|disable`. Check status first; enable installs a macOS LaunchAgent that runs `cloud sync` every 60 seconds. Never claim autosync is enabled unless status says loaded.
 
 Every command accepts `--json`. Failures are one JSON object with `ok: false`, `code`, and `error`, exit 2.
@@ -41,7 +41,7 @@ Every Cloud CLI failure in `--json` mode is one object with `ok: false`, `code`,
 
 - If any tool returns a login or credential error, stop and hand the next action to the user.
 - Never retry a write after an unknown outcome before checking `noesora app list` for the created document.
-- `noesora cloud sync` sends only local `note` and `handoff` records. Raw sessions, transcripts, and messages stay local.
+- `noesora cloud sync` sends local `note` and `handoff` records as Cloud KB documents, and local `session`, `message`, and `passage` records as Brain nodes. Local snapshot files and local embedding vectors are never uploaded; Atlas auto-embeds node text.
 
 ## Citations and evidence
 
@@ -62,9 +62,9 @@ Run `noesora app mcp` as the one MCP server for the full premium surface:
 }
 ```
 
-It exposes `kb_search`, `kb_list_documents`, `kb_get_document`, `kb_create_document`, and `billing_overview`. `kb_create_document` only creates documents; it never updates or deletes documents. `billing_overview` is read-only.
+It exposes `kb_search`, `kb_list_documents`, `kb_get_document`, `kb_create_document`, and `billing_overview`. `kb_create_document` only creates documents; it never updates or deletes documents. `billing_overview` is read-only. `kb_search` accepts a mode of `hybrid`, `text`, or `semantic` and defaults to `hybrid`.
 
-`noesora cloud mcp` is a separate read-only server exposing `kb_search`, `kb_list_documents`, and `kb_get_document`, plus `connect` and `connect_status` for the two-step sign-in below. Its kb tools never create, update, or delete documents.
+`noesora cloud mcp` is a separate read-only server exposing `kb_search`, `kb_list_documents`, and `kb_get_document`, plus `connect` and `connect_status` for the two-step sign-in below. Its kb tools never create, update, or delete documents. Its `kb_search` also defaults to `hybrid`.
 
 ## Connect from an agent (MCP device grant)
 
