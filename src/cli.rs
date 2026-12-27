@@ -751,11 +751,30 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 limit: usize::from(limit),
                 source_namespace: None,
             };
-            match store.search(&query, mode.into(), &filters) {
-                Ok(response) => {
-                    let text = format_search(&response);
-                    let truncated = response.truncated;
-                    let exit = emit_command(json_output, "search", response, text);
+            match crate::search_fallback::search_with_text_fallback(
+                &store,
+                &query,
+                mode.into(),
+                &filters,
+            ) {
+                Ok(outcome) => {
+                    let mut text = format_search(&outcome.response);
+                    if let Some(hint) = outcome.hint.as_deref() {
+                        text.push('\n');
+                        text.push_str("hint: ");
+                        text.push_str(hint);
+                    }
+                    let truncated = outcome.response.truncated;
+                    let mut payload = match serde_json::to_value(&outcome.response) {
+                        Ok(payload) => payload,
+                        Err(err) => return fail(json_output, err),
+                    };
+                    if let Some(hint) = outcome.hint {
+                        if let Value::Object(ref mut object) = payload {
+                            object.insert("hint".to_owned(), Value::String(hint));
+                        }
+                    }
+                    let exit = emit_command(json_output, "search", payload, text);
                     if truncated && !json_output {
                         let _ = writeln!(
                             io::stderr(),

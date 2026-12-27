@@ -214,7 +214,7 @@ impl Noesora {
     }
 
     #[tool(
-        description = "Search the archive within the connection's authorized project scope for cited evidence. Returns engine SearchHit fields (id, type, title, project, client, session_id, role, path, span, hash, text), refusal reason, index coverage and truncation state."
+        description = "Search the archive within the connection's authorized project scope for cited evidence. Returns engine SearchHit fields (id, type, title, project, client, session_id, role, path, span, hash, text), refusal reason, index coverage and truncation state. A zero-hit text-mode search falls back to semantic once when the local model is installed; the response carries a `hint` describing the fallback outcome."
     )]
     async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> CallToolResult {
         let policy = self.policy.clone();
@@ -231,8 +231,15 @@ impl Noesora {
                     limit: args.limit.unwrap_or(10),
                     source_namespace: None,
                 };
-                match store.search(&args.query, mode, &filters) {
-                    Ok(found) => structured(&search_payload(found)),
+                match crate::search_fallback::search_with_text_fallback(
+                    &store,
+                    &args.query,
+                    mode,
+                    &filters,
+                ) {
+                    Ok(outcome) => {
+                        structured(&search_payload(outcome.response, outcome.hint.as_deref()))
+                    }
                     Err(error) => Ok(CallToolResult::structured_error(json!({
                         "ok": false,
                         "code": error.code(),
@@ -462,13 +469,13 @@ fn with_command<T: Serialize>(command: &'static str, payload: T) -> Value {
     }
 }
 
-fn search_payload(response: SearchResponse) -> Value {
+fn search_payload(response: SearchResponse, hint: Option<&str>) -> Value {
     let reason = if response.refused {
         Some(response.reason.unwrap_or_else(|| "no_evidence".to_owned()))
     } else {
         response.reason
     };
-    json!({
+    let mut payload = json!({
         "ok": true,
         "command": "search",
         "hits": response.hits,
@@ -479,7 +486,13 @@ fn search_payload(response: SearchResponse) -> Value {
         "total_chunks": response.total_chunks,
         "embedded_chunks": response.embedded_chunks,
         "index_complete": response.index_complete,
-    })
+    });
+    if let Some(hint) = hint {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("hint".to_owned(), Value::String(hint.to_owned()));
+        }
+    }
+    payload
 }
 
 fn written_payload(command: &'static str, written: noesora_engine::WrittenRecord) -> Value {
