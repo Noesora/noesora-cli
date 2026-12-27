@@ -743,6 +743,37 @@ fn approved_note_and_handoff_use_global_records_and_queries_are_read_only() {
 }
 
 #[test]
+fn handoff_accepts_camel_case_dead_ends() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+
+    let handoff = session.call(
+        "handoff",
+        json!({
+            "title":"Camel case dead ends",
+            "goal":"Keep the camelCase alias working",
+            "outcome":"Handoff stored",
+            "deadEnds":["Repository-local secrets","Global mutable state"],
+            "status":"blocked",
+            "project":"security"
+        }),
+    );
+    assert_eq!(handoff["isError"], false, "{handoff}");
+    assert_eq!(handoff["structuredContent"]["kind"], "handoff");
+    let path = PathBuf::from(
+        handoff["structuredContent"]["path"]
+            .as_str()
+            .expect("handoff path"),
+    );
+    let stored = fs::read_to_string(&path).expect("read stored handoff");
+    assert!(
+        stored.contains("## Dead ends\n\n- Repository-local secrets\n- Global mutable state"),
+        "{stored}"
+    );
+    session.finish();
+}
+
+#[test]
 fn owner_mcp_defaults_omitted_write_projects_and_rejects_explicit_empty() {
     let world = World::new();
     let mut session = world.mcp(&[]);

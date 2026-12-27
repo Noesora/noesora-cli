@@ -185,7 +185,7 @@ fn cloud_json_failures_are_single_parseable_objects_and_exit_2() {
     assert_eq!(value["connected"], false);
     assert_eq!(value["api_origin"], Value::Null);
     assert_eq!(value["last_sync"], Value::Null);
-    assert!(value["pending_records"].is_number() || value["pending_records"].is_null());
+    assert_eq!(value["pending_records"], Value::from(0));
 
     let text_status = output(
         &mut bin(&home, &cwd).args(["cloud", "status"]),
@@ -193,7 +193,19 @@ fn cloud_json_failures_are_single_parseable_objects_and_exit_2() {
     );
     assert!(text_status.status.success());
     assert!(text_status.stderr.is_empty());
-    assert!(String::from_utf8_lossy(&text_status.stdout).contains("Cloud: not connected"));
+    let text_status_stdout = String::from_utf8_lossy(&text_status.stdout);
+    assert!(
+        text_status_stdout.contains("Cloud: not connected"),
+        "{text_status_stdout}"
+    );
+    assert!(
+        text_status_stdout.contains("Last sync: never"),
+        "{text_status_stdout}"
+    );
+    assert!(
+        text_status_stdout.contains("Pending records: 0"),
+        "{text_status_stdout}"
+    );
 
     let text_sync = output(
         &mut bin(&home, &cwd).args(["cloud", "sync"]),

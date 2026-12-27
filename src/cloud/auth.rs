@@ -442,12 +442,28 @@ pub(crate) fn status(store: &Store) -> Result<CloudOutput, CloudError> {
     status_with(store, &OsCredentialStore)
 }
 
+fn sync_status_lines<L: std::fmt::Display, P: std::fmt::Display>(
+    last_sync: Option<&L>,
+    pending_records: Option<&P>,
+) -> String {
+    match (last_sync, pending_records) {
+        (Some(last), Some(pending)) => format!("Last sync: {last}\nPending records: {pending}"),
+        (Some(last), None) => format!("Last sync: {last}"),
+        (None, Some(pending)) => format!("Last sync: never\nPending records: {pending}"),
+        (None, None) => "Last sync: never".to_owned(),
+    }
+}
+
 fn status_with(
     store: &Store,
     credentials: &dyn CredentialStore,
 ) -> Result<CloudOutput, CloudError> {
     let Some(account) = load_account(store)? else {
         let sync_state = super::sync::sync_state_info(store);
+        let sync_line = sync_status_lines(
+            sync_state.last_sync.as_ref(),
+            sync_state.pending_records.as_ref(),
+        );
         return Ok(CloudOutput::success(
             "cloud status",
             json!({
@@ -458,7 +474,9 @@ fn status_with(
                 "last_sync": sync_state.last_sync,
                 "pending_records": sync_state.pending_records,
             }),
-            "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.",
+            format!(
+                "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.\n{sync_line}"
+            ),
         ));
     };
     let tokens = credentials.load(&account.api_origin)?;
@@ -470,11 +488,10 @@ fn status_with(
         None => false,
     };
     let sync_state = super::sync::sync_state_info(store);
-    let sync_line = match (&sync_state.last_sync, sync_state.pending_records) {
-        (Some(last), Some(pending)) => format!("Last sync: {last}\nPending records: {pending}"),
-        (Some(last), None) => format!("Last sync: {last}"),
-        (None, _) => "Last sync: never".to_owned(),
-    };
+    let sync_line = sync_status_lines(
+        sync_state.last_sync.as_ref(),
+        sync_state.pending_records.as_ref(),
+    );
     let text = if connected {
         format!(
             "Cloud: connected to {}.\nIssuer: {}\nClient: {}\n{}",
@@ -1604,6 +1621,104 @@ mod tests {
         let disconnected = status_with(&temp.store, &credentials).expect("status after logout");
         assert_eq!(disconnected.payload["connected"], false);
         assert_eq!(disconnected.payload["api_origin"], Value::Null);
+    }
+
+    #[test]
+    fn status_connected_reports_sync_state_and_pending_record() {
+        let temp = TempStore::new();
+        let account = test_account("https://api.noesora.xyz");
+        let credentials = MemoryCredentialStore::default();
+        save_account(&temp.store, &account).expect("save account");
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(&account, "access", u64::MAX - 1, Some("refresh")),
+            )
+            .expect("seed credential");
+        let record = temp
+            .store
+            .write_record(&noesora_engine::RecordInput {
+                title: "Unsynced local record".to_owned(),
+                body: "One local record is pending sync.".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "local".to_owned(),
+                files: Vec::new(),
+            })
+            .expect("write local note");
+        assert!(!record.id.is_empty());
+
+        // No sync ledger yet: last_sync is None while pending is Some(1).
+        let never = status_with(&temp.store, &credentials).expect("status before first sync");
+        assert_eq!(never.payload["connected"], true);
+        assert_eq!(never.payload["last_sync"], Value::Null);
+        assert_eq!(never.payload["pending_records"], 1);
+        assert!(
+            never.text.contains("Last sync: never\nPending records: 1"),
+            "{}",
+            never.text
+        );
+
+        let last_sync = "2026-12-28T00:00:00Z";
+        let cloud_dir = temp.store.root().join("cloud");
+        fs::create_dir_all(&cloud_dir).expect("create cloud sidecar folder");
+        fs::write(
+            cloud_dir.join("sync-state.json"),
+            format!(
+                r#"{{"schema":"noesora.cloud-sync-state/v1","last_sync":"{last_sync}","records":{{}}}}"#
+            ),
+        )
+        .expect("write sync ledger");
+
+        let synced = status_with(&temp.store, &credentials).expect("status after sync ledger");
+        assert_eq!(synced.payload["connected"], true);
+        assert_eq!(synced.payload["last_sync"], last_sync);
+        assert_eq!(synced.payload["pending_records"], 1);
+        assert!(
+            synced
+                .text
+                .contains(&format!("Last sync: {last_sync}\nPending records: 1")),
+            "{}",
+            synced.text
+        );
+    }
+
+    #[test]
+    fn status_without_account_appends_sync_lines() {
+        let temp = TempStore::new();
+        let credentials = MemoryCredentialStore::default();
+        temp.store
+            .write_record(&noesora_engine::RecordInput {
+                title: "Unsynced local record".to_owned(),
+                body: "One local record is pending sync.".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "local".to_owned(),
+                files: Vec::new(),
+            })
+            .expect("write local note");
+        let last_sync = "2026-12-28T00:00:00Z";
+        let cloud_dir = temp.store.root().join("cloud");
+        fs::create_dir_all(&cloud_dir).expect("create cloud sidecar folder");
+        fs::write(
+            cloud_dir.join("sync-state.json"),
+            format!(
+                r#"{{"schema":"noesora.cloud-sync-state/v1","last_sync":"{last_sync}","records":{{}}}}"#
+            ),
+        )
+        .expect("write sync ledger");
+
+        let status = status_with(&temp.store, &credentials).expect("status without account");
+        assert_eq!(status.payload["connected"], false);
+        assert_eq!(status.payload["last_sync"], last_sync);
+        assert_eq!(status.payload["pending_records"], 1);
+        assert!(
+            status.text.ends_with(&format!(
+                "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.\nLast sync: {last_sync}\nPending records: 1"
+            )),
+            "{}",
+            status.text
+        );
     }
 
     #[test]
