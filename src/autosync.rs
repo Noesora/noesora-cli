@@ -1,0 +1,275 @@
+//! Background local autosync: periodically import enabled source roots and
+//! build embeddings so memory stays current without a manual `noesora sync`.
+//!
+//! A macOS LaunchAgent runs `noesora --json autosync tick` on an interval.
+//! Each tick stays entirely local (engine sync + embedding index); uploading
+//! to the personal Cloud remains the job of `noesora cloud sync`, which paces
+//! its writes (200ms by default) so the Atlas oplog is never burst.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command as ProcessCommand;
+
+use noesora_engine::{ImportReport, Store};
+use serde::Serialize;
+
+pub(crate) const AUTOSYNC_LABEL: &str = "xyz.noesora.autosync";
+pub(crate) const AUTOSYNC_INTERVAL_SECONDS: u64 = 60;
+pub(crate) const MIN_INTERVAL_SECONDS: u64 = 10;
+pub(crate) const MAX_INTERVAL_SECONDS: u64 = 86_400;
+
+/// Result of one autosync pass: engine sync plus the embedding index build.
+#[derive(Serialize)]
+pub(crate) struct TickReport {
+    pub imports: Vec<ImportReport>,
+    pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indexed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_error: Option<String>,
+}
+
+/// Run one autosync pass now: import every enabled source root, then build
+/// pending embeddings. A missing embedding model is reported softly so the
+/// background job keeps importing instead of flapping.
+pub(crate) fn tick(store: &Store) -> Result<TickReport, String> {
+    let sync = store.sync().map_err(|error| error.to_string())?;
+    let mut report = TickReport {
+        imports: sync.imports,
+        errors: sync.errors,
+        indexed: None,
+        remaining: None,
+        embedding_error: None,
+    };
+    match store.index_embeddings() {
+        Ok(index) => {
+            report.indexed = Some(index.indexed);
+            report.remaining = Some(index.remaining);
+        }
+        Err(error) => report.embedding_error = Some(error.to_string()),
+    }
+    Ok(report)
+}
+
+#[derive(Serialize)]
+pub(crate) struct AutosyncState {
+    pub enabled: bool,
+    pub loaded: bool,
+    pub label: &'static str,
+    pub interval_seconds: u64,
+    pub plist_path: PathBuf,
+    pub log_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_log_line: Option<String>,
+}
+
+pub(crate) fn install(store: &Store, interval: u64) -> Result<AutosyncState, String> {
+    let plist = plist_path()?;
+    let log_path = log_path(store);
+    ensure_parent(&plist)?;
+    ensure_parent(&log_path)?;
+    let binary = std::env::current_exe()
+        .map_err(|_| "could not resolve the current noesora binary path".to_owned())?;
+    fs::write(&plist, plist_contents(&binary, &log_path, interval))
+        .map_err(|_| "could not write the autosync LaunchAgent plist".to_owned())?;
+    let _ = ProcessCommand::new("launchctl")
+        .args(["unload", "-w"])
+        .arg(&plist)
+        .status();
+    let output = ProcessCommand::new("launchctl")
+        .args(["load", "-w"])
+        .arg(&plist)
+        .output()
+        .map_err(|_| {
+            "could not run launchctl; background autosync is supported on macOS only".to_owned()
+        })?;
+    if !output.status.success() {
+        return Err("launchctl could not load the autosync job".to_owned());
+    }
+    Ok(AutosyncState {
+        enabled: true,
+        loaded: true,
+        label: AUTOSYNC_LABEL,
+        interval_seconds: interval,
+        plist_path: plist,
+        log_path,
+        last_log_line: None,
+    })
+}
+
+pub(crate) fn uninstall() -> Result<bool, String> {
+    let plist = plist_path()?;
+    let existed = plist.exists();
+    if existed {
+        let _ = ProcessCommand::new("launchctl")
+            .args(["unload", "-w"])
+            .arg(&plist)
+            .status();
+        fs::remove_file(&plist)
+            .map_err(|_| "could not remove the autosync LaunchAgent plist".to_owned())?;
+    }
+    Ok(existed)
+}
+
+pub(crate) fn state(store: &Store) -> Result<AutosyncState, String> {
+    let plist = plist_path()?;
+    let log_path = log_path(store);
+    let enabled = plist.exists();
+    let interval = plist_interval(&plist).unwrap_or(AUTOSYNC_INTERVAL_SECONDS);
+    let loaded = enabled
+        && ProcessCommand::new("launchctl")
+            .args(["list", AUTOSYNC_LABEL])
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+    let last_log_line = last_log_line(&log_path);
+    Ok(AutosyncState {
+        enabled,
+        loaded,
+        label: AUTOSYNC_LABEL,
+        interval_seconds: interval,
+        plist_path: plist,
+        log_path,
+        last_log_line,
+    })
+}
+
+/// Cheap enabled check for status hints: no launchctl call, no plist parse.
+pub(crate) fn is_installed() -> bool {
+    plist_path().is_ok_and(|plist| plist.exists())
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set, so the autosync LaunchAgent path is unknown".to_owned())
+}
+
+fn plist_path() -> Result<PathBuf, String> {
+    Ok(home_dir()?
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{AUTOSYNC_LABEL}.plist")))
+}
+
+fn log_path(store: &Store) -> PathBuf {
+    let root = store.root();
+    let base = root.parent().unwrap_or(root);
+    base.join("logs").join("local-autosync.log")
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err("the autosync path has no parent directory".to_owned());
+    };
+    fs::create_dir_all(parent).map_err(|_| "could not create the autosync directory".to_owned())
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub(crate) fn plist_contents(binary: &Path, log_path: &Path, interval: u64) -> String {
+    let binary = xml_escape(&binary.display().to_string());
+    let log = xml_escape(&log_path.display().to_string());
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key><string>{AUTOSYNC_LABEL}</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{binary}</string>\n\
+    <string>--json</string>\n\
+    <string>autosync</string>\n\
+    <string>tick</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key><true/>\n\
+  <key>StartInterval</key><integer>{interval}</integer>\n\
+  <key>StandardOutPath</key><string>{log}</string>\n\
+  <key>StandardErrorPath</key><string>{log}</string>\n\
+</dict>\n\
+</plist>\n"
+    )
+}
+
+fn plist_interval(plist: &Path) -> Option<u64> {
+    let text = fs::read_to_string(plist).ok()?;
+    let key = text.find("<key>StartInterval</key>")?;
+    let rest = &text[key..];
+    let open = rest.find("<integer>")? + "<integer>".len();
+    let close = rest[open..].find("</integer>")?;
+    rest[open..open + close].trim().parse().ok()
+}
+
+fn last_log_line(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    text.lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.chars().take(300).collect())
+}
+
+/// One-line status for `noesora status` output.
+pub(crate) fn status_hint() -> String {
+    if is_installed() {
+        "Background autosync: enabled. Run `noesora autosync status` for details.".to_owned()
+    } else {
+        "Background autosync: not enabled. Run `noesora autosync enable` to keep memory current automatically.".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plist_runs_one_local_tick_on_interval() {
+        let contents = plist_contents(
+            Path::new("/Users/test/.local/bin/noesora"),
+            Path::new("/Users/test/.noesora/logs/local-autosync.log"),
+            60,
+        );
+        assert!(contents.contains("<string>xyz.noesora.autosync</string>"));
+        assert!(contents.contains("<string>/Users/test/.local/bin/noesora</string>"));
+        assert!(contents.contains("<string>--json</string>"));
+        assert!(contents.contains("<string>autosync</string>"));
+        assert!(contents.contains("<string>tick</string>"));
+        assert!(contents.contains("<key>StartInterval</key><integer>60</integer>"));
+        assert!(contents.contains("<key>RunAtLoad</key><true/>"));
+        assert!(contents.contains("local-autosync.log"));
+        // The local tick must not embed a cloud command; cloud uploads stay
+        // in the separately paced `cloud autosync` job.
+        assert!(!contents.contains("<string>cloud</string>"));
+    }
+
+    #[test]
+    fn interval_round_trips_through_the_plist() {
+        let dir = std::env::temp_dir().join(format!(
+            "noesora-plist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("job.plist");
+        fs::write(
+            &path,
+            plist_contents(Path::new("/bin/true"), &dir.join("log"), 120),
+        )
+        .unwrap();
+        assert_eq!(plist_interval(&path), Some(120));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

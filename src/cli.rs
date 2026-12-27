@@ -27,7 +27,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Initialize the user-global store.
-    Init,
+    Init {
+        /// Skip enabling background autosync during init.
+        #[arg(long)]
+        no_autosync: bool,
+    },
     /// Show status for the user-global store.
     Status,
     /// Manage imported raw session history.
@@ -42,6 +46,11 @@ enum Command {
     },
     /// Import only configured, enabled source roots.
     Sync,
+    /// Background autosync: periodically import enabled sources and embed.
+    Autosync {
+        #[command(subcommand)]
+        action: AutosyncCommand,
+    },
     /// Inspect or explicitly install the local embedding model.
     Model {
         #[command(subcommand)]
@@ -156,6 +165,37 @@ enum SourceCommand {
     },
     /// List enabled and disabled source roots.
     List,
+    /// Discover known coding-tool session roots and enable the new ones.
+    Discover {
+        /// Report findings without enabling any source.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Re-enable a configured source root by id.
+    Enable { id: String },
+    /// Disable a configured source root by id; disabled roots are never imported.
+    Disable { id: String },
+}
+
+#[derive(Subcommand)]
+enum AutosyncCommand {
+    /// Install and load the background autosync LaunchAgent (macOS).
+    Enable {
+        /// Seconds between autosync ticks.
+        #[arg(
+            long,
+            default_value_t = crate::autosync::AUTOSYNC_INTERVAL_SECONDS,
+            value_parser = clap::value_parser!(u64)
+                .range(crate::autosync::MIN_INTERVAL_SECONDS..=crate::autosync::MAX_INTERVAL_SECONDS)
+        )]
+        interval: u64,
+    },
+    /// Unload and remove the background autosync job.
+    Disable,
+    /// Show autosync state, interval, paths, and last log line.
+    Status,
+    /// Run one autosync pass now: import enabled sources, build embeddings.
+    Tick,
 }
 
 #[derive(Subcommand)]
@@ -295,15 +335,65 @@ pub fn run() -> ExitCode {
 
 fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitCode {
     match command {
-        Command::Init => match store.status() {
+        Command::Init { no_autosync } => match store.status() {
             Ok(status) => {
-                let text = format!("Initialized Noesora store at {}", status.root.display());
+                let mut text = format!("Initialized Noesora store at {}", status.root.display());
+                let (discovered, enabled, discovery_errors) = run_discovery(&store, false);
+                if !discovered.is_empty() {
+                    text.push_str(&format!(
+                        "\nAuto-discovered {} coding-tool session root(s); enabled {}.",
+                        discovered.len(),
+                        enabled.len()
+                    ));
+                }
+                let autosync_payload = if no_autosync {
+                    json!({"enabled": false, "skipped": true})
+                } else {
+                    match crate::autosync::install(
+                        &store,
+                        crate::autosync::AUTOSYNC_INTERVAL_SECONDS,
+                    ) {
+                        Ok(state) => {
+                            text.push_str(&format!(
+                                "\nBackground autosync enabled: imports enabled sources every {} seconds.",
+                                state.interval_seconds
+                            ));
+                            json!({
+                                "enabled": true,
+                                "interval_seconds": state.interval_seconds,
+                                "log_path": state.log_path,
+                            })
+                        }
+                        Err(error) => {
+                            text.push_str(&format!(
+                                "\nBackground autosync not enabled: {error}. Run `noesora autosync enable` to retry."
+                            ));
+                            json!({"enabled": false, "error": error})
+                        }
+                    }
+                };
                 let payload = if json_output {
                     let root = match serde_json::to_value(&status.root) {
                         Ok(root) => root,
                         Err(err) => return fail(true, err),
                     };
-                    json!({"ok": true, "command": "init", "root": root})
+                    let discovered = match serde_json::to_value(&discovered) {
+                        Ok(discovered) => discovered,
+                        Err(err) => return fail(true, err),
+                    };
+                    let enabled = match serde_json::to_value(&enabled) {
+                        Ok(enabled) => enabled,
+                        Err(err) => return fail(true, err),
+                    };
+                    json!({
+                        "ok": true,
+                        "command": "init",
+                        "root": root,
+                        "discovered": discovered,
+                        "enabled": enabled,
+                        "errors": discovery_errors,
+                        "autosync": autosync_payload,
+                    })
                 } else {
                     Value::Null
                 };
@@ -320,6 +410,8 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                         text.push('\n');
                         text.push_str(&hint);
                     }
+                    text.push('\n');
+                    text.push_str(&crate::autosync::status_hint());
                 }
                 emit_command(json_output, "status", status, text)
             }
@@ -392,6 +484,143 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                     };
                     emit(json_output, payload, text);
                     ExitCode::SUCCESS
+                }
+                Err(err) => fail(json_output, err),
+            },
+            SourceCommand::Discover { dry_run } => {
+                let (discovered, enabled, errors) = run_discovery(&store, dry_run);
+                let text = format_discovery(&discovered, &enabled, dry_run);
+                let ok = errors.is_empty();
+                let payload = if json_output {
+                    let discovered = match serde_json::to_value(&discovered) {
+                        Ok(discovered) => discovered,
+                        Err(err) => return fail(true, err),
+                    };
+                    let enabled = match serde_json::to_value(&enabled) {
+                        Ok(enabled) => enabled,
+                        Err(err) => return fail(true, err),
+                    };
+                    json!({
+                        "ok": ok,
+                        "command": "source discover",
+                        "dry_run": dry_run,
+                        "discovered": discovered,
+                        "enabled": enabled,
+                        "errors": errors,
+                    })
+                } else {
+                    Value::Null
+                };
+                emit(json_output, payload, text);
+                if ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(2)
+                }
+            }
+            SourceCommand::Enable { id } => {
+                match crate::sources::set_source_enabled(&store, &id, true) {
+                    Ok(source) => {
+                        let text = format!(
+                            "Enabled {} source at {}",
+                            source.client,
+                            source.path.display()
+                        );
+                        emit_command(json_output, "source enable", source, text)
+                    }
+                    Err(err) => fail(json_output, err),
+                }
+            }
+            SourceCommand::Disable { id } => {
+                match crate::sources::set_source_enabled(&store, &id, false) {
+                    Ok(source) => {
+                        let text = format!(
+                            "Disabled {} source at {}",
+                            source.client,
+                            source.path.display()
+                        );
+                        emit_command(json_output, "source disable", source, text)
+                    }
+                    Err(err) => fail(json_output, err),
+                }
+            }
+        },
+        Command::Autosync { action } => match action {
+            AutosyncCommand::Enable { interval } => {
+                match crate::autosync::install(&store, interval) {
+                    Ok(state) => {
+                        let text = format!(
+                        "Background autosync enabled: `noesora autosync tick` runs every {} seconds and at login.\nLog: {}",
+                        state.interval_seconds,
+                        state.log_path.display()
+                    );
+                        emit_command(json_output, "autosync enable", state, text)
+                    }
+                    Err(err) => fail(json_output, err),
+                }
+            }
+            AutosyncCommand::Disable => match crate::autosync::uninstall() {
+                Ok(removed) => {
+                    let text = if removed {
+                        "Background autosync disabled.".to_owned()
+                    } else {
+                        "Background autosync was not enabled.".to_owned()
+                    };
+                    emit_command(
+                        json_output,
+                        "autosync disable",
+                        json!({"enabled": false, "removed": removed}),
+                        text,
+                    )
+                }
+                Err(err) => fail(json_output, err),
+            },
+            AutosyncCommand::Status => match crate::autosync::state(&store) {
+                Ok(state) => {
+                    let text = format!(
+                        "Background autosync: {}. Interval: {}s. Plist: {}. Log: {}.",
+                        if state.loaded {
+                            "loaded"
+                        } else if state.enabled {
+                            "enabled but not loaded"
+                        } else {
+                            "not enabled"
+                        },
+                        state.interval_seconds,
+                        state.plist_path.display(),
+                        state.log_path.display()
+                    );
+                    emit_command(json_output, "autosync status", state, text)
+                }
+                Err(err) => fail(json_output, err),
+            },
+            AutosyncCommand::Tick => match crate::autosync::tick(&store) {
+                Ok(report) => {
+                    let has_errors = !report.errors.is_empty();
+                    let text = format_tick(&report);
+                    let payload = if json_output {
+                        let imports = match serde_json::to_value(&report.imports) {
+                            Ok(imports) => imports,
+                            Err(err) => return fail(true, err),
+                        };
+                        json!({
+                            "ok": !has_errors,
+                            "command": "autosync tick",
+                            "imports": imports,
+                            "errors": report.errors,
+                            "indexed": report.indexed,
+                            "remaining": report.remaining,
+                            "embedding_error": report.embedding_error,
+                        })
+                    } else {
+                        Value::Null
+                    };
+                    emit(json_output, payload, text);
+                    if has_errors {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
                 }
                 Err(err) => fail(json_output, err),
             },
@@ -617,6 +846,104 @@ fn emit_command<T: Serialize>(
         }
         Err(err) => fail(true, err),
     }
+}
+
+/// Scan known coding-tool session roots and (unless dry-run) enable the new
+/// native ones. Discovery itself is read-only; only the Noesora store is
+/// ever written, and disabled roots are never re-enabled.
+fn run_discovery(
+    store: &Store,
+    dry_run: bool,
+) -> (
+    Vec<crate::sources::DiscoveredSource>,
+    Vec<noesora_engine::SourceConfig>,
+    Vec<String>,
+) {
+    let mut errors = Vec::new();
+    let Some(home) = crate::sources::discovery_home() else {
+        return (Vec::new(), Vec::new(), errors);
+    };
+    let discovered = match crate::sources::discover(store, &home) {
+        Ok(discovered) => discovered,
+        Err(error) => {
+            errors.push(format!("discovery: {error}"));
+            return (Vec::new(), Vec::new(), errors);
+        }
+    };
+    if dry_run {
+        return (discovered, Vec::new(), errors);
+    }
+    let (enabled, enable_errors) = crate::sources::enable_new(store, &discovered);
+    errors.extend(enable_errors);
+    (discovered, enabled, errors)
+}
+
+fn format_discovery(
+    discovered: &[crate::sources::DiscoveredSource],
+    enabled: &[noesora_engine::SourceConfig],
+    dry_run: bool,
+) -> String {
+    if discovered.is_empty() {
+        return "No coding-tool session roots discovered.".to_owned();
+    }
+    let mut output = format!(
+        "Discovered {} coding-tool session root(s):",
+        discovered.len()
+    );
+    for source in discovered {
+        let (marker, note) = match source.state {
+            "enabled" => ("=", "already enabled"),
+            "disabled" => ("-", "disabled; left disabled"),
+            "unsupported" => ("!", "native format unsupported; use managed-run capture"),
+            _ if dry_run => ("?", "would enable"),
+            _ if enabled
+                .iter()
+                .any(|config| config.client.as_str() == source.client) =>
+            {
+                ("+", "enabled now")
+            }
+            _ => ("+", "enable failed; see errors"),
+        };
+        output.push_str(&format!(
+            "\n  {marker} {} {} ({} session files) - {note}",
+            source.client,
+            clean_terminal(&source.path.display().to_string()),
+            source.session_files
+        ));
+    }
+    if !enabled.is_empty() {
+        output.push_str(&format!(
+            "\nEnabled {} new source root(s); run `noesora sync` to import them.",
+            enabled.len()
+        ));
+    }
+    if dry_run {
+        output.push_str("\nDry run: no sources were changed.");
+    }
+    output
+}
+
+fn format_tick(report: &crate::autosync::TickReport) -> String {
+    let mut output = format!(
+        "Imported {} sessions from configured sources.",
+        report.imports.len()
+    );
+    if let Some(indexed) = report.indexed {
+        output.push_str(&format!(
+            "\nIndexed {} passage(s); {} pending.",
+            indexed,
+            report.remaining.unwrap_or(0)
+        ));
+    }
+    if let Some(error) = &report.embedding_error {
+        output.push_str("\nEmbedding skipped: ");
+        output.push_str(&clean_terminal(error));
+    }
+    for error in &report.errors {
+        output.push_str("\nSource error: ");
+        output.push_str(&clean_terminal(error));
+    }
+    output
 }
 
 fn format_store_status(status: &noesora_engine::StoreStatus) -> String {

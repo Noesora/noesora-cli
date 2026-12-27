@@ -74,13 +74,14 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 
 | Command | Purpose |
 |---|---|
-| `noesora init` | Initialize the user-global store. |
+| `noesora init` | Initialize the user-global store, auto-discover known tool session roots, and enable background autosync (`--no-autosync` opts out). |
 | `noesora status` | Show store and index status. |
 | `noesora note --title <T> <BODY>` | Write a durable approved note. |
 | `noesora search <Q> [--mode text\|semantic] [--scope conversation\|tools\|all]` | Cited local search. |
 | `noesora query '<SQL>'` | One read-only `SELECT`/`WITH`, row-capped. |
 | `noesora session import --client <omp\|claude-code\|codex> <FILE>` | Import one raw session JSONL file. |
-| `noesora source add --client <C> <ROOT>` / `source list` / `sync` | Manage enabled roots and run a one-shot import. |
+| `noesora source add --client <C> <ROOT>` / `source list` / `source discover [--dry-run]` / `source enable <ID>` / `source disable <ID>` / `sync` | Manage enabled roots, auto-detect known coding-tool session directories, and run a one-shot import. |
+| `noesora autosync enable [--interval <S>]` / `autosync status` / `autosync disable` / `autosync tick` | Background autosync: periodically import enabled roots and build embeddings. |
 | `noesora import-vault <DIR>` | Import existing Markdown records without modifying originals. |
 | `noesora model status` / `model install` / `index` | Manage the local embedding model and pending vectors. |
 | `noesora mcp [--managed --project <P> \| --managed --all-projects]` | Serve the local MCP server. |
@@ -103,13 +104,23 @@ Text search and browsing keep working when the model is unavailable. In `--json`
 
 ### Session intake
 
-Imports preserve the source file and store raw history. They do not promote conversations into approved records. No roots are discovered from the working directory, and sync is not a background watcher.
+Imports preserve the source file and store raw history. They do not promote conversations into approved records. Roots are never discovered from the working directory. `source discover` scans the well-known session locations of supported coding tools read-only (OMP, Claude Code, and Codex are enabled automatically; Grok, OpenCode, and cursor-agent locations are reported but not enabled because the engine cannot parse their native formats yet). Disabled roots stay disabled across re-discovery, and nothing is ever imported from a root that is not enabled.
 
 ```bash
 noesora session import --client claude-code /path/to/session.jsonl
+noesora source discover --dry-run   # preview which roots would be enabled
+noesora source discover             # enable discovered native roots
 noesora source add --client omp /path/to/session-root
 noesora source list
+noesora source disable <ID>
 noesora sync
+```
+
+To keep memory current without a manual sync, enable background autosync. On macOS it installs a per-user LaunchAgent that runs `noesora autosync tick` on an interval (60 seconds by default): it imports every enabled source root and builds pending local embeddings. It never modifies the coding tools' own files and never uploads anything; Cloud uploads stay in the separately paced `cloud sync`.
+
+```bash
+noesora autosync enable | status | disable
+noesora init                # enables autosync by default; --no-autosync opts out
 ```
 
 ## MCP
