@@ -1209,3 +1209,62 @@ fn search_client_filters_cover_six_clients_but_intake_remains_three_client_only(
         assert_json_error(&add, &error, "unsupported source client");
     }
 }
+
+#[test]
+fn note_upserts_same_identity_in_place_with_bumped_revision() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("project");
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+
+    let (first_run, first) = json_output(
+        &mut bin(&home, &cwd).args([
+            "note", "--json", "--title", "Cache policy", "--project", "infra",
+            "Use Redis for the shared cache.",
+        ]),
+        "first note",
+    );
+    assert_success(&first_run, "first note");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["updated"], true);
+
+    // A case/whitespace title variant with new content updates the same record in place.
+    let (second_run, second) = json_output(
+        &mut bin(&home, &cwd).args([
+            "note", "--json", "--title", "cache  POLICY", "--project", "infra",
+            "Use an in-process LRU cache.",
+        ]),
+        "second note",
+    );
+    assert_success(&second_run, "second note");
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["path"], first["path"]);
+    assert_eq!(second["revision"], 2);
+    assert_eq!(second["updated"], true);
+
+    let (count_run, count) = json_output(
+        &mut bin(&home, &cwd).args([
+            "query",
+            "SELECT COUNT(*) AS count FROM records",
+            "--json",
+        ]),
+        "record count",
+    );
+    assert_success(&count_run, "record count");
+    assert_eq!(count["rows"], json!([["1"]]));
+
+    // An identical rewrite is a dedup no-op: same revision, no new bytes.
+    let (replay_run, replay) = json_output(
+        &mut bin(&home, &cwd).args([
+            "note", "--json", "--title", "cache  POLICY", "--project", "infra",
+            "Use an in-process LRU cache.",
+        ]),
+        "replay note",
+    );
+    assert_success(&replay_run, "replay note");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["revision"], 2);
+    assert_eq!(replay["updated"], false);
+}

@@ -365,6 +365,7 @@ fn advertises_global_search_query_notes_handoffs_and_session_read_tools() {
         "query",
         "note",
         "handoff",
+        "remember",
         "session_list",
         "session_read",
     ] {
@@ -870,6 +871,10 @@ fn managed_project_connection_limits_search_and_direct_reads_to_exact_project() 
     session.assert_denied("query", json!({"sql":"SELECT 1"}));
     session.assert_denied("note", json!({"title":"Denied note","body":"no write"}));
     session.assert_denied(
+        "remember",
+        json!({"title":"Denied remember","body":"no write"}),
+    );
+    session.assert_denied(
         "handoff",
         json!({"title":"Denied handoff","goal":"no write"}),
     );
@@ -933,9 +938,95 @@ fn managed_all_projects_is_explicit_read_only_and_can_read_both_projects() {
     session.assert_denied("query", json!({"sql":"SELECT id,project FROM sessions"}));
     session.assert_denied("note", json!({"title":"Denied note","body":"no write"}));
     session.assert_denied(
+        "remember",
+        json!({"title":"Denied remember","body":"no write"}),
+    );
+    session.assert_denied(
         "handoff",
         json!({"title":"Denied handoff","goal":"no write"}),
     );
     session.finish();
     world.assert_no_records();
+}
+
+#[test]
+fn remember_tool_upserts_decisions_by_identity() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+
+    let first = session.call(
+        "remember",
+        json!({
+            "title":"Cache policy",
+            "body":"Use Redis for the shared cache layer.",
+            "project":"infra"
+        }),
+    );
+    assert_eq!(first["isError"], false, "{first}");
+    assert_eq!(first["structuredContent"]["command"], "remember");
+    assert_eq!(first["structuredContent"]["kind"], "note");
+    assert_eq!(first["structuredContent"]["revision"], 1);
+    assert_eq!(first["structuredContent"]["updated"], true);
+    let first_id = first["structuredContent"]["id"].clone();
+    let first_path = first["structuredContent"]["path"].clone();
+
+    let second = session.call(
+        "remember",
+        json!({
+            "title":"Cache policy",
+            "body":"Use an in-process LRU cache; the shared Redis layer was rejected.",
+            "status":"done",
+            "project":"infra"
+        }),
+    );
+    assert_eq!(second["isError"], false, "{second}");
+    assert_eq!(second["structuredContent"]["id"], first_id);
+    assert_eq!(second["structuredContent"]["path"], first_path);
+    assert_eq!(second["structuredContent"]["revision"], 2);
+    assert_eq!(second["structuredContent"]["updated"], true);
+
+    let records = session.call("query", json!({"sql":"SELECT COUNT(*) AS count FROM records"}));
+    assert_eq!(records["isError"], false, "{records}");
+    assert_eq!(records["structuredContent"]["rows"], json!([["1"]]));
+
+    // Recall resolves to the single updated decision; the stale body is gone.
+    let search = session.call("search", json!({"query":"LRU cache","project":"infra"}));
+    assert_eq!(search["structuredContent"]["refused"], false, "{search}");
+    assert_eq!(search["structuredContent"]["hits"][0]["type"], "note");
+    assert_eq!(search["structuredContent"]["hits"][0]["id"], first_id);
+    let stale = session.call("search", json!({"query":"Redis","project":"infra"}));
+    assert_eq!(stale["structuredContent"]["refused"], true, "{stale}");
+
+    // An identical payload replays without a new revision (dedup guard).
+    let replay = session.call(
+        "remember",
+        json!({
+            "title":"Cache policy",
+            "body":"Use an in-process LRU cache; the shared Redis layer was rejected.",
+            "status":"done",
+            "project":"infra"
+        }),
+    );
+    assert_eq!(replay["isError"], false, "{replay}");
+    assert_eq!(replay["structuredContent"]["id"], first_id);
+    assert_eq!(replay["structuredContent"]["revision"], 2);
+    assert_eq!(replay["structuredContent"]["updated"], false);
+
+    // The note tool shares the same upsert identity instead of duplicating.
+    let note = session.call(
+        "note",
+        json!({
+            "title":"cache   policy",
+            "body":"Use an in-process LRU cache; the shared Redis layer was rejected.",
+            "status":"done",
+            "project":"infra"
+        }),
+    );
+    assert_eq!(note["isError"], false, "{note}");
+    assert_eq!(note["structuredContent"]["id"], first_id);
+    assert_eq!(note["structuredContent"]["updated"], false);
+
+    let records = session.call("query", json!({"sql":"SELECT COUNT(*) AS count FROM records"}));
+    assert_eq!(records["structuredContent"]["rows"], json!([["1"]]));
+    session.finish();
 }
