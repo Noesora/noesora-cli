@@ -1588,3 +1588,126 @@ fn init_auto_discovers_sources_and_reports_autosync_state() {
         .is_some_and(|error| error.contains("HOME")));
     assert_eq!(report["discovered"], json!([]));
 }
+
+#[test]
+fn note_upserts_same_identity_in_place_with_bumped_revision() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("project");
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+
+    let (first_run, first) = json_output(
+        &mut bin(&home, &cwd).args([
+            "note",
+            "--json",
+            "--title",
+            "Cache policy",
+            "--project",
+            "infra",
+            "Use Redis for the shared cache.",
+        ]),
+        "first note",
+    );
+    assert_success(&first_run, "first note");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["updated"], true);
+
+    // A case/whitespace title variant with new content updates the same record in place.
+    let (second_run, second) = json_output(
+        &mut bin(&home, &cwd).args([
+            "note",
+            "--json",
+            "--title",
+            "cache  POLICY",
+            "--project",
+            "infra",
+            "Use an in-process LRU cache.",
+        ]),
+        "second note",
+    );
+    assert_success(&second_run, "second note");
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["path"], first["path"]);
+    assert_eq!(second["revision"], 2);
+    assert_eq!(second["updated"], true);
+
+    let (count_run, count) = json_output(
+        &mut bin(&home, &cwd).args(["query", "SELECT COUNT(*) AS count FROM records", "--json"]),
+        "record count",
+    );
+    assert_success(&count_run, "record count");
+    assert_eq!(count["rows"], json!([["1"]]));
+
+    // An identical rewrite is a dedup no-op: same revision, no new bytes.
+    let (replay_run, replay) = json_output(
+        &mut bin(&home, &cwd).args([
+            "note",
+            "--json",
+            "--title",
+            "cache  POLICY",
+            "--project",
+            "infra",
+            "Use an in-process LRU cache.",
+        ]),
+        "replay note",
+    );
+    assert_success(&replay_run, "replay note");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["revision"], 2);
+    assert_eq!(replay["updated"], false);
+}
+
+#[test]
+fn records_ls_lists_stored_records_by_project() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("project");
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+
+    let note = bin(&home, &cwd)
+        .args([
+            "note",
+            "--title",
+            "Cache policy",
+            "--project",
+            "infra",
+            "Use LRU.",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&note, "note");
+    let other = bin(&home, &cwd)
+        .args([
+            "note",
+            "--title",
+            "Queue policy",
+            "--project",
+            "billing",
+            "Use SQS.",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&other, "other note");
+
+    let (all_run, all) = json_output(
+        &mut bin(&home, &cwd).args(["records", "ls", "--json"]),
+        "records ls",
+    );
+    assert_success(&all_run, "records ls");
+    assert_eq!(all["ok"], true);
+    assert_eq!(all["records"].as_array().unwrap().len(), 2);
+
+    let (infra_run, infra) = json_output(
+        &mut bin(&home, &cwd).args(["records", "ls", "--project", "infra", "--json"]),
+        "records ls project",
+    );
+    assert_success(&infra_run, "records ls project");
+    let records = infra["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["title"], "Cache policy");
+    assert_eq!(records[0]["kind"], "note");
+    assert_eq!(records[0]["revision"], 1);
+}

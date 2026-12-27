@@ -25,6 +25,16 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum RecordsCommand {
+    /// List stored records, optionally filtered by project.
+    Ls {
+        /// Restrict to one project.
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Initialize the user-global store.
     Init {
@@ -61,7 +71,9 @@ enum Command {
     /// Rebuild derived store data from canonical snapshots and records.
     Rebuild,
     /// Import existing Markdown records without modifying their originals.
-    ImportVault { path: PathBuf },
+    ImportVault {
+        path: PathBuf,
+    },
     /// Search local evidence with source citations.
     Search {
         /// Text or semantic retrieval over the local store.
@@ -97,7 +109,14 @@ enum Command {
         body: Vec<String>,
     },
     /// Run one read-only, row-capped SQL query and print CSV.
-    Query { sql: String },
+    /// List stored records (notes and handoffs).
+    Records {
+        #[command(subcommand)]
+        action: RecordsCommand,
+    },
+    Query {
+        sql: String,
+    },
     /// Serve shared engine tools over MCP stdio.
     Mcp {
         /// Restrict this MCP connection to an explicit read-only memory scope.
@@ -730,6 +749,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 client: client.map(Into::into),
                 scope: scope.into(),
                 limit: usize::from(limit),
+                source_namespace: None,
             };
             match store.search(&query, mode.into(), &filters) {
                 Ok(response) => {
@@ -762,14 +782,48 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 project: project.unwrap_or_else(|| "local".to_owned()),
                 files,
             };
-            match store.write_record(&input) {
-                Ok(written) => {
-                    let text = format!("Wrote note {} at {}", written.id, written.path.display());
-                    emit_command(json_output, "note", written, text)
+            match store.upsert_record(&input) {
+                Ok(upserted) => {
+                    let text = if !upserted.updated {
+                        format!(
+                            "Note {} unchanged at {}",
+                            upserted.id,
+                            upserted.path.display()
+                        )
+                    } else if upserted.revision > 1 {
+                        format!(
+                            "Updated note {} (revision {}) at {}",
+                            upserted.id,
+                            upserted.revision,
+                            upserted.path.display()
+                        )
+                    } else {
+                        format!("Wrote note {} at {}", upserted.id, upserted.path.display())
+                    };
+                    emit_command(json_output, "note", upserted, text)
                 }
                 Err(err) => fail(json_output, err),
             }
         }
+        Command::Records { action } => match action {
+            RecordsCommand::Ls { project } => match store.list_records(project.as_deref()) {
+                Ok(records) => {
+                    let text = format_records(&records);
+                    let payload = if json_output {
+                        let records = match serde_json::to_value(&records) {
+                            Ok(records) => records,
+                            Err(err) => return fail(true, err),
+                        };
+                        json!({"ok": true, "records": records})
+                    } else {
+                        Value::Null
+                    };
+                    emit(json_output, payload, text);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => fail(json_output, err),
+            },
+        },
         Command::Query { sql } => match store.query(&sql) {
             Ok(result) => {
                 let truncated = result.truncated;
@@ -995,10 +1049,10 @@ fn format_sessions(sessions: &[noesora_engine::SessionSummary], offset: usize) -
             offset + index + 1,
             clean_terminal(&session.id),
             clean_terminal(&session.project),
-            session.client,
+            session.client.map(|c| c.as_str()).unwrap_or("unknown"),
             clean_terminal(&session.title),
             session.messages,
-            clean_terminal(&session.updated_at),
+            clean_terminal(session.updated_at.as_deref().unwrap_or("-")),
         );
     }
     output
@@ -1012,7 +1066,7 @@ Messages {}–{} of {}
 ",
         clean_terminal(&page.session.id),
         clean_terminal(&page.session.project),
-        page.session.client,
+        page.session.client.map(|c| c.as_str()).unwrap_or("unknown"),
         clean_terminal(&page.session.snapshot),
         page.offset.saturating_add(1),
         page.offset.saturating_add(page.messages.len()),
@@ -1033,6 +1087,27 @@ Messages {}–{} of {}
         ));
     }
     output
+}
+
+fn format_records(records: &[noesora_engine::RecordSummary]) -> String {
+    if records.is_empty() {
+        return "No records stored.".to_owned();
+    }
+    records
+        .iter()
+        .map(|record| {
+            format!(
+                "{} [{}] {} \u{00b7} rev {} \u{00b7} {} \u{00b7} {}",
+                clean_terminal(&record.id),
+                record.kind,
+                record.status,
+                record.revision,
+                clean_terminal(&record.project),
+                clean_terminal(&record.title),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn format_sources(sources: &[noesora_engine::SourceConfig]) -> String {
@@ -1117,7 +1192,7 @@ Field: {}
                 clean_terminal(&hit.title),
                 clean_terminal(&hit.kind),
                 clean_terminal(&hit.project),
-                clean_terminal(&hit.client),
+                clean_terminal(hit.client.map(|c| c.as_str()).unwrap_or("unknown")),
                 clean_terminal(&hit.session_id.as_deref().unwrap_or("approved record")),
                 clean_terminal(&hit.id),
                 clean_terminal(&hit.kind),
