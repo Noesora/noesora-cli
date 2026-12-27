@@ -6,13 +6,15 @@
 //! including front matter, is sent unchanged. The document ID is derived from
 //! the record ID, so re-running sync cannot create duplicate documents.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use chrono::{SecondsFormat, Utc};
 use noesora_engine::Store;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -42,6 +44,11 @@ pub(crate) struct SyncSummary {
     pub(crate) failed_batches: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) brain_errors: Vec<super::brain_sync::BrainSyncError>,
+    /// Record id -> hash for every record confirmed in the Cloud KB during
+    /// this run. Internal bookkeeping for the sync-state ledger; never part
+    /// of the user-facing payload.
+    #[serde(skip)]
+    pub(crate) synced_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +83,9 @@ pub(crate) fn sync(store: &Store) -> Result<CloudOutput, CloudError> {
     summary.edges_unchanged = brain.edges_unchanged;
     summary.failed_batches = brain.failed_batches;
     summary.brain_errors = brain.errors;
+    if let Err(error) = write_sync_state(store, &summary) {
+        eprintln!("cloud sync: could not record sync state: {}", error.message);
+    }
     Ok(sync_output(summary))
 }
 
@@ -114,13 +124,22 @@ where
         edges_unchanged: 0,
         failed_batches: 0,
         brain_errors: Vec::new(),
+        synced_hashes: BTreeMap::new(),
     };
-    for record in records {
+    let total = records.len();
+    eprintln!("cloud sync: syncing records... 0/{total}");
+    for (index, record) in records.into_iter().enumerate() {
         pacer.step();
         let doc_id = doc_id_for_record(&record.id);
         match sync_record(store, &api, token, &record, &doc_id) {
-            Ok(PutOutcome::Created(_)) => summary.created += 1,
-            Ok(PutOutcome::Unchanged(_)) => summary.unchanged += 1,
+            Ok(PutOutcome::Created(_)) => {
+                summary.created += 1;
+                summary.synced_hashes.insert(record.id, record.hash);
+            }
+            Ok(PutOutcome::Unchanged(_)) => {
+                summary.unchanged += 1;
+                summary.synced_hashes.insert(record.id, record.hash);
+            }
             Ok(PutOutcome::Conflict(error)) | Err(error) => {
                 summary.failed += 1;
                 summary.errors.push(SyncRecordError {
@@ -132,6 +151,7 @@ where
                 });
             }
         }
+        eprintln!("cloud sync: syncing records... {}/{total}", index + 1);
     }
     Ok(summary)
 }
@@ -306,6 +326,71 @@ pub(crate) fn doc_id_for_record(record_id: &str) -> String {
     hasher.update(record_id.as_bytes());
     let bytes: [u8; 32] = hasher.finalize().into();
     super::format_doc_uuid(&bytes)
+}
+
+const SYNC_STATE_SCHEMA: &str = "noesora.cloud-sync-state/v1";
+
+/// Last confirmed Cloud sync: when it ran and which record hashes reached
+/// the Cloud KB. Lives beside the non-secret account sidecar.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SyncStateV1 {
+    pub schema: String,
+    pub last_sync: String,
+    pub records: BTreeMap<String, String>,
+}
+
+/// Sync-state view for `cloud status`: last sync time and how many local
+/// records are not yet confirmed in the Cloud KB.
+pub(crate) struct SyncStateInfo {
+    pub last_sync: Option<String>,
+    pub pending_records: Option<usize>,
+}
+
+fn sync_state_path(store: &Store) -> PathBuf {
+    store.root().join("cloud").join("sync-state.json")
+}
+
+fn load_sync_state(store: &Store) -> Option<SyncStateV1> {
+    let bytes = fs::read(sync_state_path(store)).ok()?;
+    let state: SyncStateV1 = serde_json::from_slice(&bytes).ok()?;
+    (state.schema == SYNC_STATE_SCHEMA).then_some(state)
+}
+
+/// Persist the confirmed-sync ledger after a sync run. Only records that
+/// reached the Cloud KB (created or unchanged) are listed, so anything
+/// missing or changed since counts as pending.
+pub(crate) fn write_sync_state(store: &Store, summary: &SyncSummary) -> Result<(), CloudError> {
+    let state = SyncStateV1 {
+        schema: SYNC_STATE_SCHEMA.to_owned(),
+        last_sync: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        records: summary.synced_hashes.clone(),
+    };
+    let bytes = serde_json::to_vec(&state)
+        .map_err(|_| CloudError::new("CLOUD_LOCAL_IO", "Could not encode the Cloud sync state."))?;
+    super::local::write_private_bytes(&sync_state_path(store), &bytes, ".sync-state.json")
+}
+
+/// Offline sync-state summary for `cloud status`; never touches the network.
+pub(crate) fn sync_state_info(store: &Store) -> SyncStateInfo {
+    let state = load_sync_state(store);
+    let last_sync = state.as_ref().map(|state| state.last_sync.clone());
+    let pending_records = match enumerate_records(store) {
+        Ok(records) => {
+            let empty = BTreeMap::new();
+            let synced = state.as_ref().map(|state| &state.records).unwrap_or(&empty);
+            Some(
+                records
+                    .iter()
+                    .filter(|record| synced.get(&record.id) != Some(&record.hash))
+                    .count(),
+            )
+        }
+        Err(_) => None,
+    };
+    SyncStateInfo {
+        last_sync,
+        pending_records,
+    }
 }
 
 pub(crate) fn summary_text(summary: &SyncSummary) -> String {

@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use noesora_engine::Store;
@@ -34,18 +34,26 @@ pub(crate) fn read_account_bytes(store: &Store) -> Result<Option<Vec<u8>>, Cloud
 }
 
 pub(crate) fn write_account_bytes(store: &Store, bytes: &[u8]) -> Result<(), CloudError> {
-    let path = account_path(store);
+    write_private_bytes(&account_path(store), bytes, ".account.json")
+}
+
+/// Atomically write a 0600 file under the store, via a temporary + rename.
+pub(crate) fn write_private_bytes(
+    path: &Path,
+    bytes: &[u8],
+    tmp_prefix: &str,
+) -> Result<(), CloudError> {
     let directory = path.parent().ok_or_else(|| {
         CloudError::new(
             "CLOUD_LOCAL_IO",
-            "Cloud account path has no parent. Check the Noesora store path and retry.",
+            "Cloud sidecar path has no parent. Check the Noesora store path and retry.",
         )
     })?;
     fs::create_dir_all(directory)
         .map_err(|_| CloudError::new("CLOUD_LOCAL_IO", "Could not create Cloud sidecar folder. Check permissions on the Noesora store and retry."))?;
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let temporary = directory.join(format!(
-        ".account.json.{}.{}.tmp",
+        "{tmp_prefix}.{}.{}.tmp",
         std::process::id(),
         sequence
     ));
@@ -61,14 +69,14 @@ pub(crate) fn write_account_bytes(store: &Store, bytes: &[u8]) -> Result<(), Clo
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, &path)?;
+        fs::rename(&temporary, path)?;
         Ok(())
     })();
     if let Err(error) = write {
         let _ = fs::remove_file(&temporary);
         return Err(CloudError::new(
             "CLOUD_LOCAL_IO",
-            format!("Could not write Cloud account metadata: {error}. Check permissions on the Noesora store and retry."),
+            format!("Could not write Cloud sidecar file: {error}. Check permissions on the Noesora store and retry."),
         ));
     }
     Ok(())

@@ -1209,3 +1209,382 @@ fn search_client_filters_cover_six_clients_but_intake_remains_three_client_only(
         assert_json_error(&add, &error, "unsupported source client");
     }
 }
+
+fn claude_fixture(path: &Path, session: &str) -> Vec<u8> {
+    let events = [
+        json!({
+            "type": "user",
+            "sessionId": session,
+            "cwd": "/workspace/claude",
+            "uuid": format!("{session}-user"),
+            "timestamp": "2026-10-21T08:00:00Z",
+            "message": {"role": "user", "content": "Claude discovery marker"}
+        }),
+        json!({
+            "type": "assistant",
+            "sessionId": session,
+            "cwd": "/workspace/claude",
+            "uuid": format!("{session}-assistant"),
+            "timestamp": "2026-10-21T08:01:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Claude discovery response"}]
+            }
+        }),
+    ];
+    let bytes = events
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into_bytes();
+    fs::write(path, &bytes).expect("write Claude transcript fixture");
+    bytes
+}
+
+fn source_id_for(listing: &Value, client: &str) -> String {
+    listing["sources"]
+        .as_array()
+        .unwrap_or_else(|| panic!("source list payload: {listing}"))
+        .iter()
+        .find(|source| source["client"] == client)
+        .unwrap_or_else(|| panic!("no {client} source in {listing}"))["id"]
+        .as_str()
+        .expect("source id")
+        .to_owned()
+}
+
+struct DiscoveryLayout {
+    user_home: PathBuf,
+    omp_bytes: Vec<u8>,
+    claude_bytes: Vec<u8>,
+    grok_bytes: Vec<u8>,
+}
+
+fn discovery_layout(fixture: &Fixture) -> DiscoveryLayout {
+    let user_home = fixture.dir("user");
+    let omp_root = user_home.join(".omp/agent/sessions/-projects-harbor");
+    fs::create_dir_all(&omp_root).expect("create omp session root");
+    let omp_bytes = omp_fixture(&omp_root.join("session.jsonl"), "discovered-omp");
+
+    let claude_root = user_home.join(".claude/projects/-workspace-claude");
+    fs::create_dir_all(&claude_root).expect("create claude session root");
+    let claude_bytes = claude_fixture(&claude_root.join("cli-claude.jsonl"), "discovered-claude");
+
+    // A client whose native format the engine cannot parse: discovery must
+    // report it but never enable or import it.
+    let grok_root = user_home.join(".grok/sessions/project");
+    fs::create_dir_all(&grok_root).expect("create grok session root");
+    let grok_path = grok_root.join("chat_history.jsonl");
+    fs::write(&grok_path, b"{}\n").expect("write grok fixture");
+    let grok_bytes = fs::read(&grok_path).expect("read grok fixture");
+
+    DiscoveryLayout {
+        user_home,
+        omp_bytes,
+        claude_bytes,
+        grok_bytes,
+    }
+}
+
+#[test]
+fn discovery_finds_fixture_omp_and_claude_session_dirs() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("store-home");
+    let cwd = fixture.dir("workspace");
+    let layout = discovery_layout(&fixture);
+
+    let discovered_state = |listing: &Value, client: &str| -> String {
+        listing["discovered"]
+            .as_array()
+            .unwrap_or_else(|| panic!("discover payload: {listing}"))
+            .iter()
+            .find(|source| source["client"] == client)
+            .unwrap_or_else(|| panic!("no {client} entry in {listing}"))["state"]
+            .as_str()
+            .expect("state")
+            .to_owned()
+    };
+
+    // Dry run reports the fixture roots but changes nothing.
+    let (dry, dry_report) = json_output(
+        &mut bin(&home, &cwd).env("HOME", &layout.user_home).args([
+            "--json",
+            "source",
+            "discover",
+            "--dry-run",
+        ]),
+        "source discover dry run",
+    );
+    assert_success(&dry, "source discover dry run");
+    assert_eq!(dry_report["ok"], true);
+    assert_eq!(dry_report["dry_run"], true);
+    assert_eq!(dry_report["enabled"], json!([]));
+    assert_eq!(discovered_state(&dry_report, "omp"), "new");
+    assert_eq!(discovered_state(&dry_report, "claude-code"), "new");
+    assert_eq!(discovered_state(&dry_report, "grok"), "unsupported");
+    let omp_entry = dry_report["discovered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["client"] == "omp")
+        .expect("omp entry");
+    assert_eq!(omp_entry["session_files"], 1);
+    assert_eq!(omp_entry["native_format"], true);
+
+    let (empty_list, empty_sources) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "list"]),
+        "source list after dry run",
+    );
+    assert_success(&empty_list, "source list after dry run");
+    assert_eq!(
+        empty_sources["sources"],
+        json!([]),
+        "dry run must not enable"
+    );
+
+    // Real discovery enables the native roots, never the unsupported one.
+    let (discover, report) = json_output(
+        &mut bin(&home, &cwd)
+            .env("HOME", &layout.user_home)
+            .args(["--json", "source", "discover"]),
+        "source discover",
+    );
+    assert_success(&discover, "source discover");
+    assert_eq!(report["ok"], true);
+    let enabled_clients: Vec<&str> = report["enabled"]
+        .as_array()
+        .expect("enabled sources")
+        .iter()
+        .map(|source| source["client"].as_str().unwrap())
+        .collect();
+    assert_eq!(enabled_clients, vec!["omp", "claude-code"]);
+
+    let (list, sources) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "list"]),
+        "source list after discover",
+    );
+    assert_success(&list, "source list after discover");
+    assert_eq!(sources["sources"].as_array().unwrap().len(), 2);
+    let claude_id = source_id_for(&sources, "claude-code");
+
+    // A user-disabled root stays disabled: sync skips it and re-discovery
+    // never re-enables it.
+    let (disable, disabled) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "disable", &claude_id]),
+        "source disable",
+    );
+    assert_success(&disable, "source disable");
+    assert_eq!(disabled["ok"], true);
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["id"], claude_id);
+
+    let (rediscover, rerun) = json_output(
+        &mut bin(&home, &cwd)
+            .env("HOME", &layout.user_home)
+            .args(["--json", "source", "discover"]),
+        "source discover rerun",
+    );
+    assert_success(&rediscover, "source discover rerun");
+    assert_eq!(rerun["enabled"], json!([]), "rerun must not re-enable");
+    assert_eq!(discovered_state(&rerun, "claude-code"), "disabled");
+    assert_eq!(discovered_state(&rerun, "omp"), "enabled");
+
+    let (sync, sync_report) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "sync"]),
+        "sync with disabled claude root",
+    );
+    assert_success(&sync, "sync with disabled claude root");
+    assert_eq!(sync_report["ok"], true);
+    assert_eq!(sync_report["imports"].as_array().unwrap().len(), 1);
+    assert_eq!(sync_report["imports"][0]["client"], "omp");
+    assert_eq!(sync_report["errors"], json!([]));
+
+    // Re-enabling makes the root importable again.
+    let (enable, enabled_source) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "enable", &claude_id]),
+        "source enable",
+    );
+    assert_success(&enable, "source enable");
+    assert_eq!(enabled_source["enabled"], true);
+
+    let (resync, _) = json_output(&mut bin(&home, &cwd).args(["--json", "sync"]), "resync");
+    assert_success(&resync, "resync");
+    let (sessions, listing) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "session", "list"]),
+        "session list",
+    );
+    assert_success(&sessions, "session list");
+    let mut clients: Vec<&str> = listing["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["client"].as_str().unwrap())
+        .collect();
+    clients.sort_unstable();
+    assert_eq!(clients, vec!["claude-code", "omp"]);
+
+    // Discovery is read-only: the coding tools' own files never change.
+    let omp_file = layout
+        .user_home
+        .join(".omp/agent/sessions/-projects-harbor/session.jsonl");
+    let claude_file = layout
+        .user_home
+        .join(".claude/projects/-workspace-claude/cli-claude.jsonl");
+    let grok_file = layout
+        .user_home
+        .join(".grok/sessions/project/chat_history.jsonl");
+    assert_eq!(fs::read(&omp_file).unwrap(), layout.omp_bytes);
+    assert_eq!(fs::read(&claude_file).unwrap(), layout.claude_bytes);
+    assert_eq!(fs::read(&grok_file).unwrap(), layout.grok_bytes);
+
+    // An unknown id is rejected, and id arguments cannot escape the store.
+    let (missing, error) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "disable", "source-omp-nope"]),
+        "disable unknown id",
+    );
+    assert_json_error(&missing, &error, "disable unknown id");
+    let (traversal, error) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "disable", "../records/notes/x"]),
+        "disable traversal id",
+    );
+    assert_json_error(&traversal, &error, "disable traversal id");
+}
+
+#[test]
+fn autosync_tick_imports_enabled_sources_and_skips_disabled() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("store-home");
+    let cwd = fixture.dir("workspace");
+    let user_home = fixture.dir("user");
+
+    let enabled_root = fixture.dir("enabled-root");
+    omp_fixture(&enabled_root.join("a.jsonl"), "autosync-enabled");
+    let disabled_root = fixture.dir("disabled-root");
+    omp_fixture(&disabled_root.join("b.jsonl"), "autosync-disabled");
+
+    for root in [&enabled_root, &disabled_root] {
+        let (add, _) = json_output(
+            &mut bin(&home, &cwd)
+                .args(["--json", "source", "add", "--client", "omp"])
+                .arg(root),
+            "source add",
+        );
+        assert_success(&add, "source add");
+    }
+    let (list, sources) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "list"]),
+        "source list",
+    );
+    assert_success(&list, "source list");
+    let disabled_id = sources["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|source| source["path"] == disabled_root.display().to_string())
+        .expect("disabled root source")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (disable, _) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "source", "disable", &disabled_id]),
+        "source disable",
+    );
+    assert_success(&disable, "source disable");
+
+    // One autosync pass imports the enabled root only.
+    let (tick, report) = json_output(
+        &mut bin(&home, &cwd)
+            .env("HOME", &user_home)
+            .args(["--json", "autosync", "tick"]),
+        "autosync tick",
+    );
+    assert_success(&tick, "autosync tick");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["imports"].as_array().unwrap().len(), 1);
+    assert_eq!(report["errors"], json!([]));
+    let imported = report["imports"][0]["session_id"].as_str().unwrap();
+
+    let (sessions, listing) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "session", "list"]),
+        "session list after tick",
+    );
+    assert_success(&sessions, "session list after tick");
+    assert_eq!(listing["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["sessions"][0]["id"], imported);
+
+    // The next pass keeps the store stable: no duplicate sessions.
+    let (second, second_report) = json_output(
+        &mut bin(&home, &cwd)
+            .env("HOME", &user_home)
+            .args(["--json", "autosync", "tick"]),
+        "autosync tick rerun",
+    );
+    assert_success(&second, "autosync tick rerun");
+    assert_eq!(second_report["ok"], true);
+    let (after, listing) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "session", "list"]),
+        "session list after rerun",
+    );
+    assert_success(&after, "session list after rerun");
+    assert_eq!(listing["sessions"].as_array().unwrap().len(), 1);
+
+    // Status reports the job as not enabled until the LaunchAgent exists.
+    let (status, state) = json_output(
+        &mut bin(&home, &cwd)
+            .env("HOME", &user_home)
+            .args(["--json", "autosync", "status"]),
+        "autosync status",
+    );
+    assert_success(&status, "autosync status");
+    assert_eq!(state["ok"], true);
+    assert_eq!(state["enabled"], false);
+    assert_eq!(state["label"], "xyz.noesora.autosync");
+}
+
+#[test]
+fn init_auto_discovers_sources_and_reports_autosync_state() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("store-home");
+    let cwd = fixture.dir("workspace");
+    let layout = discovery_layout(&fixture);
+
+    // With HOME visible and autosync opted out, init still auto-discovers.
+    let (init, report) = json_output(
+        &mut bin(&home, &cwd).env("HOME", &layout.user_home).args([
+            "--json",
+            "init",
+            "--no-autosync",
+        ]),
+        "init with discovery",
+    );
+    assert_success(&init, "init with discovery");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["root"], home.join("store").display().to_string());
+    assert_eq!(
+        report["autosync"],
+        json!({"enabled": false, "skipped": true})
+    );
+    let enabled_clients: Vec<&str> = report["enabled"]
+        .as_array()
+        .expect("enabled sources")
+        .iter()
+        .map(|source| source["client"].as_str().unwrap())
+        .collect();
+    assert_eq!(enabled_clients, vec!["omp", "claude-code"]);
+
+    // Without HOME the autosync install degrades to a soft error, never a
+    // failed init and never a launchctl side effect.
+    let other_store = fixture.dir("store-home-2");
+    let (init, report) = json_output(
+        &mut bin(&other_store, &cwd).args(["--json", "init"]),
+        "init without home",
+    );
+    assert_success(&init, "init without home");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["autosync"]["enabled"], false);
+    assert!(report["autosync"]["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("HOME")));
+    assert_eq!(report["discovered"], json!([]));
+}
