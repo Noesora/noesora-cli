@@ -146,7 +146,7 @@ struct HandoffArgs {
     #[serde(default)]
     files: Vec<String>,
     /// Approaches tried that did not work.
-    #[serde(default)]
+    #[serde(default, alias = "deadEnds")]
     dead_ends: Vec<String>,
     /// What the next session should do.
     #[serde(default)]

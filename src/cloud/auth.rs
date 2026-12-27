@@ -447,6 +447,7 @@ fn status_with(
     credentials: &dyn CredentialStore,
 ) -> Result<CloudOutput, CloudError> {
     let Some(account) = load_account(store)? else {
+        let sync_state = super::sync::sync_state_info(store);
         return Ok(CloudOutput::success(
             "cloud status",
             json!({
@@ -454,6 +455,8 @@ fn status_with(
                 "api_origin": null,
                 "issuer": null,
                 "client_id": null,
+                "last_sync": sync_state.last_sync,
+                "pending_records": sync_state.pending_records,
             }),
             "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.",
         ));
@@ -466,14 +469,21 @@ fn status_with(
         }
         None => false,
     };
+    let sync_state = super::sync::sync_state_info(store);
+    let sync_line = match (&sync_state.last_sync, sync_state.pending_records) {
+        (Some(last), Some(pending)) => format!("Last sync: {last}\nPending records: {pending}"),
+        (Some(last), None) => format!("Last sync: {last}"),
+        (None, _) => "Last sync: never".to_owned(),
+    };
     let text = if connected {
         format!(
-            "Cloud: connected to {}.\nIssuer: {}\nClient: {}",
-            account.api_origin, account.issuer, account.client_id
+            "Cloud: connected to {}.\nIssuer: {}\nClient: {}\n{}",
+            account.api_origin, account.issuer, account.client_id, sync_line
         )
     } else {
-        "Cloud: not connected. Run `noesora cloud connect` to sign in and sync this knowledge base."
-            .to_owned()
+        format!(
+            "Cloud: not connected. Run `noesora cloud connect` to sign in and sync this knowledge base.\n{sync_line}"
+        )
     };
     Ok(CloudOutput::success(
         "cloud status",
@@ -482,6 +492,8 @@ fn status_with(
             "api_origin": account.api_origin,
             "issuer": account.issuer,
             "client_id": account.client_id,
+            "last_sync": sync_state.last_sync,
+            "pending_records": sync_state.pending_records,
         }),
         text,
     ))
