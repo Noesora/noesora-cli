@@ -914,6 +914,76 @@ fn search_failure_codes_and_text_recovery_are_preserved_by_cli() {
 }
 
 #[test]
+fn text_search_refusal_carries_semantic_fallback_hint_in_json_and_text() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("workspace");
+    let source = fixture.path().join("hint-session.jsonl");
+    omp_fixture(&source, "hint-session");
+
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+    let (import, report) = json_output(
+        &mut bin(&home, &cwd)
+            .args(["session", "import", "--client", "omp"])
+            .arg(&source)
+            .arg("--json"),
+        "import hint fixture",
+    );
+    assert_success(&import, "import hint fixture");
+    assert_eq!(report["ok"], true);
+
+    let query = "unknown-unrelated-phrase";
+    let (refusal, no_evidence) = json_output(
+        &mut bin(&home, &cwd).args(["search", query, "--mode", "text", "--json"]),
+        "text search refusal with semantic fallback hint",
+    );
+    assert_success(
+        &refusal,
+        "text search refusal is a refusal, not an engine failure",
+    );
+    assert!(
+        refusal.stderr.is_empty(),
+        "unexpected refusal stderr: {refusal:?}"
+    );
+    assert_eq!(no_evidence["ok"], true);
+    assert_eq!(no_evidence["refused"], true);
+    assert_eq!(no_evidence["reason"], "no_evidence");
+    assert_eq!(no_evidence["mode"], "text");
+    let hint = no_evidence["hint"]
+        .as_str()
+        .expect("text search refusal carries a semantic fallback hint");
+    assert!(!hint.trim().is_empty(), "{no_evidence}");
+    let hint_lower = hint.to_lowercase();
+    assert!(hint_lower.contains("semantic"), "{hint}");
+    assert!(hint_lower.contains("model"), "{hint}");
+    assert!(hint_lower.contains("install"), "{hint}");
+    assert!(hint_lower.contains("index"), "{hint}");
+
+    let text = output(
+        &mut bin(&home, &cwd).args(["search", query, "--mode", "text"]),
+        "text search refusal with trailing hint line",
+    );
+    assert_success(&text, "text search refusal with trailing hint line");
+    assert!(text.stderr.is_empty(), "{text:?}");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 refusal output");
+    let trailing = stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| panic!("text search refusal prints guidance: {stdout:?}"));
+    let trailing_lower = trailing.trim_start().to_lowercase();
+    assert!(
+        trailing_lower.starts_with("hint:"),
+        "refusal output must end with a hint line: {stdout:?}"
+    );
+    assert!(trailing_lower.contains("semantic"), "{trailing:?}");
+    assert!(trailing_lower.contains("model"), "{trailing:?}");
+    assert!(trailing_lower.contains("install"), "{trailing:?}");
+    assert!(trailing_lower.contains("index"), "{trailing:?}");
+}
+
+#[test]
 fn optional_note_project_uses_the_engine_local_default() {
     let fixture = Fixture::new();
     let home = fixture.dir("home");

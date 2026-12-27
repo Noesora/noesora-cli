@@ -499,6 +499,49 @@ fn tools_share_global_search_and_paged_raw_session_history_across_cwd() {
     assert_eq!(refused["structuredContent"]["truncated"], false);
     session.finish();
 }
+
+#[test]
+fn text_search_refusal_returns_semantic_fallback_hint() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+
+    let found = session.call(
+        "search",
+        json!({"query":"application secrets","mode":"text"}),
+    );
+    assert_eq!(found["isError"], false, "{found}");
+    assert_eq!(found["structuredContent"]["ok"], true, "{found}");
+    assert_eq!(found["structuredContent"]["refused"], false, "{found}");
+    let found_hint = found["structuredContent"].get("hint");
+    assert!(
+        found_hint.is_none() || found_hint.is_some_and(Value::is_null),
+        "text search result must not carry a fallback hint: {found}"
+    );
+
+    let refusal = session.call(
+        "search",
+        json!({"query":"no-matching-evidence-token","mode":"text"}),
+    );
+    assert_eq!(refusal["isError"], false, "{refusal}");
+    let refused = &refusal["structuredContent"];
+    assert_eq!(refused["ok"], true, "{refused}");
+    assert_eq!(refused["refused"], true, "{refused}");
+    assert_eq!(refused["reason"], "no_evidence", "{refused}");
+    let hint = refused["hint"]
+        .as_str()
+        .expect("text search refusal carries a semantic fallback hint");
+    let guidance = hint.to_ascii_lowercase();
+    assert!(
+        guidance.contains("semantic"),
+        "refusal hint must point at semantic search: {hint}"
+    );
+    assert!(
+        guidance.contains("model") && guidance.contains("install"),
+        "refusal hint must include model install guidance: {hint}"
+    );
+    session.finish();
+}
+
 #[test]
 fn search_engine_failures_keep_codes_and_text_search_recovers_over_stdio() {
     let world = World::new();
