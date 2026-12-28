@@ -8,8 +8,17 @@ retrieval contract (cited evidence or `no_evidence`) see
 
 ## Install
 
-Noesora is in invite-only beta. There is no npm or curl installer. Build from
-source; the full instructions live in the [README Install section](../README.md#install).
+Noesora is in invite-only beta. There is no npm package and no `curl | sh`
+installer. Install the prebuilt release binary or build from source; the full
+instructions live in the [README Install section](../README.md#install).
+
+Release download:
+
+- Download `noesora-aarch64-apple-darwin` and `SHA256SUMS` from the
+  [GitHub releases page](https://github.com/Noesora/noesora-cli/releases), verify
+  the checksum with `shasum -a 256 -c SHA256SUMS`, and put the binary on `PATH`.
+
+Source build:
 
 ```bash
 git clone https://github.com/Noesora/noesora-cli.git

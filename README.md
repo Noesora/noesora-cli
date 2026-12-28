@@ -34,7 +34,26 @@ The CLI, the MCP server, and the terminal browser all read the same store. Your 
 
 ## Install
 
-Noesora is in invite-only beta. Prebuilt native binaries will ship with the first public release. Until then, build from source.
+Noesora is in invite-only beta. Prebuilt binaries for macOS Apple Silicon are published on the [GitHub Releases](https://github.com/Noesora/noesora-cli/releases) page. There is no npm package and no `curl | sh` installer.
+
+### macOS (Apple Silicon)
+
+Download the `v0.1.0` binary and its `SHA256SUMS` file from the [v0.1.0 release](https://github.com/Noesora/noesora-cli/releases/tag/v0.1.0), verify the checksum, then put it on your `PATH`:
+
+```bash
+curl -fLO https://github.com/Noesora/noesora-cli/releases/download/v0.1.0/noesora-aarch64-apple-darwin
+curl -fLO https://github.com/Noesora/noesora-cli/releases/download/v0.1.0/SHA256SUMS
+shasum -a 256 -c SHA256SUMS
+chmod +x noesora-aarch64-apple-darwin
+mkdir -p ~/.local/bin
+mv noesora-aarch64-apple-darwin ~/.local/bin/noesora
+```
+
+Make sure `~/.local/bin` is on your `PATH`, then check `noesora --version`.
+
+### Linux and other platforms
+
+Build from source:
 
 ```bash
 git clone https://github.com/Noesora/noesora-cli.git
@@ -42,7 +61,7 @@ cd noesora-cli
 cargo build --release --locked
 ```
 
-The binary is `target/release/noesora`. To put it on your `PATH`, run `cargo install --path .` instead. There is no npm package and no curl installer; a source build is the only way to install right now.
+The binary is `target/release/noesora`. To put it on your `PATH`, run `cargo install --path .` instead.
 
 Source builds require access to the private sibling engine, `../noesora-engine`, pinned to the exact commit in [`.github/engine-revision`](.github/engine-revision). See [Development](#development).
 
