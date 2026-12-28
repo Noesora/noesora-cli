@@ -262,18 +262,18 @@ where
         } else {
             pacer.step();
             let doc_id = doc_id_for_record(&record.id);
-            match sync_record(store, &api, token, &record, &doc_id) {
-                Ok(SyncedRecord::Created) => {
+            match sync_record_refreshed(store, &api, token, &record, &doc_id) {
+                Ok((SyncedRecord::Created, synced)) => {
                     summary.created += 1;
-                    summary.synced_hashes.insert(record.id, record.hash);
+                    summary.synced_hashes.insert(synced.id, synced.hash);
                 }
-                Ok(SyncedRecord::Updated) => {
+                Ok((SyncedRecord::Updated, synced)) => {
                     summary.updated += 1;
-                    summary.synced_hashes.insert(record.id, record.hash);
+                    summary.synced_hashes.insert(synced.id, synced.hash);
                 }
-                Ok(SyncedRecord::Unchanged) => {
+                Ok((SyncedRecord::Unchanged, synced)) => {
                     summary.unchanged += 1;
-                    summary.synced_hashes.insert(record.id, record.hash);
+                    summary.synced_hashes.insert(synced.id, synced.hash);
                 }
                 Err(error) => {
                     summary.failed += 1;
@@ -407,6 +407,31 @@ fn sync_record(
             update_existing_document(api, token, doc_id, &cloud_title, markdown)
         }
         PutOutcome::Conflict(error) => Err(error),
+    }
+}
+
+/// Sync one record, refreshing the canonical record row once when the local
+/// record hash changed after the record list was enumerated.
+fn sync_record_refreshed(
+    store: &Store,
+    api: &CloudApi,
+    token: &str,
+    record: &RecordRow,
+    doc_id: &str,
+) -> Result<(SyncedRecord, RecordRow), CloudError> {
+    let result = sync_record(store, api, token, record, doc_id);
+    match result {
+        Err(error) if error.code == "RECORD_HASH_MISMATCH" => {
+            let refreshed = enumerate_records(store)
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|row| row.id == record.id))
+                .unwrap_or_else(|| record.clone());
+            if refreshed.hash == record.hash {
+                return Err(error);
+            }
+            sync_record(store, api, token, &refreshed, doc_id).map(|outcome| (outcome, refreshed))
+        }
+        result => result.map(|outcome| (outcome, record.clone())),
     }
 }
 
@@ -1647,6 +1672,62 @@ mod tests {
         let error = sync(&temp.store, true, false).expect_err("login required after recovery");
         assert_eq!(error.code, "CLOUD_LOGIN_REQUIRED");
         assert!(!lock.exists(), "lock must be released on error paths");
+    }
+
+    #[test]
+    fn sync_retries_once_with_refreshed_row_after_mid_sync_update() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Race note", "First body", "note");
+        let mut rows = enumerate_records(&temp.store).expect("list records");
+        let stale = rows.remove(0);
+        let updated = temp
+            .store
+            .upsert_record(&RecordInput {
+                title: "Race note".to_owned(),
+                body: "Second body".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "local".to_owned(),
+                files: Vec::new(),
+            })
+            .expect("upsert fixture record");
+        assert_eq!(updated.id, written.id);
+
+        let server = TestServer::start(vec![TestReply::status_json(201, json!({}))]);
+        let api = CloudApi::new(&server.origin).expect("fixture API client");
+        let doc_id = doc_id_for_record(&written.id);
+        let (outcome, synced) = sync_record_refreshed(&temp.store, &api, "token", &stale, &doc_id)
+            .expect("refreshed row is synced on retry");
+        assert!(matches!(outcome, SyncedRecord::Created));
+        assert_eq!(synced.id, written.id);
+        assert_ne!(synced.hash, stale.hash);
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("PUT body JSON");
+        assert!(body["markdown"]
+            .as_str()
+            .expect("markdown")
+            .contains("Second body"));
+    }
+
+    #[test]
+    fn sync_hash_mismatch_retry_fails_when_file_stays_unindexed() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Unindexed note", "Indexed body", "note");
+        let mut rows = enumerate_records(&temp.store).expect("list records");
+        let row = rows.remove(0);
+        fs::write(&written.path, "changed on disk without reindex").expect("rewrite record file");
+
+        let server = TestServer::start(vec![TestReply::status_json(201, json!({}))]);
+        let api = CloudApi::new(&server.origin).expect("fixture API client");
+        let doc_id = doc_id_for_record(&written.id);
+        let error = match sync_record_refreshed(&temp.store, &api, "token", &row, &doc_id) {
+            Ok(_) => panic!("a record whose bytes stay unindexed must not upload"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "RECORD_HASH_MISMATCH");
+        assert!(server.finish().is_empty());
     }
 
     #[test]
