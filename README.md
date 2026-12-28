@@ -30,7 +30,7 @@ The CLI, the MCP server, and the terminal browser all read the same store. Your 
 | **MCP for any agent** | A local stdio MCP server, with a read-only managed mode for scoped access. |
 | **Read-only SQL** | One `SELECT` or `WITH` statement, row-capped, for scriptable inspection. |
 | **Terminal browser** | Browse sessions and run live cited search without leaving the terminal. |
-| **Optional Cloud** | One-way sync of notes and handoffs to your personal Cloud knowledge base. Tokens stay in the OS keyring. |
+| **Optional Cloud** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
 
 ## Install
 
@@ -157,7 +157,7 @@ Stdout carries MCP protocol frames only. Diagnostics go to stderr.
 
 ## Optional Cloud
 
-Local commands and local MCP stay offline unless you use a Cloud or app command. Cloud is opt-in.
+Everything is local-only until you connect. Local commands, local MCP, and session imports never leave your machine and make no network calls on their own; nothing is uploaded, including session history, until you run `noesora cloud connect` and then a Cloud command. Cloud is opt-in.
 
 ```bash
 noesora cloud connect      # OAuth device grant; tokens go to the OS keyring

@@ -405,6 +405,22 @@ fn cloud_mcp_starts_unauthenticated_and_exposes_two_step_connect() {
         ]
     );
 
+    let connect = tools["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"] == "connect")
+        .expect("connect tool");
+    let connect_schema = connect
+        .get("inputSchema")
+        .or_else(|| connect.get("input_schema"))
+        .expect("connect input schema");
+    assert!(connect_schema.is_object(), "{connect}");
+    assert!(
+        !connect_schema.to_string().contains("api_origin"),
+        "connect tool schema must not expose api_origin: {connect_schema}"
+    );
+
     // The kb tools are gated until connect/connect_status complete, without
     // any network call.
     let gated = pipe.request(
