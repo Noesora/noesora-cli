@@ -190,7 +190,7 @@ pub(crate) fn run(command: CloudCommand, json_output: bool) -> ExitCode {
     let result = match command {
         CloudCommand::Connect { api_origin } => auth::connect(&store, api_origin.as_deref()),
         CloudCommand::Status => auth::status(&store),
-        CloudCommand::Sync => sync::sync(&store),
+        CloudCommand::Sync => sync::sync(&store, json_output),
         CloudCommand::Autosync { action } => match action {
             AutosyncCommand::Enable => autosync::enable(&store),
             AutosyncCommand::Disable => autosync::disable(&store),

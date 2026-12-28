@@ -237,6 +237,10 @@ where
             ))
         }
     };
+    let mut state_diagnostics = Vec::new();
+    if let Err(error) = super::sync::write_sync_state(store, &summary) {
+        state_diagnostics.push(super::sync::state_write_diagnostic(&error));
+    }
     let failed = summary.failed > 0;
     let sync_value = serde_json::to_value(&summary).map_err(|_| {
         CloudError::new("CLOUD_LOCAL_IO", "Could not encode the Cloud sync summary.")
@@ -270,6 +274,7 @@ where
         output.exit = ExitCode::from(2);
     }
     output.diagnostics = super::sync::diagnostics(&summary);
+    output.diagnostics.extend(state_diagnostics);
     Ok(output)
 }
 
@@ -1787,6 +1792,9 @@ mod tests {
         assert!(output
             .text
             .contains("1 records, 1 created, 0 unchanged, 0 failed"));
+        let state = super::super::sync::sync_state_info(&temp.store);
+        assert!(state.last_sync.is_some());
+        assert_eq!(state.pending_records, Some(0));
         let requests = server.finish();
         assert_eq!(requests.len(), 5);
         let put = requests.last().expect("initial sync PUT");
