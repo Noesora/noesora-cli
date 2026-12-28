@@ -21,6 +21,8 @@ pub(crate) const CREDENTIAL_SCHEMA: &str = "noesora.cloud-credential/v1";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const REFRESH_GRANT: &str = "refresh_token";
 const REFRESH_SKEW_SECONDS: u64 = 60;
+const STATUS_BILLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const STATUS_BILLING_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -469,6 +471,19 @@ fn status_with(
     store: &Store,
     credentials: &dyn CredentialStore,
 ) -> Result<CloudOutput, CloudError> {
+    status_with_fetch(store, credentials, |api, token| {
+        api.get_billing_overview(token)
+    })
+}
+
+fn status_with_fetch<F>(
+    store: &Store,
+    credentials: &dyn CredentialStore,
+    fetch_billing: F,
+) -> Result<CloudOutput, CloudError>
+where
+    F: Fn(&CloudApi, &str) -> Result<Value, CloudError>,
+{
     let Some(account) = load_account(store)? else {
         let sync_state = super::sync::sync_state_info(store);
         let sync_line = sync_status_lines(
@@ -503,11 +518,21 @@ fn status_with(
         sync_state.last_sync.as_ref(),
         sync_state.pending_records.as_ref(),
     );
+    let billing_summary = if connected {
+        fetch_status_billing(credentials, &account, &fetch_billing).ok()
+    } else {
+        None
+    };
     let text = if connected {
-        format!(
+        let mut text = format!(
             "Cloud: connected to {}.\nIssuer: {}\nClient: {}\n{}",
             account.api_origin, account.issuer, account.client_id, sync_line
-        )
+        );
+        if let Some(summary) = billing_summary {
+            text.push('\n');
+            text.push_str(&summary);
+        }
+        text
     } else {
         format!(
             "Cloud: not connected. Run `noesora cloud connect` to sign in and sync this knowledge base.\n{sync_line}"
@@ -525,6 +550,24 @@ fn status_with(
         }),
         text,
     ))
+}
+
+fn fetch_status_billing<F>(
+    credentials: &dyn CredentialStore,
+    account: &CloudAccountV1,
+    fetch_billing: &F,
+) -> Result<String, CloudError>
+where
+    F: Fn(&CloudApi, &str) -> Result<Value, CloudError>,
+{
+    let token = access_token_for(credentials, account)?;
+    let api = CloudApi::new_with_timeouts(
+        &account.api_origin,
+        STATUS_BILLING_CONNECT_TIMEOUT,
+        STATUS_BILLING_TIMEOUT,
+    )?;
+    let value = fetch_billing(&api, &token)?;
+    super::app::format_billing_status(&value)
 }
 
 pub(crate) fn logout(store: &Store) -> Result<CloudOutput, CloudError> {
@@ -1288,6 +1331,10 @@ mod tests {
         })
     }
 
+    fn offline_billing(_api: &CloudApi, _token: &str) -> Result<Value, CloudError> {
+        Err(CloudError::new("CLOUD_OFFLINE", "offline"))
+    }
+
     fn device_reply(origin: &str, interval: u64, expires_in: u64) -> Value {
         json!({
             "device_code": "private-device-code",
@@ -1629,7 +1676,8 @@ mod tests {
         fs::create_dir_all(&cloud_dir).unwrap();
         fs::write(cloud_dir.join("sync-state.json"), b"{}").unwrap();
         fs::write(cloud_dir.join("brain-sync-state.json"), b"{}").unwrap();
-        let connected = status_with(&temp.store, &credentials).expect("status while connected");
+        let connected = status_with_fetch(&temp.store, &credentials, offline_billing)
+            .expect("status while connected");
         assert_eq!(connected.payload["connected"], true);
         let output = logout_with(&temp.store, &credentials, false).expect("logout");
         assert_eq!(output.payload["connected"], false);
@@ -1639,7 +1687,8 @@ mod tests {
         assert!(!cloud_dir.join("sync-state.json").exists());
         assert!(!cloud_dir.join("brain-sync-state.json").exists());
         assert_eq!(temp.store.status().unwrap().records, 1);
-        let disconnected = status_with(&temp.store, &credentials).expect("status after logout");
+        let disconnected = status_with_fetch(&temp.store, &credentials, offline_billing)
+            .expect("status after logout");
         assert_eq!(disconnected.payload["connected"], false);
         assert_eq!(disconnected.payload["api_origin"], Value::Null);
     }
@@ -1670,10 +1719,14 @@ mod tests {
         assert!(!record.id.is_empty());
 
         // No sync ledger yet: last_sync is None while pending is Some(1).
-        let never = status_with(&temp.store, &credentials).expect("status before first sync");
+        let never = status_with_fetch(&temp.store, &credentials, offline_billing)
+            .expect("status before first sync");
         assert_eq!(never.payload["connected"], true);
         assert_eq!(never.payload["last_sync"], Value::Null);
         assert_eq!(never.payload["pending_records"], 1);
+        // Offline billing is omitted silently: no plan or storage lines appear.
+        assert!(!never.text.contains("Plan:"), "{}", never.text);
+        assert!(!never.text.contains("Storage:"), "{}", never.text);
         assert!(
             never.text.contains("Last sync: never\nPending records: 1"),
             "{}",
@@ -1691,7 +1744,8 @@ mod tests {
         )
         .expect("write sync ledger");
 
-        let synced = status_with(&temp.store, &credentials).expect("status after sync ledger");
+        let synced = status_with_fetch(&temp.store, &credentials, offline_billing)
+            .expect("status after sync ledger");
         assert_eq!(synced.payload["connected"], true);
         assert_eq!(synced.payload["last_sync"], last_sync);
         assert_eq!(synced.payload["pending_records"], 1);
@@ -1702,6 +1756,120 @@ mod tests {
             "{}",
             synced.text
         );
+    }
+
+    fn billing_overview_payload() -> Value {
+        json!({
+            "schema": "noesora.billing-overview/v1",
+            "plan": {
+                "id": "personal-pro",
+                "name": "Personal Pro",
+                "access": "paid",
+                "live_billing": true,
+            },
+            "usage": {
+                "documents": 2,
+                "chunks": 3,
+                "markdown_bytes": 1260,
+                "used_bytes": 1536,
+                "limit_bytes": 1048576,
+            },
+            "payment_method": null,
+            "credits": [],
+            "invoices": [],
+        })
+    }
+
+    fn connected_status_fixture(origin: &str) -> (TempStore, MemoryCredentialStore) {
+        let temp = TempStore::new();
+        let account = test_account(origin);
+        let credentials = MemoryCredentialStore::default();
+        save_account(&temp.store, &account).expect("save account");
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(
+                    &account,
+                    "fixture-access-token",
+                    u64::MAX - 1,
+                    Some("refresh"),
+                ),
+            )
+            .expect("seed credential");
+        (temp, credentials)
+    }
+
+    #[test]
+    fn status_connected_appends_plan_and_storage_from_billing() {
+        let server = TestServer::start(vec![TestReply::json(billing_overview_payload())]);
+        let (temp, credentials) = connected_status_fixture(&server.origin);
+        let output = status_with(&temp.store, &credentials).expect("status with billing");
+        assert_eq!(output.payload["connected"], true);
+        assert_eq!(
+            output.payload["api_origin"].as_str(),
+            Some(server.origin.as_str())
+        );
+        assert!(output.payload.get("plan").is_none());
+        assert!(
+            output
+                .text
+                .contains("Plan: Personal Pro (paid, live billing on)"),
+            "{}",
+            output.text
+        );
+        assert!(
+            output.text.contains("Storage: 1.5 KB / 1 MB (0.1%)"),
+            "{}",
+            output.text
+        );
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/me/billing");
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer fixture-access-token")
+        );
+    }
+
+    #[test]
+    fn status_omits_billing_on_http_error_or_malformed_payload() {
+        let server = TestServer::start(vec![
+            TestReply::status_json(
+                503,
+                json!({
+                    "schema": "noesora.error/v1",
+                    "code": "SERVICE_UNAVAILABLE",
+                    "message": "Billing usage is temporarily unavailable.",
+                }),
+            ),
+            TestReply::json({
+                let mut value = billing_overview_payload();
+                value["plan"]["id"] = json!("personal-enterprise");
+                value
+            }),
+            TestReply::json({
+                let mut value = billing_overview_payload();
+                value["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("limit_bytes");
+                value
+            }),
+        ]);
+        let (temp, credentials) = connected_status_fixture(&server.origin);
+        for _ in 0..3 {
+            let output = status_with(&temp.store, &credentials).expect("status without billing");
+            assert_eq!(output.payload["connected"], true);
+            assert!(
+                output.text.contains("Cloud: connected to"),
+                "{}",
+                output.text
+            );
+            assert!(!output.text.contains("Plan:"), "{}", output.text);
+            assert!(!output.text.contains("Storage:"), "{}", output.text);
+        }
+        assert_eq!(server.finish().len(), 3);
     }
 
     #[test]
@@ -1729,7 +1897,8 @@ mod tests {
         )
         .expect("write sync ledger");
 
-        let status = status_with(&temp.store, &credentials).expect("status without account");
+        let status = status_with_fetch(&temp.store, &credentials, offline_billing)
+            .expect("status without account");
         assert_eq!(status.payload["connected"], false);
         assert_eq!(status.payload["last_sync"], last_sync);
         assert_eq!(status.payload["pending_records"], 1);

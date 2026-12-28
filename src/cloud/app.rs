@@ -162,7 +162,47 @@ pub(crate) fn create_with(
     Ok(CloudOutput::success("app create", payload, text))
 }
 
+const KNOWN_BILLING_PLAN_IDS: [&str; 6] = [
+    "personal-alpha",
+    "personal-trial",
+    "personal-paid",
+    "personal-pro",
+    "personal-premium",
+    "team",
+];
+
+struct BillingUsage {
+    documents: u64,
+    chunks: u64,
+    markdown_bytes: u64,
+    used_bytes: u64,
+    limit_bytes: Option<u64>,
+}
+
+struct BillingFields {
+    plan_line: String,
+    usage_line: String,
+    storage_lines: Vec<String>,
+}
+
 fn format_billing_text(value: &Value) -> Result<String, CloudError> {
+    let fields = parse_billing_fields(value)?;
+    let mut lines = vec![fields.plan_line, fields.usage_line];
+    lines.extend(fields.storage_lines);
+    lines.push("Payment method: none".to_owned());
+    lines.push("Credits: none".to_owned());
+    lines.push("Invoices: none".to_owned());
+    Ok(lines.join("\n"))
+}
+
+pub(crate) fn format_billing_status(value: &Value) -> Result<String, CloudError> {
+    let fields = parse_billing_fields(value)?;
+    let mut lines = vec![fields.plan_line];
+    lines.extend(fields.storage_lines);
+    Ok(lines.join("\n"))
+}
+
+fn parse_billing_fields(value: &Value) -> Result<BillingFields, CloudError> {
     let object = value.as_object().ok_or_else(billing_integrity)?;
     if !has_exact_keys(
         object,
@@ -179,35 +219,32 @@ fn format_billing_text(value: &Value) -> Result<String, CloudError> {
         return Err(billing_integrity());
     }
 
-    let plan = object
-        .get("plan")
-        .and_then(Value::as_object)
-        .filter(|plan| {
-            has_exact_keys(plan, &["id", "name", "access", "live_billing"])
-                && plan.get("id").and_then(Value::as_str) == Some("personal-alpha")
-                && plan.get("name").and_then(Value::as_str) == Some("Personal Alpha")
-                && plan.get("access").and_then(Value::as_str) == Some("invite_only")
-                && plan.get("live_billing") == Some(&Value::Bool(false))
-        })
-        .ok_or_else(billing_integrity)?;
-    let _ = plan;
-
-    let usage_line = match object.get("usage") {
-        Some(Value::Null) => {
-            "Usage: unavailable while Cloud KB storage is not configured.".to_owned()
-        }
-        Some(Value::Object(usage))
-            if has_exact_keys(usage, &["documents", "chunks", "markdown_bytes"]) =>
+    let plan_line = format_billing_plan_line(object)?;
+    let usage_value = object.get("usage").ok_or_else(billing_integrity)?;
+    let (usage_line, storage_lines) = if usage_value.is_null() {
+        (
+            "Usage: unavailable while Cloud KB storage is not configured.".to_owned(),
+            Vec::new(),
+        )
+    } else {
+        let usage_object = usage_value.as_object().ok_or_else(billing_integrity)?;
+        let usage = parse_billing_usage(usage_object)?;
+        let usage_line = format!(
+            "Usage: {} documents · {} chunks · {} Markdown stored",
+            usage.documents,
+            usage.chunks,
+            format_bytes(usage.markdown_bytes)
+        );
+        let mut lines = vec![format_storage_line(&usage)];
+        if usage
+            .limit_bytes
+            .is_some_and(|limit| usage.used_bytes >= limit)
         {
-            let documents = billing_count(usage.get("documents"))?;
-            let chunks = billing_count(usage.get("chunks"))?;
-            let markdown_bytes = billing_count(usage.get("markdown_bytes"))?;
-            format!(
-                "Usage: {documents} documents · {chunks} chunks · {} Markdown stored",
-                format_markdown_bytes(markdown_bytes)
-            )
+            lines.push(
+                "Storage limit reached or exceeded. Upgrade your plan to store more.".to_owned(),
+            );
         }
-        _ => return Err(billing_integrity()),
+        (usage_line, lines)
     };
 
     if object.get("payment_method") != Some(&Value::Null)
@@ -223,13 +260,106 @@ fn format_billing_text(value: &Value) -> Result<String, CloudError> {
         return Err(billing_integrity());
     }
 
+    Ok(BillingFields {
+        plan_line,
+        usage_line,
+        storage_lines,
+    })
+}
+
+fn format_billing_plan_line(object: &serde_json::Map<String, Value>) -> Result<String, CloudError> {
+    let plan = object
+        .get("plan")
+        .and_then(Value::as_object)
+        .filter(|plan| has_exact_keys(plan, &["id", "name", "access", "live_billing"]))
+        .ok_or_else(billing_integrity)?;
+    let id = plan
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| KNOWN_BILLING_PLAN_IDS.contains(id))
+        .ok_or_else(billing_integrity)?;
+    let _ = id;
+    let name = plan
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(billing_integrity)?;
+    let access = plan
+        .get("access")
+        .and_then(Value::as_str)
+        .filter(|access| !access.trim().is_empty())
+        .ok_or_else(billing_integrity)?;
+    let live_billing = plan
+        .get("live_billing")
+        .and_then(Value::as_bool)
+        .ok_or_else(billing_integrity)?;
     Ok(format!(
-        "Plan: Personal Alpha (invite only, live billing off)
-{usage_line}
-Payment method: none
-Credits: none
-Invoices: none"
+        "Plan: {name} ({}, live billing {})",
+        access.replace('_', " "),
+        if live_billing { "on" } else { "off" }
     ))
+}
+
+fn parse_billing_usage(usage: &serde_json::Map<String, Value>) -> Result<BillingUsage, CloudError> {
+    if !has_exact_keys(
+        usage,
+        &[
+            "documents",
+            "chunks",
+            "markdown_bytes",
+            "used_bytes",
+            "limit_bytes",
+        ],
+    ) {
+        return Err(billing_integrity());
+    }
+    let documents = billing_count(usage.get("documents"))?;
+    let chunks = billing_count(usage.get("chunks"))?;
+    let markdown_bytes = billing_count(usage.get("markdown_bytes"))?;
+    let used_bytes = billing_count(usage.get("used_bytes"))?;
+    let limit_bytes = match usage.get("limit_bytes") {
+        Some(Value::Null) => None,
+        value => Some(billing_count(value)?),
+    };
+    Ok(BillingUsage {
+        documents,
+        chunks,
+        markdown_bytes,
+        used_bytes,
+        limit_bytes,
+    })
+}
+
+fn format_storage_line(usage: &BillingUsage) -> String {
+    match usage.limit_bytes {
+        None => format!("Storage: {} (unlimited)", format_bytes(usage.used_bytes)),
+        Some(limit) => {
+            let percent = if limit == 0 {
+                if usage.used_bytes == 0 {
+                    0.0
+                } else {
+                    100.0
+                }
+            } else {
+                usage.used_bytes as f64 / limit as f64 * 100.0
+            };
+            format!(
+                "Storage: {} / {} ({}%)",
+                format_bytes(usage.used_bytes),
+                format_bytes(limit),
+                format_percent(percent)
+            )
+        }
+    }
+}
+
+fn format_percent(percent: f64) -> String {
+    let rounded = (percent * 10.0).round() / 10.0;
+    if (rounded.fract()).abs() < f64::EPSILON {
+        format!("{}", rounded as u64)
+    } else {
+        format!("{rounded:.1}")
+    }
 }
 
 fn has_exact_keys(object: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
@@ -243,15 +373,22 @@ fn billing_count(value: Option<&Value>) -> Result<u64, CloudError> {
         .ok_or_else(billing_integrity)
 }
 
-fn format_markdown_bytes(bytes: u64) -> String {
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
-    let kb = (bytes as f64 / 1024.0 * 10.0).round() / 10.0;
-    if (kb.fract()).abs() < f64::EPSILON {
-        format!("{} KB", kb as u64)
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let rounded = (value * 10.0).round() / 10.0;
+    if (rounded.fract()).abs() < f64::EPSILON {
+        format!("{} {}", rounded as u64, UNITS[unit])
     } else {
-        format!("{kb:.1} KB")
+        format!("{rounded:.1} {}", UNITS[unit])
     }
 }
 
@@ -780,14 +917,21 @@ mod tests {
     }
 
     fn billing_fixture(usage: Value) -> Value {
-        json!({
-            "schema": "noesora.billing-overview/v1",
-            "plan": {
+        billing_fixture_with_plan(
+            json!({
                 "id": "personal-alpha",
                 "name": "Personal Alpha",
                 "access": "invite_only",
                 "live_billing": false,
-            },
+            }),
+            usage,
+        )
+    }
+
+    fn billing_fixture_with_plan(plan: Value, usage: Value) -> Value {
+        json!({
+            "schema": "noesora.billing-overview/v1",
+            "plan": plan,
             "usage": usage,
             "payment_method": null,
             "credits": [],
@@ -801,6 +945,8 @@ mod tests {
             "documents": 2,
             "chunks": 3,
             "markdown_bytes": 1260,
+            "used_bytes": 1536,
+            "limit_bytes": 1048576,
         }));
         let without_usage = billing_fixture(Value::Null);
         let server = TestServer::start(vec![
@@ -817,7 +963,7 @@ mod tests {
         assert_eq!(first.payload["usage"]["documents"], 2);
         assert_eq!(
             first.text,
-            "Plan: Personal Alpha (invite only, live billing off)\nUsage: 2 documents · 3 chunks · 1.2 KB Markdown stored\nPayment method: none\nCredits: none\nInvoices: none"
+            "Plan: Personal Alpha (invite only, live billing off)\nUsage: 2 documents · 3 chunks · 1.2 KB Markdown stored\nStorage: 1.5 KB / 1 MB (0.1%)\nPayment method: none\nCredits: none\nInvoices: none"
         );
 
         let second = billing_with(&api, "fixture-access-token").expect("null usage output");
@@ -861,6 +1007,8 @@ mod tests {
                 "documents": 1,
                 "chunks": 1,
                 "markdown_bytes": 5,
+                "used_bytes": 5,
+                "limit_bytes": 100,
                 "unexpected": true,
             }))),
         ]);
@@ -879,6 +1027,8 @@ mod tests {
             "documents": 1,
             "chunks": 1,
             "markdown_bytes": 5,
+            "used_bytes": 5,
+            "limit_bytes": 100,
         }));
         let invalid_cases = [
             json!("not an object"),
@@ -890,12 +1040,27 @@ mod tests {
             },
             {
                 let mut value = valid.clone();
-                value["plan"]["access"] = json!("public");
+                value["plan"]["id"] = json!("personal-enterprise");
                 value
             },
             {
                 let mut value = valid.clone();
-                value["plan"]["live_billing"] = json!(true);
+                value["plan"]["live_billing"] = json!("yes");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["plan"]["name"] = json!("  ");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["plan"]["access"] = json!("");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["plan"]["extra"] = json!(true);
                 value
             },
             {
@@ -906,6 +1071,34 @@ mod tests {
             {
                 let mut value = valid.clone();
                 value["usage"]["chunks"] = json!(1.5);
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["usage"].as_object_mut().unwrap().remove("used_bytes");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["usage"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("limit_bytes");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["usage"]["used_bytes"] = json!(-1);
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["usage"]["limit_bytes"] = json!("unlimited");
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["usage"]["limit_bytes"] = json!({"bytes": 1});
                 value
             },
             {
@@ -935,8 +1128,127 @@ mod tests {
         let temp = TempStore::new();
         let err = billing(&temp.store).unwrap_err();
         assert_eq!(err.code, "CLOUD_LOGIN_REQUIRED");
-        assert_eq!(format_markdown_bytes(512), "512 B");
-        assert_eq!(format_markdown_bytes(1024), "1 KB");
-        assert_eq!(format_markdown_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1_048_576), "1 MB");
+        assert_eq!(format_bytes(1_610_612_736), "1.5 GB");
+    }
+
+    #[test]
+    fn billing_accepts_known_plans_and_quota_states() {
+        let plans = [
+            (
+                "personal-alpha",
+                "Personal Alpha",
+                "invite_only",
+                false,
+                "Plan: Personal Alpha (invite only, live billing off)",
+            ),
+            (
+                "personal-trial",
+                "Personal Trial",
+                "trial",
+                false,
+                "Plan: Personal Trial (trial, live billing off)",
+            ),
+            (
+                "personal-paid",
+                "Personal Paid",
+                "paid",
+                true,
+                "Plan: Personal Paid (paid, live billing on)",
+            ),
+            (
+                "personal-pro",
+                "Personal Pro",
+                "paid",
+                true,
+                "Plan: Personal Pro (paid, live billing on)",
+            ),
+            (
+                "personal-premium",
+                "Personal Premium",
+                "paid",
+                true,
+                "Plan: Personal Premium (paid, live billing on)",
+            ),
+            (
+                "team",
+                "Team",
+                "team",
+                true,
+                "Plan: Team (team, live billing on)",
+            ),
+        ];
+        for (id, name, access, live_billing, expected_line) in plans {
+            let value = billing_fixture_with_plan(
+                json!({
+                    "id": id,
+                    "name": name,
+                    "access": access,
+                    "live_billing": live_billing,
+                }),
+                json!({
+                    "documents": 1,
+                    "chunks": 1,
+                    "markdown_bytes": 512,
+                    "used_bytes": 512,
+                    "limit_bytes": null,
+                }),
+            );
+            let text = format_billing_text(&value).expect("plan line");
+            assert!(
+                text.contains(expected_line),
+                "expected {expected_line:?} in billing text for {id}: {text}"
+            );
+        }
+
+        let unlimited = billing_fixture(json!({
+            "documents": 1,
+            "chunks": 1,
+            "markdown_bytes": 512,
+            "used_bytes": 512,
+            "limit_bytes": null,
+        }));
+        let unlimited_text = format_billing_text(&unlimited).expect("unlimited storage");
+        assert!(unlimited_text.contains("Storage: 512 B (unlimited)"));
+        assert!(!unlimited_text.contains("Upgrade"));
+
+        let over_limit = billing_fixture(json!({
+            "documents": 1,
+            "chunks": 1,
+            "markdown_bytes": 1536,
+            "used_bytes": 1536,
+            "limit_bytes": 1024,
+        }));
+        let over_limit_text = format_billing_text(&over_limit).expect("over-limit storage");
+        assert!(over_limit_text.contains("Storage: 1.5 KB / 1 KB (150%)"));
+        assert!(over_limit_text
+            .contains("Storage limit reached or exceeded. Upgrade your plan to store more."));
+
+        let at_limit = billing_fixture(json!({
+            "documents": 1,
+            "chunks": 1,
+            "markdown_bytes": 1024,
+            "used_bytes": 1024,
+            "limit_bytes": 1024,
+        }));
+        let at_limit_text = format_billing_text(&at_limit).expect("at-limit storage");
+        assert!(at_limit_text.contains("(100%)"));
+        assert!(at_limit_text
+            .contains("Storage limit reached or exceeded. Upgrade your plan to store more."));
+
+        let below_limit = billing_fixture(json!({
+            "documents": 1,
+            "chunks": 1,
+            "markdown_bytes": 256,
+            "used_bytes": 256,
+            "limit_bytes": 1024,
+        }));
+        let below_limit_text = format_billing_text(&below_limit).expect("below-limit storage");
+        assert!(below_limit_text.contains("(25%)"));
+        assert!(!below_limit_text
+            .contains("Storage limit reached or exceeded. Upgrade your plan to store more."));
     }
 }

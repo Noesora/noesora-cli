@@ -1411,12 +1411,18 @@ mod tests {
         let response = json!({
             "schema": "noesora.billing-overview/v1",
             "plan": {
-                "id": "personal-alpha",
-                "name": "Personal Alpha",
-                "access": "invite_only",
-                "live_billing": false,
+                "id": "personal-pro",
+                "name": "Personal Pro",
+                "access": "paid",
+                "live_billing": true,
             },
-            "usage": { "documents": 2, "chunks": 3, "markdown_bytes": 456 },
+            "usage": {
+                "documents": 2,
+                "chunks": 3,
+                "markdown_bytes": 456,
+                "used_bytes": 1024,
+                "limit_bytes": 1048576,
+            },
             "payment_method": null,
             "credits": [],
             "invoices": [],

@@ -66,12 +66,20 @@ struct DocumentUpdate<'a> {
 
 impl CloudApi {
     pub(crate) fn new(origin: &str) -> Result<Self, CloudError> {
+        Self::new_with_timeouts(origin, Duration::from_secs(10), Duration::from_secs(30))
+    }
+
+    pub(crate) fn new_with_timeouts(
+        origin: &str,
+        connect_timeout: Duration,
+        timeout: Duration,
+    ) -> Result<Self, CloudError> {
         let parsed = parse_origin(origin)?;
         let origin = parsed.as_str().trim_end_matches('/').to_owned();
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
             .user_agent(concat!("noesora/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|_| {
@@ -486,4 +494,51 @@ pub(crate) fn endpoint_is_secure(value: &str) -> bool {
 
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn new_with_timeouts_enforces_custom_request_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        let server = thread::spawn(move || {
+            let accepted = listener.accept();
+            // Hold the connection open without responding so the client times out.
+            thread::sleep(Duration::from_millis(400));
+            drop(accepted);
+        });
+        let origin = format!("http://{addr}");
+        let api = CloudApi::new_with_timeouts(
+            &origin,
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        )
+        .expect("build Cloud API with custom timeouts");
+        let started = Instant::now();
+        let error = api
+            .get_billing_overview("token")
+            .expect_err("slow Cloud response must time out");
+        let elapsed = started.elapsed();
+        let rendered = format!("{error:?}");
+        assert!(
+            rendered.contains("CLOUD_OFFLINE"),
+            "expected CLOUD_OFFLINE error code, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("timed out"),
+            "expected timeout message, got: {rendered}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "request timeout took too long: {elapsed:?}"
+        );
+        server.join().expect("server thread should finish");
+    }
 }
