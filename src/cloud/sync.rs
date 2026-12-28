@@ -6,7 +6,7 @@
 //! including front matter, is sent unchanged. The document ID is derived from
 //! the record ID, so re-running sync cannot create duplicate documents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -50,6 +50,42 @@ pub(crate) struct SyncSummary {
     /// of the user-facing payload.
     #[serde(skip)]
     pub(crate) synced_hashes: BTreeMap<String, String>,
+    /// Set when this run was skipped because another sync is running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skipped: Option<String>,
+    /// Ledger write failure, surfaced as a non-fatal diagnostic.
+    #[serde(skip)]
+    pub(crate) state_error: Option<String>,
+    /// Diagnostics from reading or probing the sync ledger.
+    #[serde(skip)]
+    pub(crate) ledger_diagnostics: Vec<String>,
+}
+
+impl SyncSummary {
+    /// A summary with no counts, no errors, and an empty confirmed-record
+    /// ledger, before any record has been synced.
+    pub(crate) fn empty() -> Self {
+        Self {
+            created: 0,
+            updated: 0,
+            unchanged: 0,
+            failed: 0,
+            records: 0,
+            errors: Vec::new(),
+            nodes_created: 0,
+            nodes_updated: 0,
+            nodes_unchanged: 0,
+            edges_created: 0,
+            edges_updated: 0,
+            edges_unchanged: 0,
+            failed_batches: 0,
+            brain_errors: Vec::new(),
+            synced_hashes: BTreeMap::new(),
+            skipped: None,
+            state_error: None,
+            ledger_diagnostics: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,9 +118,16 @@ enum SyncedRecord {
     Unchanged,
 }
 
-pub(crate) fn sync(store: &Store, json_output: bool) -> Result<CloudOutput, CloudError> {
+pub(crate) fn sync(
+    store: &Store,
+    json_output: bool,
+    force_full: bool,
+) -> Result<CloudOutput, CloudError> {
+    let Some(_guard) = super::sync_lock::acquire(store)? else {
+        return Ok(skipped_sync_output());
+    };
     let (account, token) = auth::authenticated_token(store)?;
-    sync_with_credentials(store, &account, &token, !json_output)
+    sync_with_credentials(store, &account, &token, !json_output, force_full)
 }
 
 fn sync_with_credentials(
@@ -92,10 +135,18 @@ fn sync_with_credentials(
     account: &CloudAccountV1,
     token: &str,
     show_progress: bool,
+    force_full: bool,
 ) -> Result<CloudOutput, CloudError> {
-    sync_with_credentials_and_brain(store, account, token, show_progress, |store, api, token| {
-        super::brain_sync::sync_brain(store, api, token)
-    })
+    sync_with_credentials_and_brain(
+        store,
+        account,
+        token,
+        show_progress,
+        force_full,
+        |store, api, token, account, force_full| {
+            super::brain_sync::sync_brain(store, api, token, account, force_full)
+        },
+    )
 }
 
 fn sync_with_credentials_and_brain<B>(
@@ -103,30 +154,31 @@ fn sync_with_credentials_and_brain<B>(
     account: &CloudAccountV1,
     token: &str,
     show_progress: bool,
+    force_full: bool,
     run_brain: B,
 ) -> Result<CloudOutput, CloudError>
 where
-    B: FnOnce(&Store, &CloudApi, &str) -> Result<super::brain_sync::BrainSyncSummary, CloudError>,
+    B: FnOnce(
+        &Store,
+        &CloudApi,
+        &str,
+        &CloudAccountV1,
+        bool,
+    ) -> Result<super::brain_sync::BrainSyncSummary, CloudError>,
 {
     let mut pacer = Pacer::new(super::pacing::configured_pause());
-    let mut summary = sync_with_token_with(store, account, token, &mut pacer, show_progress)?;
+    let mut summary =
+        sync_with_token_with(store, account, token, &mut pacer, show_progress, force_full)?;
     let mut state_diagnostics = Vec::new();
-    if let Err(error) = write_sync_state(store, &summary) {
-        state_diagnostics.push(state_write_diagnostic(&error));
+    if let Some(error) = summary.state_error.clone() {
+        state_diagnostics.push(error);
     }
+    state_diagnostics.append(&mut summary.ledger_diagnostics);
     let api = CloudApi::new(&account.api_origin)?;
-    let brain = match run_brain(store, &api, token) {
+    let brain = match run_brain(store, &api, token, account, force_full) {
         Ok(brain) => brain,
         Err(error) => return Err(error),
     };
-    let brain_changed = brain.nodes_created
-        + brain.nodes_updated
-        + brain.nodes_unchanged
-        + brain.edges_created
-        + brain.edges_updated
-        + brain.edges_unchanged
-        + brain.failed_batches
-        > 0;
     summary.nodes_created = brain.nodes_created;
     summary.nodes_updated = brain.nodes_updated;
     summary.nodes_unchanged = brain.nodes_unchanged;
@@ -135,11 +187,7 @@ where
     summary.edges_unchanged = brain.edges_unchanged;
     summary.failed_batches = brain.failed_batches;
     summary.brain_errors = brain.errors;
-    if brain_changed {
-        if let Err(error) = write_sync_state(store, &summary) {
-            state_diagnostics.push(state_write_diagnostic(&error));
-        }
-    }
+    state_diagnostics.extend(brain.diagnostics);
     let mut output = sync_output(summary);
     output.diagnostics.extend(state_diagnostics);
     Ok(output)
@@ -155,7 +203,7 @@ pub(crate) fn sync_with_token(
     token: &str,
 ) -> Result<SyncSummary, CloudError> {
     let mut pacer = Pacer::new(super::pacing::configured_pause());
-    sync_with_token_with(store, account, token, &mut pacer, true)
+    sync_with_token_with(store, account, token, &mut pacer, true, false)
 }
 
 /// Sync records to the Cloud KB, pacing between record PUT requests.
@@ -165,6 +213,7 @@ pub(crate) fn sync_with_token_with<S>(
     token: &str,
     pacer: &mut Pacer<S>,
     show_progress: bool,
+    force_full: bool,
 ) -> Result<SyncSummary, CloudError>
 where
     S: FnMut(Duration),
@@ -172,58 +221,110 @@ where
     let api = CloudApi::new(&account.api_origin)?;
     let records = enumerate_records(store)?;
     let mut summary = SyncSummary {
-        created: 0,
-        updated: 0,
-        unchanged: 0,
-        failed: 0,
         records: records.len(),
-        errors: Vec::new(),
-        nodes_created: 0,
-        nodes_updated: 0,
-        nodes_unchanged: 0,
-        edges_created: 0,
-        edges_updated: 0,
-        edges_unchanged: 0,
-        failed_batches: 0,
-        brain_errors: Vec::new(),
-        synced_hashes: BTreeMap::new(),
+        ..SyncSummary::empty()
     };
+    let mut ledger = if force_full {
+        BTreeMap::new()
+    } else {
+        let (records, diagnostics) = load_ledger_records(
+            store,
+            &super::account_fingerprint(&account.api_origin, &account.issuer, &account.client_id),
+        );
+        summary.ledger_diagnostics.extend(diagnostics);
+        records
+    };
+    if !force_full && !ledger.is_empty() {
+        if let Some(canary) = records
+            .iter()
+            .find(|record| ledger.get(&record.id) == Some(&record.hash))
+        {
+            if record_probe_invalidates_ledger(&api, token, canary) {
+                ledger.clear();
+                summary.ledger_diagnostics.push(
+                    "Cloud KB records are missing or changed remotely; resending all records."
+                        .to_owned(),
+                );
+            }
+        }
+    }
     let total = records.len();
     if show_progress {
         eprintln!("cloud sync: syncing records... 0/{total}");
     }
     for (index, record) in records.into_iter().enumerate() {
-        pacer.step();
-        let doc_id = doc_id_for_record(&record.id);
-        match sync_record(store, &api, token, &record, &doc_id) {
-            Ok(SyncedRecord::Created) => {
-                summary.created += 1;
-                summary.synced_hashes.insert(record.id, record.hash);
-            }
-            Ok(SyncedRecord::Updated) => {
-                summary.updated += 1;
-                summary.synced_hashes.insert(record.id, record.hash);
-            }
-            Ok(SyncedRecord::Unchanged) => {
-                summary.unchanged += 1;
-                summary.synced_hashes.insert(record.id, record.hash);
-            }
-            Err(error) => {
-                summary.failed += 1;
-                summary.errors.push(SyncRecordError {
-                    record_id: record.id,
-                    doc_id,
-                    code: error.code,
-                    error: error.message,
-                    http_status: error.http_status,
-                });
+        let skipped = !force_full && ledger.get(&record.id) == Some(&record.hash);
+        if skipped {
+            summary.unchanged += 1;
+            summary
+                .synced_hashes
+                .insert(record.id.clone(), record.hash.clone());
+        } else {
+            pacer.step();
+            let doc_id = doc_id_for_record(&record.id);
+            match sync_record(store, &api, token, &record, &doc_id) {
+                Ok(SyncedRecord::Created) => {
+                    summary.created += 1;
+                    summary.synced_hashes.insert(record.id, record.hash);
+                }
+                Ok(SyncedRecord::Updated) => {
+                    summary.updated += 1;
+                    summary.synced_hashes.insert(record.id, record.hash);
+                }
+                Ok(SyncedRecord::Unchanged) => {
+                    summary.unchanged += 1;
+                    summary.synced_hashes.insert(record.id, record.hash);
+                }
+                Err(error) => {
+                    summary.failed += 1;
+                    summary.errors.push(SyncRecordError {
+                        record_id: record.id,
+                        doc_id,
+                        code: error.code,
+                        error: error.message,
+                        http_status: error.http_status,
+                    });
+                }
             }
         }
         if show_progress {
             eprintln!("cloud sync: syncing records... {}/{total}", index + 1);
         }
     }
+    if let Err(error) = write_sync_state(store, account, &summary, force_full) {
+        summary.state_error = Some(state_write_diagnostic(&error));
+    }
     Ok(summary)
+}
+
+/// Probe one ledger-confirmed record against the Cloud KB.
+///
+/// Returns `true` when the probe shows the ledger can no longer be trusted:
+/// the Cloud KB document is missing, unreadable, or its content no longer
+/// matches the local record hash. The caller then resends every record.
+fn record_probe_invalidates_ledger(api: &CloudApi, token: &str, canary: &RecordRow) -> bool {
+    let doc_id = doc_id_for_record(&canary.id);
+    match api.get_document(token, &doc_id) {
+        Ok(document) => match document.get("sha256").and_then(Value::as_str) {
+            Some(remote) => !record_hash_matches(canary, remote),
+            None => false,
+        },
+        // The control plane answers a missing Cloud KB document with
+        // RESOURCE_NOT_FOUND (generic 404), so treat any 404 from this probe as
+        // remote-missing and resend (idempotent). Older servers without the
+        // document route also 404 and simply fall back to a full resend.
+        Err(error) => error.http_status == Some(404),
+    }
+}
+
+fn record_hash_matches(record: &RecordRow, remote_hash: &str) -> bool {
+    let normalize = |value: &str| {
+        value
+            .strip_prefix("sha256:")
+            .unwrap_or(value)
+            .to_ascii_lowercase()
+    };
+    normalize(remote_hash) == normalize(&record.hash)
 }
 
 /// Enumerate only current note and handoff records through the Engine query API.
@@ -458,15 +559,38 @@ pub(crate) fn doc_id_for_record(record_id: &str) -> String {
     super::format_doc_uuid(&bytes)
 }
 
-const SYNC_STATE_SCHEMA: &str = "noesora.cloud-sync-state/v1";
+const SYNC_STATE_SCHEMA_V1: &str = "noesora.cloud-sync-state/v1";
+const SYNC_STATE_SCHEMA: &str = "noesora.cloud-sync-state/v2";
 
-/// Last confirmed Cloud sync: when it ran and which record hashes reached
-/// the Cloud KB. Lives beside the non-secret account sidecar.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct SyncStateV1 {
-    pub schema: String,
-    pub last_sync: String,
-    pub records: BTreeMap<String, String>,
+/// Last confirmed Cloud sync: when it ran, which account it belongs to, and
+/// which record hashes reached the Cloud KB. Lives beside the non-secret
+/// account sidecar. The account fingerprint binds the ledger so a different
+/// connected account never reuses stale confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SyncStateV2 {
+    pub(crate) schema: String,
+    pub(crate) last_sync: String,
+    #[serde(default)]
+    pub(crate) account: String,
+    #[serde(default)]
+    pub(crate) records: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SyncStateV1 {
+    #[allow(dead_code)]
+    schema: String,
+    last_sync: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    records: BTreeMap<String, String>,
+}
+
+enum StateRead {
+    Missing,
+    Legacy(SyncStateV1),
+    Current(SyncStateV2),
+    Corrupt(String),
 }
 
 /// Sync-state view for `cloud status`: last sync time and how many local
@@ -480,41 +604,167 @@ fn sync_state_path(store: &Store) -> PathBuf {
     store.root().join("cloud").join("sync-state.json")
 }
 
-fn load_sync_state(store: &Store) -> Option<SyncStateV1> {
-    let bytes = fs::read(sync_state_path(store)).ok()?;
-    let state: SyncStateV1 = serde_json::from_slice(&bytes).ok()?;
-    (state.schema == SYNC_STATE_SCHEMA).then_some(state)
+fn read_state(store: &Store) -> StateRead {
+    let bytes = match fs::read(sync_state_path(store)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return StateRead::Missing,
+        Err(_) => {
+            return StateRead::Corrupt("Cloud sync state could not be read.".to_owned());
+        }
+    };
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return StateRead::Corrupt("Cloud sync state is not valid JSON.".to_owned()),
+    };
+    match value.get("schema").and_then(Value::as_str) {
+        Some(SYNC_STATE_SCHEMA) => match serde_json::from_value::<SyncStateV2>(value) {
+            Ok(state) => StateRead::Current(state),
+            Err(_) => StateRead::Corrupt("Cloud sync state does not match its schema.".to_owned()),
+        },
+        Some(SYNC_STATE_SCHEMA_V1) => match serde_json::from_value::<SyncStateV1>(value) {
+            Ok(state) => StateRead::Legacy(state),
+            Err(_) => StateRead::Corrupt("Cloud sync state does not match its schema.".to_owned()),
+        },
+        Some(_) => StateRead::Corrupt("Cloud sync state has an unsupported schema.".to_owned()),
+        None => StateRead::Corrupt("Cloud sync state has no schema.".to_owned()),
+    }
+}
+
+#[cfg(test)]
+fn load_sync_state(store: &Store) -> Option<SyncStateV2> {
+    match read_state(store) {
+        StateRead::Current(state) => Some(state),
+        StateRead::Legacy(state) => Some(SyncStateV2 {
+            schema: SYNC_STATE_SCHEMA_V1.to_owned(),
+            last_sync: state.last_sync,
+            account: String::new(),
+            records: state.records,
+        }),
+        _ => None,
+    }
+}
+
+fn load_ledger_records(store: &Store, account: &str) -> (BTreeMap<String, String>, Vec<String>) {
+    match read_state(store) {
+        StateRead::Missing => (BTreeMap::new(), Vec::new()),
+        StateRead::Legacy(_) => (
+            BTreeMap::new(),
+            vec![
+                "Cloud sync state uses the previous schema; resending all records once.".to_owned(),
+            ],
+        ),
+        StateRead::Corrupt(message) => (
+            BTreeMap::new(),
+            vec![format!("{message} Resending all records.")],
+        ),
+        StateRead::Current(state) if state.account == account => (state.records, Vec::new()),
+        StateRead::Current(_) => (
+            BTreeMap::new(),
+            vec![
+                "Cloud sync state belongs to a different Cloud account; resending all records."
+                    .to_owned(),
+            ],
+        ),
+    }
 }
 
 /// Persist the confirmed-sync ledger after a sync run. Only records that
-/// reached the Cloud KB (created, updated, or unchanged) are listed, so anything
-/// missing or changed since counts as pending.
-pub(crate) fn write_sync_state(store: &Store, summary: &SyncSummary) -> Result<(), CloudError> {
-    let state = SyncStateV1 {
+/// reached the Cloud KB (created, updated, or unchanged) are kept, merged with
+/// still-local prior confirmations that were not retried and not failed.
+/// Deleted records and failed writes are removed so the next run retries them.
+pub(crate) fn write_sync_state(
+    store: &Store,
+    account: &CloudAccountV1,
+    summary: &SyncSummary,
+    force_full: bool,
+) -> Result<(), CloudError> {
+    let fingerprint =
+        super::account_fingerprint(&account.api_origin, &account.issuer, &account.client_id);
+    let local_ids: BTreeSet<String> = enumerate_records(store)?
+        .into_iter()
+        .map(|record| record.id)
+        .collect();
+    let failed: BTreeSet<&str> = summary
+        .errors
+        .iter()
+        .map(|error| error.record_id.as_str())
+        .collect();
+    let mut records = BTreeMap::new();
+    if !force_full {
+        let prior = match read_state(store) {
+            StateRead::Current(state) if state.account == fingerprint => state.records,
+            _ => BTreeMap::new(),
+        };
+        for (id, hash) in prior {
+            if local_ids.contains(&id)
+                && !failed.contains(id.as_str())
+                && !summary.synced_hashes.contains_key(&id)
+            {
+                records.insert(id, hash);
+            }
+        }
+    }
+    for (id, hash) in &summary.synced_hashes {
+        if local_ids.contains(id) {
+            records.insert(id.clone(), hash.clone());
+        }
+    }
+    let state = SyncStateV2 {
         schema: SYNC_STATE_SCHEMA.to_owned(),
         last_sync: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-        records: summary.synced_hashes.clone(),
+        account: fingerprint,
+        records,
     };
     let bytes = serde_json::to_vec(&state)
         .map_err(|_| CloudError::new("CLOUD_LOCAL_IO", "Could not encode the Cloud sync state."))?;
     super::local::write_private_bytes(&sync_state_path(store), &bytes, ".sync-state.json")
 }
 
+pub(crate) fn clear_sync_state(store: &Store) -> Result<(), CloudError> {
+    match fs::remove_file(sync_state_path(store)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(CloudError::new(
+            "CLOUD_LOCAL_IO",
+            "Could not clear the Cloud sync state. Check permissions on the Noesora store and retry.",
+        )),
+    }
+}
+
 /// Offline sync-state summary for `cloud status`; never touches the network.
 pub(crate) fn sync_state_info(store: &Store) -> SyncStateInfo {
-    let state = load_sync_state(store);
-    let last_sync = state.as_ref().map(|state| state.last_sync.clone());
+    let read = read_state(store);
+    let last_sync = match &read {
+        StateRead::Current(state) => Some(state.last_sync.clone()),
+        StateRead::Legacy(state) => Some(state.last_sync.clone()),
+        _ => None,
+    };
+    let trusted = match &read {
+        StateRead::Current(state) => match auth::load_account(store) {
+            Ok(None) => state.records.clone(),
+            Ok(Some(account)) => {
+                let fingerprint = super::account_fingerprint(
+                    &account.api_origin,
+                    &account.issuer,
+                    &account.client_id,
+                );
+                if state.account == fingerprint {
+                    state.records.clone()
+                } else {
+                    BTreeMap::new()
+                }
+            }
+            Err(_) => BTreeMap::new(),
+        },
+        _ => BTreeMap::new(),
+    };
     let pending_records = match enumerate_records(store) {
-        Ok(records) => {
-            let empty = BTreeMap::new();
-            let synced = state.as_ref().map(|state| &state.records).unwrap_or(&empty);
-            Some(
-                records
-                    .iter()
-                    .filter(|record| synced.get(&record.id) != Some(&record.hash))
-                    .count(),
-            )
-        }
+        Ok(records) => Some(
+            records
+                .iter()
+                .filter(|record| trusted.get(&record.id) != Some(&record.hash))
+                .count(),
+        ),
         Err(_) => None,
     };
     SyncStateInfo {
@@ -572,6 +822,14 @@ fn unsafe_record_path() -> CloudError {
     )
 }
 
+fn skipped_sync_output() -> CloudOutput {
+    let mut summary = SyncSummary::empty();
+    summary.skipped = Some("another sync is running".to_owned());
+    let mut output = sync_output(summary);
+    output.text = "Cloud sync skipped: another sync is running.".to_owned();
+    output
+}
+
 fn sync_output(summary: SyncSummary) -> CloudOutput {
     let failed = summary.failed > 0 || summary.failed_batches > 0;
     let text = summary_text(&summary);
@@ -612,8 +870,10 @@ mod tests {
     use crate::cloud::auth::test_account;
     use crate::cloud::test_support::{TempStore, TestReply, TestServer};
     use noesora_engine::RecordInput;
+    use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::process::ExitCode;
+    use std::rc::Rc;
 
     fn note(store: &Store, title: &str, body: &str, kind: &str) -> noesora_engine::WrittenRecord {
         store
@@ -626,6 +886,29 @@ mod tests {
                 files: Vec::new(),
             })
             .expect("write fixture record")
+    }
+
+    fn account_fp(account: &CloudAccountV1) -> String {
+        super::super::account_fingerprint(&account.api_origin, &account.issuer, &account.client_id)
+    }
+
+    fn write_records_ledger(
+        store: &Store,
+        account: &CloudAccountV1,
+        records: BTreeMap<String, String>,
+    ) {
+        let state = SyncStateV2 {
+            schema: SYNC_STATE_SCHEMA.to_owned(),
+            last_sync: "2026-12-28T00:00:00Z".to_owned(),
+            account: account_fp(account),
+            records,
+        };
+        fs::create_dir_all(store.root().join("cloud")).unwrap();
+        fs::write(
+            sync_state_path(store),
+            serde_json::to_vec(&state).expect("encode test ledger"),
+        )
+        .expect("write test ledger");
     }
 
     fn doc_response() -> TestReply {
@@ -783,7 +1066,17 @@ mod tests {
         assert!(summary.synced_hashes.contains_key(&written.id));
         assert!(summary_text(&summary)
             .contains("1 records, 0 created, 1 updated, 0 unchanged, 0 failed"));
-        write_sync_state(&temp.store, &summary).expect("write sync state");
+        let state = load_sync_state(&temp.store).expect("sync state written");
+        assert_eq!(state.schema, SYNC_STATE_SCHEMA);
+        assert_eq!(
+            state.account,
+            super::super::account_fingerprint(
+                &account.api_origin,
+                &account.issuer,
+                &account.client_id
+            )
+        );
+        assert!(state.records.contains_key(&written.id));
         assert_eq!(sync_state_info(&temp.store).pending_records, Some(0));
 
         let requests = server.finish();
@@ -918,12 +1211,17 @@ mod tests {
     }
 
     #[test]
-    fn sync_is_idempotent_with_stable_doc_id_and_exact_request_shape() {
+    fn sync_is_idempotent_with_stable_doc_id_and_incremental_skip() {
         let temp = TempStore::new();
         let written = note(&temp.store, "Repeatable note", "Repeatable body", "note");
+        let markdown = fs::read_to_string(&written.path).expect("canonical markdown");
+        let sha256 = format!("sha256:{:x}", Sha256::digest(markdown.as_bytes()));
         let server = TestServer::start(vec![
             TestReply::status_json(201, json!({})),
-            TestReply::status_json(200, json!({})),
+            TestReply::json(json!({
+                "schema": "noesora.cloud-kb.document/v1",
+                "sha256": sha256,
+            })),
         ]);
         let account = test_account(&server.origin);
         let first =
@@ -934,17 +1232,421 @@ mod tests {
         let second =
             sync_with_token(&temp.store, &account, "fixture-access-token").expect("second sync");
         assert_eq!(second.created, 0);
+        assert_eq!(second.updated, 0);
         assert_eq!(second.unchanged, 1);
         assert_eq!(second.failed, 0);
         assert_eq!(second.records, 1);
         let requests = server.finish();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].path, requests[1].path);
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, ["PUT", "GET"], "second sync must not PUT");
+        let expected_path = format!("/v1/me/kb/documents/{}", doc_id_for_record(&written.id));
+        assert_eq!(requests[0].path, expected_path);
+        assert_eq!(requests[1].path, expected_path);
+        let put_body: Value = serde_json::from_slice(&requests[0].body).expect("PUT body JSON");
+        assert_eq!(put_body["title"], "Repeatable note");
+        assert_eq!(put_body["markdown"], markdown);
+        assert!(requests[1].body.is_empty());
+    }
+
+    #[test]
+    fn unchanged_records_make_zero_puts_and_zero_pacer_steps() {
+        let temp = TempStore::new();
+        let first = note(&temp.store, "Skip one", "Body one", "note");
+        let second = note(&temp.store, "Skip two", "Body two", "note");
+        let server = TestServer::start_with(|_origin| {
+            let records = enumerate_records(&temp.store).expect("list records");
+            let canary = &records[0];
+            let canary_sha = format!(
+                "sha256:{}",
+                canary.hash.strip_prefix("sha256:").unwrap_or(&canary.hash)
+            );
+            vec![
+                doc_response(),
+                doc_response(),
+                TestReply::json(json!({
+                    "schema": "noesora.cloud-kb.document/v1",
+                    "sha256": canary_sha,
+                })),
+            ]
+        });
+        let account = test_account(&server.origin);
+        let first_summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("first sync");
+        assert_eq!(first_summary.created, 2);
+        let records = enumerate_records(&temp.store).expect("list records");
+        assert_eq!(records.len(), 2);
+        let canary = &records[0];
+        let sleeps = Rc::new(Cell::new(0usize));
+        let observed = Rc::clone(&sleeps);
+        let mut pacer = Pacer::with_sleeper(Duration::from_millis(1), move |_| {
+            observed.set(observed.get() + 1);
+        });
+        let summary = sync_with_token_with(
+            &temp.store,
+            &account,
+            "fixture-access-token",
+            &mut pacer,
+            false,
+            false,
+        )
+        .expect("incremental sync");
+        assert_eq!(summary.created, 0);
+        assert_eq!(summary.updated, 0);
+        assert_eq!(summary.unchanged, 2);
+        assert_eq!(summary.failed, 0);
+        assert_eq!(sleeps.get(), 0, "unchanged skips must not pace");
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method, "GET");
         assert_eq!(
-            requests[0].path,
-            format!("/v1/me/kb/documents/{}", doc_id_for_record(&written.id))
+            requests[2].path,
+            format!("/v1/me/kb/documents/{}", doc_id_for_record(&canary.id))
         );
-        assert_eq!(requests[0].body, requests[1].body);
+        assert!(first.id != second.id);
+    }
+
+    #[test]
+    fn full_sync_resends_records_and_ignores_ledger() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Full note", "Full body", "note");
+        let server = TestServer::start(vec![doc_response(), doc_response()]);
+        let account = test_account(&server.origin);
+        sync_with_token(&temp.store, &account, "fixture-access-token").expect("first sync");
+        let mut pacer = Pacer::with_sleeper(Duration::ZERO, |_| {});
+        let summary = sync_with_token_with(
+            &temp.store,
+            &account,
+            "fixture-access-token",
+            &mut pacer,
+            false,
+            true,
+        )
+        .expect("full sync");
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.unchanged, 0);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.method == "PUT"));
+        assert!(written.id.starts_with("nte_"));
+    }
+
+    #[test]
+    fn changed_record_puts_only_that_record() {
+        let temp = TempStore::new();
+        let _first = note(&temp.store, "Stable note", "Stable body", "note");
+        let _second = note(&temp.store, "Changed note", "Changed body", "note");
+        let server = TestServer::start_with(|_origin| {
+            let records = enumerate_records(&temp.store).expect("list records");
+            let canary_sha = format!(
+                "sha256:{}",
+                records[0]
+                    .hash
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&records[0].hash)
+            );
+            vec![
+                doc_response(),
+                doc_response(),
+                TestReply::json(json!({
+                    "schema": "noesora.cloud-kb.document/v1",
+                    "sha256": canary_sha,
+                })),
+                doc_response(),
+            ]
+        });
+        let account = test_account(&server.origin);
+        sync_with_token(&temp.store, &account, "fixture-access-token").expect("first sync");
+        let records = enumerate_records(&temp.store).expect("list records");
+        let changed = &records[1];
+        let mut state = load_sync_state(&temp.store).expect("ledger");
+        state.records.insert(changed.id.clone(), "0".repeat(64));
+        write_records_ledger(&temp.store, &account, state.records);
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("second sync");
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.unchanged, 1);
+        assert_eq!(summary.failed, 0);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].method, "GET");
+        assert_eq!(requests[3].method, "PUT");
+        assert_eq!(
+            requests[3].path,
+            format!("/v1/me/kb/documents/{}", doc_id_for_record(&changed.id))
+        );
+    }
+
+    #[test]
+    fn failed_record_is_not_ledgered_and_retries() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Retry note", "Retry body", "note");
+        let server = TestServer::start(vec![
+            TestReply::status_json(
+                500,
+                json!({
+                    "schema": "noesora.error/v1",
+                    "code": "SERVICE_UNAVAILABLE",
+                    "message": "temporary failure",
+                }),
+            ),
+            doc_response(),
+        ]);
+        let account = test_account(&server.origin);
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("failed sync");
+        assert_eq!(summary.failed, 1);
+        assert!(!summary.synced_hashes.contains_key(&written.id));
+        let state = load_sync_state(&temp.store).expect("ledger written");
+        assert!(!state.records.contains_key(&written.id));
+        assert_eq!(sync_state_info(&temp.store).pending_records, Some(1));
+
+        let retry =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("retry sync");
+        assert_eq!(retry.created, 1);
+        assert_eq!(retry.failed, 0);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|request| request.method == "PUT"));
+        let state = load_sync_state(&temp.store).expect("ledger after retry");
+        assert!(state.records.contains_key(&written.id));
+        assert_eq!(sync_state_info(&temp.store).pending_records, Some(0));
+    }
+
+    #[test]
+    fn ledger_merge_carries_local_prior_and_prunes_deleted_and_failed() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Ledger note", "Ledger body", "note");
+        let account = test_account("https://api.noesora.xyz");
+        let records = BTreeMap::from([
+            (written.id.clone(), "prior-hash".to_owned()),
+            ("nte_deleted".to_owned(), "dead-hash".to_owned()),
+        ]);
+        write_records_ledger(&temp.store, &account, records);
+        let mut summary = SyncSummary::empty();
+        summary.records = 1;
+        write_sync_state(&temp.store, &account, &summary, false).expect("merge prior");
+        let state = load_sync_state(&temp.store).expect("ledger");
+        assert_eq!(
+            state.records.get(&written.id).map(String::as_str),
+            Some("prior-hash")
+        );
+        assert!(!state.records.contains_key("nte_deleted"));
+
+        summary.errors.push(SyncRecordError {
+            record_id: written.id.clone(),
+            doc_id: doc_id_for_record(&written.id),
+            code: "SERVICE_UNAVAILABLE".to_owned(),
+            error: "failed".to_owned(),
+            http_status: Some(500),
+        });
+        write_sync_state(&temp.store, &account, &summary, false).expect("drop failed");
+        let state = load_sync_state(&temp.store).expect("ledger after failure");
+        assert!(!state.records.contains_key(&written.id));
+    }
+
+    #[test]
+    fn v1_corrupt_and_mismatched_ledgers_are_not_trusted() {
+        // v1 ledger: readable for status, but records are never trusted for skip.
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Legacy note", "Legacy body", "note");
+        let local_hash = enumerate_records(&temp.store).unwrap()[0].hash.clone();
+        let cloud_dir = temp.store.root().join("cloud");
+        fs::create_dir_all(&cloud_dir).unwrap();
+        fs::write(
+            sync_state_path(&temp.store),
+            format!(
+                r#"{{"schema":"noesora.cloud-sync-state/v1","last_sync":"2026-12-01T00:00:00Z","records":{{"{}":"{}"}}}}"#,
+                written.id, local_hash
+            ),
+        )
+        .unwrap();
+        let info = sync_state_info(&temp.store);
+        assert_eq!(info.last_sync.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert_eq!(info.pending_records, Some(1));
+        let server = TestServer::start(vec![doc_response()]);
+        let account = test_account(&server.origin);
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("sync legacy");
+        assert_eq!(summary.created, 1);
+        assert!(summary
+            .ledger_diagnostics
+            .iter()
+            .any(|line| line.contains("previous schema")));
+        assert_eq!(server.finish().len(), 1, "legacy ledger must not skip");
+
+        // Corrupt JSON is ignored and triggers a full sync.
+        let temp = TempStore::new();
+        let _written = note(&temp.store, "Corrupt note", "Corrupt body", "note");
+        let cloud_dir = temp.store.root().join("cloud");
+        fs::create_dir_all(&cloud_dir).unwrap();
+        fs::write(sync_state_path(&temp.store), b"not json").unwrap();
+        let server = TestServer::start(vec![doc_response()]);
+        let account = test_account(&server.origin);
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("sync corrupt");
+        assert_eq!(summary.created, 1);
+        assert!(summary
+            .ledger_diagnostics
+            .iter()
+            .any(|line| line.contains("not valid JSON")));
+        assert_eq!(server.finish().len(), 1);
+
+        // v2 ledger bound to another account is ignored and overwritten.
+        let temp = TempStore::new();
+        let _written = note(&temp.store, "Mismatch note", "Mismatch body", "note");
+        let local_hash = enumerate_records(&temp.store).unwrap()[0].hash.clone();
+        let server = TestServer::start(vec![doc_response()]);
+        let account = test_account(&server.origin);
+        let other = test_account("https://other.invalid");
+        write_records_ledger(
+            &temp.store,
+            &other,
+            BTreeMap::from([(
+                enumerate_records(&temp.store).unwrap()[0].id.clone(),
+                local_hash,
+            )]),
+        );
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("sync mismatch");
+        assert_eq!(summary.created, 1);
+        assert!(summary
+            .ledger_diagnostics
+            .iter()
+            .any(|line| line.contains("different Cloud account")));
+        assert_eq!(server.finish().len(), 1);
+        let state = load_sync_state(&temp.store).expect("overwritten ledger");
+        assert_eq!(state.account, account_fp(&account));
+    }
+
+    #[test]
+    fn canary_probe_handles_404_variants_and_sha_mismatch() {
+        // The real server answers a missing Cloud KB document with
+        // RESOURCE_NOT_FOUND; the probe must invalidate the ledger and resend.
+        let temp = TempStore::new();
+        let _written = note(&temp.store, "Canary note", "Canary body", "note");
+        let server = TestServer::start(vec![
+            TestReply::status_json(
+                404,
+                json!({
+                    "schema": "noesora.error/v1",
+                    "code": "RESOURCE_NOT_FOUND",
+                    "message": "not found",
+                }),
+            ),
+            doc_response(),
+        ]);
+        let account = test_account(&server.origin);
+        let record = enumerate_records(&temp.store).unwrap()[0].clone();
+        write_records_ledger(
+            &temp.store,
+            &account,
+            BTreeMap::from([(record.id.clone(), record.hash.clone())]),
+        );
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("missing 404");
+        assert_eq!(summary.created, 1);
+        let requests = server.finish();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET", "PUT"]
+        );
+
+        // A specific missing-document 404 invalidates the ledger and resends.
+        let temp = TempStore::new();
+        let _written = note(&temp.store, "Missing doc", "Missing body", "note");
+        let server = TestServer::start(vec![
+            TestReply::status_json(
+                404,
+                json!({
+                    "schema": "noesora.error/v1",
+                    "code": "DOCUMENT_NOT_FOUND",
+                    "message": "document missing",
+                }),
+            ),
+            doc_response(),
+        ]);
+        let account = test_account(&server.origin);
+        let record = enumerate_records(&temp.store).unwrap()[0].clone();
+        write_records_ledger(
+            &temp.store,
+            &account,
+            BTreeMap::from([(record.id.clone(), record.hash.clone())]),
+        );
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("missing doc");
+        assert_eq!(summary.created, 1);
+        let requests = server.finish();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET", "PUT"]
+        );
+
+        // A 200 document with a different sha256 invalidates the ledger.
+        let temp = TempStore::new();
+        let _written = note(&temp.store, "Changed remote", "Changed remote body", "note");
+        let server = TestServer::start(vec![
+            TestReply::json(json!({
+                "schema": "noesora.cloud-kb.document/v1",
+                "sha256": format!("sha256:{}", "0".repeat(64)),
+            })),
+            doc_response(),
+        ]);
+        let account = test_account(&server.origin);
+        let record = enumerate_records(&temp.store).unwrap()[0].clone();
+        write_records_ledger(
+            &temp.store,
+            &account,
+            BTreeMap::from([(record.id.clone(), record.hash.clone())]),
+        );
+        let summary =
+            sync_with_token(&temp.store, &account, "fixture-access-token").expect("remote sha");
+        assert_eq!(summary.created, 1);
+        let requests = server.finish();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.method.as_str())
+                .collect::<Vec<_>>(),
+            ["GET", "PUT"]
+        );
+    }
+
+    #[test]
+    fn cloud_sync_command_skips_when_lock_held() {
+        let temp = TempStore::new();
+        let guard = super::super::sync_lock::acquire(&temp.store)
+            .expect("acquire lock")
+            .expect("lock available");
+        let output = sync(&temp.store, true, false).expect("skipped sync");
+        assert_eq!(output.payload["ok"], true);
+        assert_eq!(output.payload["command"], "cloud sync");
+        assert_eq!(output.payload["skipped"], "another sync is running");
+        assert_eq!(output.exit, ExitCode::SUCCESS);
+        assert!(output.text.contains("skipped"));
+        drop(guard);
+        assert!(!temp.store.root().join("cloud/sync.lock").exists());
+    }
+
+    #[test]
+    fn cloud_sync_recovers_stale_lock_and_releases_on_error() {
+        let temp = TempStore::new();
+        let cloud_dir = temp.store.root().join("cloud");
+        fs::create_dir_all(&cloud_dir).unwrap();
+        let lock = cloud_dir.join("sync.lock");
+        fs::write(&lock, "pid=4294967295\nstarted=1\n").unwrap();
+        let error = sync(&temp.store, true, false).expect_err("login required after recovery");
+        assert_eq!(error.code, "CLOUD_LOGIN_REQUIRED");
+        assert!(!lock.exists(), "lock must be released on error paths");
     }
 
     #[test]
@@ -1095,7 +1797,8 @@ mod tests {
             &account,
             "fixture-access-token",
             false,
-            |store, _api, _token| {
+            false,
+            |store, _api, _token, _account, _force_full| {
                 let state = load_sync_state(store).expect("state written before brain");
                 assert!(state.records.contains_key(&written.id));
                 assert_eq!(sync_state_info(store).pending_records, Some(0));
@@ -1116,7 +1819,10 @@ mod tests {
             &account,
             "fixture-access-token",
             false,
-            |_store, _api, _token| Err(CloudError::new("BRAIN_FAILED", "brain failed")),
+            false,
+            |_store, _api, _token, _account, _force_full| {
+                Err(CloudError::new("BRAIN_FAILED", "brain failed"))
+            },
         )
         .expect_err("brain error is returned");
         assert_eq!(error.code, "BRAIN_FAILED");
@@ -1131,9 +1837,14 @@ mod tests {
         note(&temp.store, "Json sync note", "Json sync body", "note");
         let server = TestServer::start(vec![doc_response(), TestReply::json(json!({}))]);
         let account = test_account(&server.origin);
-        let output =
-            sync_with_credentials(&temp.store, &account, "fixture-access-token", show_progress)
-                .expect("sync succeeds");
+        let output = sync_with_credentials(
+            &temp.store,
+            &account,
+            "fixture-access-token",
+            show_progress,
+            false,
+        )
+        .expect("sync succeeds");
         assert_eq!(output.exit, ExitCode::SUCCESS, "{}", output.payload);
         assert_eq!(server.finish().len(), 2);
     }

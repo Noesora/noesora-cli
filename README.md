@@ -163,10 +163,11 @@ Everything is local-only until you connect. Local commands, local MCP, and sessi
 noesora cloud connect      # OAuth device grant; tokens go to the OS keyring
 noesora cloud status
 noesora cloud sync         # one-way: sends notes/handoffs and brain nodes; never pulls or deletes
+noesora cloud sync --full  # force a full resend of every record, node, and edge
 noesora cloud logout
 ```
 
-`cloud sync` is idempotent. It sends local `note` and `handoff` records as Cloud KB documents, then sessions, messages, and passages as Brain nodes and structural edges. No local embedding vectors are uploaded. On macOS, optional autosync uses a per-user LaunchAgent that stores no credentials:
+`cloud sync` is idempotent. It sends local `note` and `handoff` records as Cloud KB documents, then sessions, messages, and passages as Brain nodes and structural edges. Local ledgers record what has already been sent, so repeat runs skip unchanged records, nodes, and edges. If another sync is already running, an overlapping sync skips its work and exits with status 0. `--full` forces a full resend. No local embedding vectors are uploaded. On macOS, optional autosync uses a per-user LaunchAgent that stores no credentials:
 
 ```bash
 noesora cloud autosync enable | status | disable

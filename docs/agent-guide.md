@@ -210,7 +210,7 @@ one-way sync. Tokens are never written to files or environment variables.
 
 ```bash
 noesora cloud status
-noesora cloud sync
+noesora cloud sync [--full]
 noesora cloud autosync status|enable|disable   # macOS LaunchAgent, cloud sync every 60s
 noesora cloud logout
 ```
@@ -306,7 +306,7 @@ Cloud and app commands (network only for these):
 ```text
 noesora cloud connect [--api-origin <URL>]
 noesora cloud status
-noesora cloud sync
+noesora cloud sync [--full]
 noesora cloud autosync enable
 noesora cloud autosync status
 noesora cloud autosync disable
