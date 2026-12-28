@@ -21,6 +21,8 @@ pub(crate) const CREDENTIAL_SCHEMA: &str = "noesora.cloud-credential/v1";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const REFRESH_GRANT: &str = "refresh_token";
 const REFRESH_SKEW_SECONDS: u64 = 60;
+const STATUS_BILLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const STATUS_BILLING_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -559,7 +561,11 @@ where
     F: Fn(&CloudApi, &str) -> Result<Value, CloudError>,
 {
     let token = access_token_for(credentials, account)?;
-    let api = CloudApi::new(&account.api_origin)?;
+    let api = CloudApi::new_with_timeouts(
+        &account.api_origin,
+        STATUS_BILLING_CONNECT_TIMEOUT,
+        STATUS_BILLING_TIMEOUT,
+    )?;
     let value = fetch_billing(&api, &token)?;
     super::app::format_billing_status(&value)
 }
