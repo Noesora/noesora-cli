@@ -119,6 +119,9 @@ pub(crate) enum AppCommand {
         /// Maximum documents to return (Cloud KB default 20, maximum 100).
         #[arg(long)]
         limit: Option<usize>,
+        /// Filter by project.
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Read one Cloud KB document by doc_id.
     Get {
@@ -351,7 +354,11 @@ pub(crate) fn run_app(command: AppCommand, json_output: bool) -> ExitCode {
     };
     let result = match command {
         AppCommand::Status => app::status(&store),
-        AppCommand::List { offset, limit } => app::list(&store, offset, limit),
+        AppCommand::List {
+            offset,
+            limit,
+            project,
+        } => app::list(&store, offset, limit, project.as_deref()),
         AppCommand::Get { doc_id } => app::get(&store, &doc_id),
         AppCommand::Search { query, mode } => app::search(&store, &query, &mode),
         AppCommand::Create {

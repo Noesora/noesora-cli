@@ -323,7 +323,7 @@ noesora cloud logout
 noesora cloud mcp
 noesora app open [--print]
 noesora app status
-noesora app list [--offset <N>] [--limit <N>]
+noesora app list [--offset <N>] [--limit <N>] [--project <P>]
 noesora app get <DOC_ID>
 noesora app search <QUERY> [--mode hybrid|text|semantic]
 noesora app create --title <T> [--file <PATH> | --stdin | BODY...]
@@ -344,6 +344,8 @@ Notes:
 - `search --mode hybrid` does not exist for local search. Hybrid (`hybrid`
   default, plus `text` and `semantic`) exists only on Cloud KB search
   (`noesora app search` / `kb_search`).
+- `noesora app list` returns `total` (all matching documents) and
+  `next_offset`; `--project` filters server-side.
 - Local `note`, CLI `remember`, CLI `handoff`, and the MCP `note`/`remember`/
   `handoff` tools all upsert by identity (project + title); reusing a canonical
   title updates the record in place. `records` is a shorthand for `records ls`.

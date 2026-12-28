@@ -18,6 +18,7 @@ use super::{app_doc_id, CloudError, CloudOutput, DEFAULT_APP_ORIGIN};
 pub(crate) const MAX_TITLE_UTF16_UNITS: usize = 200;
 pub(crate) const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_LIST_LIMIT: usize = 100;
+pub(crate) const MAX_PROJECT_BYTES: usize = 16 * 1024;
 
 pub(crate) struct CreatedDocument {
     pub(crate) document: Value,
@@ -55,10 +56,12 @@ pub(crate) fn list(
     store: &Store,
     offset: Option<usize>,
     limit: Option<usize>,
+    project: Option<&str>,
 ) -> Result<CloudOutput, CloudError> {
     validate_limit(limit)?;
+    validate_project(project)?;
     let (api, token) = connected(store)?;
-    list_with(&api, &token, offset, limit)
+    list_with(&api, &token, offset, limit, project)
 }
 
 pub(crate) fn get(store: &Store, doc_id: &str) -> Result<CloudOutput, CloudError> {
@@ -515,9 +518,11 @@ fn list_with(
     token: &str,
     offset: Option<usize>,
     limit: Option<usize>,
+    project: Option<&str>,
 ) -> Result<CloudOutput, CloudError> {
     validate_limit(limit)?;
-    let value = api.list_documents(token, offset, limit)?;
+    validate_project(project)?;
+    let value = api.list_documents(token, offset, limit, project)?;
     let text = pretty(&value)?;
     Ok(CloudOutput::success("app list", value, text))
 }
@@ -553,6 +558,24 @@ pub(crate) fn validate_limit(limit: Option<usize>) -> Result<(), CloudError> {
             "INVALID_ARGUMENT",
             "Cloud KB document limit must be between 1 and 100.",
         ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_project(project: Option<&str>) -> Result<(), CloudError> {
+    if let Some(project) = project {
+        if project.trim().is_empty() || project.contains('\0') {
+            return Err(CloudError::new(
+                "INVALID_ARGUMENT",
+                "Cloud KB project must be non-empty.",
+            ));
+        }
+        if project.len() > MAX_PROJECT_BYTES {
+            return Err(CloudError::new(
+                "INVALID_ARGUMENT",
+                "Cloud KB project must be at most 16384 bytes.",
+            ));
+        }
     }
     Ok(())
 }
@@ -855,11 +878,22 @@ mod tests {
     fn bad_arguments_fail_before_login_or_network() {
         let temp = TempStore::new();
         assert_eq!(
-            list(&temp.store, None, Some(0)).unwrap_err().code,
+            list(&temp.store, None, Some(0), None).unwrap_err().code,
             "INVALID_ARGUMENT"
         );
         assert_eq!(
-            list(&temp.store, None, Some(MAX_LIST_LIMIT + 1))
+            list(&temp.store, None, Some(MAX_LIST_LIMIT + 1), None)
+                .unwrap_err()
+                .code,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(
+            list(&temp.store, None, None, Some("")).unwrap_err().code,
+            "INVALID_ARGUMENT"
+        );
+        let oversized_project = "p".repeat(MAX_PROJECT_BYTES + 1);
+        assert_eq!(
+            list(&temp.store, None, None, Some(&oversized_project))
                 .unwrap_err()
                 .code,
             "INVALID_ARGUMENT"
@@ -880,7 +914,7 @@ mod tests {
             "INVALID_ARGUMENT"
         );
         assert_eq!(
-            list(&temp.store, None, None).unwrap_err().code,
+            list(&temp.store, None, None, None).unwrap_err().code,
             "CLOUD_LOGIN_REQUIRED"
         );
     }
@@ -975,6 +1009,7 @@ mod tests {
         let list_response = json!({
             "schema": "noesora.cloud-kb.document-list/v1",
             "documents": [],
+            "total": 0,
             "next_offset": null,
         });
         let get_response = document(&doc_id, "Fixture", "Body");
@@ -992,9 +1027,11 @@ mod tests {
         ]);
         let api = CloudApi::new(&server.origin).expect("API client");
 
-        let list_out = list_with(&api, "fixture-access-token", Some(4), Some(5)).expect("list");
+        let list_out =
+            list_with(&api, "fixture-access-token", Some(4), Some(5), Some("demo")).expect("list");
         assert_eq!(list_out.payload["schema"], list_response["schema"]);
         assert_eq!(list_out.payload["documents"], list_response["documents"]);
+        assert_eq!(list_out.payload["total"], list_response["total"]);
         assert_eq!(list_out.payload["next_offset"], Value::Null);
         assert_eq!(list_out.payload["command"], "app list");
         let parsed: Value = serde_json::from_str(&list_out.text).expect("pretty list text");
@@ -1019,6 +1056,7 @@ mod tests {
         let query = query_fields(&format!("?{query}"));
         assert_eq!(query["offset"], "4");
         assert_eq!(query["limit"], "5");
+        assert_eq!(query["project"], "demo");
         assert_eq!(requests[1].path, format!("/v1/me/kb/documents/{doc_id}"));
         let (path, query) = requests[2].path.split_once('?').expect("search query");
         assert_eq!(path, "/v1/me/kb/search");
