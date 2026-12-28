@@ -20,7 +20,7 @@ use super::api::CloudApi;
 use super::auth::{self, CloudAccountV1, CredentialStore, OsCredentialStore};
 use super::CloudError;
 
-const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. The kb tools are read-only: they search and read only the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. Sign-in is two steps: call connect, show the user the returned verification link and user code, wait for them to authorize, then call connect_status (optionally with wait_seconds) until it returns status connected; the token is stored in the OS keyring and the kb tools become enabled. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, run that connect flow or tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
+const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. The kb tools are read-only: they search and read only the signed-in user's own personal Cloud knowledge base. The brain tools brain_status and brain_graph are read-only and only describe the signed-in user's own Cloud Brain; brain_graph --project filters the already-fetched nodes client-side. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. Sign-in is two steps: call connect, show the user the returned verification link and user code, wait for them to authorize, then call connect_status (optionally with wait_seconds) until it returns status connected; the token is stored in the OS keyring and the kb tools become enabled. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, run that connect flow or tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
 const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents. billing_overview reads the plan, usage, credits, and invoices and never changes payment, credit, or invoice records. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. If kb_create_document returns DOCUMENT_REVISION_MISMATCH, do not overwrite or retry with changed content; report the conflict to the user. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, stop and tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
 
 pub(crate) fn run() -> ExitCode {
@@ -146,6 +146,31 @@ struct KbCreateDocumentArgs {
 struct BillingOverviewArgs {}
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct BrainStatusArgs {}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BrainGraphArgs {
+    /// Maximum nodes to fetch (1 to 400; server default 200).
+    #[serde(default)]
+    limit: Option<u16>,
+    /// Node kind: session, message, passage, document, or chunk.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Restrict the fetched graph to one session ID.
+    #[serde(default)]
+    session_id: Option<String>,
+    /// Center the graph on one node ID.
+    #[serde(default)]
+    focus: Option<String>,
+    /// Include semantic similarity edges (true/false; defaults to the server default).
+    #[serde(default)]
+    semantic: Option<bool>,
+    /// Filter the fetched graph nodes by project client-side after the request.
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ConnectArgs {
     /// Optional HTTPS Cloud API origin. Defaults to the configured Noesora Cloud origin.
     #[serde(default)]
@@ -265,6 +290,48 @@ impl CloudMcp {
         };
         api_call(account, api, self.credentials.clone(), move |api, token| {
             api.get_document(token, &doc_id)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read the personal Cloud Brain status. Returns the Cloud API response JSON unchanged: schema, counts (sessions, messages, passages, documents, chunks), edge_count, last_synced_at, and vector_index. This tool is read-only and never syncs or changes the brain."
+    )]
+    async fn brain_status(&self, Parameters(_args): Parameters<BrainStatusArgs>) -> CallToolResult {
+        let (account, api) = match self.connected() {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+        api_call(account, api, self.credentials.clone(), move |api, token| {
+            api.get_brain_status(token)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read the personal Cloud Brain graph. Returns the Cloud API response JSON unchanged: schema, nodes (node_id, kind, title, excerpt, project, degree, metadata), edges, counts, total_nodes, truncated, semantic_edges, and last_synced_at. Optional filters: limit (1-400), kind (session, message, passage, document, chunk), session_id, focus, and semantic (true/false). The project parameter filters the already-fetched nodes client-side after the request and is not sent to the server. This tool is read-only and never syncs or changes the brain."
+    )]
+    async fn brain_graph(&self, Parameters(args): Parameters<BrainGraphArgs>) -> CallToolResult {
+        let query = super::api::BrainGraphQuery {
+            limit: args.limit,
+            kind: args.kind,
+            session_id: args.session_id,
+            focus: args.focus,
+            semantic: args.semantic,
+        };
+        if let Err(error) = super::brain::validate_graph_query(&query) {
+            return invalid_argument(&error.message);
+        }
+        if let Err(error) = super::brain::validate_project(args.project.as_deref()) {
+            return invalid_argument(&error.message);
+        }
+        let project = args.project;
+        let (account, api) = match self.connected() {
+            Ok(pair) => pair,
+            Err(result) => return result,
+        };
+        api_call(account, api, self.credentials.clone(), move |api, token| {
+            super::brain::fetch_graph(api, token, &query, project.as_deref())
         })
         .await
     }
@@ -576,7 +643,7 @@ fn connected_result(account: &CloudAccountV1) -> (String, Value) {
             "api_origin": account.api_origin,
             "issuer": account.issuer,
             "client_id": account.client_id,
-            "message": "Cloud connected. kb_search, kb_list_documents, and kb_get_document are now enabled.",
+            "message": "Cloud connected. kb_search, kb_list_documents, kb_get_document, brain_status, and brain_graph are now enabled.",
         }),
     )
 }
@@ -702,6 +769,8 @@ mod tests {
         assert_eq!(
             names,
             [
+                "brain_graph",
+                "brain_status",
                 "connect",
                 "connect_status",
                 "kb_get_document",
@@ -870,6 +939,105 @@ mod tests {
     }
 
     #[test]
+    fn brain_tools_read_live_api_and_filter_graph_project_client_side() {
+        let status_response = json!({
+            "schema": "noesora.brain.status/v1",
+            "counts": {
+                "sessions": 1,
+                "messages": 2,
+                "passages": 3,
+                "documents": 0,
+                "chunks": 0,
+            },
+            "edge_count": 4,
+            "last_synced_at": null,
+            "vector_index": "unavailable",
+        });
+        let graph_response = json!({
+            "schema": "noesora.brain.graph/v1",
+            "nodes": [
+                {"node_id": "session:s1", "kind": "session", "project": "alpha"},
+                {"node_id": "session:s2", "kind": "session", "project": "beta"},
+            ],
+            "edges": [],
+            "counts": {
+                "sessions": 2,
+                "messages": 0,
+                "passages": 0,
+                "documents": 0,
+                "chunks": 0,
+            },
+            "total_nodes": 2,
+            "truncated": false,
+            "semantic_edges": "disabled",
+            "last_synced_at": null,
+        });
+        let server = TestServer::start(vec![
+            TestReply::json(status_response.clone()),
+            TestReply::json(graph_response.clone()),
+        ]);
+        let account = test_account(&server.origin);
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(
+                    &account,
+                    "fixture-access-token",
+                    u64::MAX - 1,
+                    Some("refresh"),
+                ),
+            )
+            .expect("seed memory credential");
+        let api = CloudApi::new(&server.origin).expect("API client");
+        let temp = TempStore::new();
+        let mcp = CloudMcp::new(temp.store.clone(), Some(account), Some(api), credentials);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let status = runtime.block_on(mcp.brain_status(Parameters(BrainStatusArgs {})));
+        assert_eq!(status.is_error, Some(false));
+        assert_eq!(status.structured_content, Some(status_response));
+        let graph = runtime.block_on(mcp.brain_graph(Parameters(BrainGraphArgs {
+            limit: Some(40),
+            kind: Some("session".to_owned()),
+            session_id: Some("s 1".to_owned()),
+            focus: Some("session:s1".to_owned()),
+            semantic: Some(false),
+            project: Some("alpha".to_owned()),
+        })));
+        assert_eq!(graph.is_error, Some(false));
+        let graph_body = graph.structured_content.expect("graph structured body");
+        assert_eq!(graph_body["schema"], "noesora.brain.graph/v1");
+        assert_eq!(graph_body["nodes"].as_array().expect("nodes").len(), 1);
+        assert_eq!(graph_body["nodes"][0]["node_id"], "session:s1");
+        assert_eq!(graph_body["total_nodes"], 1);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/v1/me/brain/status");
+        let (path, query) = requests[1]
+            .path
+            .split_once('?')
+            .expect("brain graph query string");
+        assert_eq!(path, "/v1/me/brain/graph");
+        let query = query_fields(&format!("?{query}"));
+        assert_eq!(query["limit"], "40");
+        assert_eq!(query["kind"], "session");
+        assert_eq!(query["session_id"], "s 1");
+        assert_eq!(query["focus"], "session:s1");
+        assert_eq!(query["semantic"], "false");
+        assert!(!query.contains_key("project"));
+        for request in &requests {
+            assert_eq!(request.method, "GET");
+            assert_eq!(
+                request.headers.get("authorization").map(String::as_str),
+                Some("Bearer fixture-access-token")
+            );
+        }
+    }
+
+    #[test]
     fn invalid_arguments_return_structured_errors_without_any_network_call() {
         let server = TestServer::start(vec![]);
         let account = test_account(&server.origin);
@@ -912,6 +1080,28 @@ mod tests {
             limit: Some(0),
         })));
         assert_eq!(bad_limit.is_error, Some(true));
+        let bad_brain_limit = runtime.block_on(mcp.brain_graph(Parameters(BrainGraphArgs {
+            limit: Some(401),
+            kind: None,
+            session_id: None,
+            focus: None,
+            semantic: None,
+            project: None,
+        })));
+        assert_eq!(bad_brain_limit.is_error, Some(true));
+        assert_eq!(
+            bad_brain_limit.structured_content.unwrap()["code"],
+            "INVALID_ARGUMENT"
+        );
+        let bad_brain_kind = runtime.block_on(mcp.brain_graph(Parameters(BrainGraphArgs {
+            limit: None,
+            kind: Some("bogus".to_owned()),
+            session_id: None,
+            focus: None,
+            semantic: None,
+            project: None,
+        })));
+        assert_eq!(bad_brain_kind.is_error, Some(true));
         assert!(server.finish().is_empty());
     }
 

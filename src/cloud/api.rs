@@ -39,6 +39,15 @@ pub(crate) enum PutOutcome {
     Conflict(CloudError),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BrainGraphQuery {
+    pub(crate) limit: Option<u16>,
+    pub(crate) kind: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) focus: Option<String>,
+    pub(crate) semantic: Option<bool>,
+}
+
 #[derive(Serialize)]
 struct DocumentWrite<'a> {
     schema: &'static str,
@@ -182,6 +191,55 @@ impl CloudApi {
             }
             _ => Err(public_error(status, &value, None)),
         }
+    }
+
+    pub(crate) fn get_brain_status(&self, token: &str) -> Result<Value, CloudError> {
+        self.get_json("/v1/me/brain/status", Some(token))
+    }
+
+    pub(crate) fn get_brain_graph(
+        &self,
+        token: &str,
+        query: &BrainGraphQuery,
+    ) -> Result<Value, CloudError> {
+        let mut url = self.endpoint("/v1/me/brain/graph")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(kind) = query.kind.as_deref() {
+                pairs.append_pair("kind", kind);
+            }
+            if let Some(session_id) = query.session_id.as_deref() {
+                pairs.append_pair("session_id", session_id);
+            }
+            if let Some(focus) = query.focus.as_deref() {
+                pairs.append_pair("focus", focus);
+            }
+            if let Some(semantic) = query.semantic {
+                pairs.append_pair("semantic", if semantic { "true" } else { "false" });
+            }
+        }
+        if url.query() == Some("") {
+            url.set_query(None);
+        }
+        self.get_json_url(url, Some(token))
+    }
+
+    pub(crate) fn get_brain_node(&self, token: &str, node_id: &str) -> Result<Value, CloudError> {
+        if node_id.is_empty() || node_id.contains('\0') {
+            return Err(CloudError::new(
+                "INVALID_ARGUMENT",
+                "Brain node IDs must be non-empty and contain no NUL.",
+            ));
+        }
+        let mut url = self.endpoint("/v1/me/brain/nodes/")?;
+        url.path_segments_mut()
+            .map_err(|_| CloudError::new("CLOUD_INTEGRITY", "Cloud endpoint is invalid."))?
+            .pop_if_empty()
+            .push(node_id);
+        self.get_json_url(url, Some(token))
     }
 
     pub(crate) fn post_brain_sync(

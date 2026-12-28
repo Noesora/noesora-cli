@@ -16,6 +16,7 @@ pub(crate) mod api;
 pub(crate) mod app;
 pub(crate) mod auth;
 pub(crate) mod autosync;
+pub(crate) mod brain;
 pub(crate) mod brain_sync;
 pub(crate) mod local;
 pub(crate) mod mcp;
@@ -58,6 +59,38 @@ pub(crate) enum AutosyncCommand {
     Disable,
     /// Show autosync state, loaded state, paths, and last log line.
     Status,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum BrainCommand {
+    /// Show Cloud Brain counts, edge count, last sync time, and vector index status.
+    Status,
+    /// Read the Cloud Brain graph; --project filters the fetched nodes client-side.
+    Graph {
+        /// Maximum nodes to fetch (1 to 400; server default 200).
+        #[arg(long)]
+        limit: Option<u16>,
+        /// Node kind: session, message, passage, document, or chunk.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Restrict the fetched graph to one session ID.
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+        /// Center the graph on one node ID.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Include semantic similarity edges (true/false; defaults to the server default).
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = clap::value_parser!(bool))]
+        semantic: Option<bool>,
+        /// Filter the fetched graph nodes by project after the request (not a server filter).
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Read one Cloud Brain node by node_id.
+    Node {
+        /// Brain node ID from `noesora brain graph`, such as session:s1 or passage:p1.
+        node_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -198,6 +231,44 @@ pub(crate) fn run(command: CloudCommand, json_output: bool) -> ExitCode {
         },
         CloudCommand::Logout => auth::logout(&store),
         CloudCommand::Mcp => unreachable!("handled above"),
+    };
+    match result {
+        Ok(output) => emit_output(json_output, output),
+        Err(err) => emit_error(json_output, err),
+    }
+}
+
+pub(crate) fn run_brain(command: BrainCommand, json_output: bool) -> ExitCode {
+    let store = match crate::config::open_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return emit_error(
+                json_output,
+                CloudError::new("CLOUD_LOCAL_STORE", err.to_string()),
+            )
+        }
+    };
+    let result = match command {
+        BrainCommand::Status => brain::status(&store),
+        BrainCommand::Graph {
+            limit,
+            kind,
+            session_id,
+            focus,
+            semantic,
+            project,
+        } => brain::graph(
+            &store,
+            api::BrainGraphQuery {
+                limit,
+                kind,
+                session_id,
+                focus,
+                semantic,
+            },
+            project,
+        ),
+        BrainCommand::Node { node_id } => brain::node(&store, &node_id),
     };
     match result {
         Ok(output) => emit_output(json_output, output),

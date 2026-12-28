@@ -4,8 +4,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use noesora_engine::Store;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::{CloudError, CloudOutput};
 
@@ -103,6 +104,10 @@ pub(crate) fn disable(store: &Store) -> Result<CloudOutput, CloudError> {
 pub(crate) fn status(store: &Store) -> Result<CloudOutput, CloudError> {
     let plist = plist_path()?;
     let log_path = log_path(store)?;
+    status_for(&plist, &log_path)
+}
+
+fn status_for(plist: &Path, log_path: &Path) -> Result<CloudOutput, CloudError> {
     let enabled = plist.exists();
     let loaded = enabled
         && ProcessCommand::new("launchctl")
@@ -110,7 +115,10 @@ pub(crate) fn status(store: &Store) -> Result<CloudOutput, CloudError> {
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false);
-    let last_log_line = last_log_line(&log_path);
+    let last_log_line = last_log_line(log_path);
+    let log_modified_at = log_modified_at(log_path);
+    let last_result = last_json_result(log_path);
+    let last_error = last_error(last_result.as_ref());
     let text = format!(
         "Cloud autosync: {}. Label: {}. Plist: {}. Log: {}.",
         if loaded {
@@ -134,6 +142,9 @@ pub(crate) fn status(store: &Store) -> Result<CloudOutput, CloudError> {
             "interval_seconds": AUTOSYNC_INTERVAL_SECONDS,
             "log_path": log_path,
             "last_log_line": last_log_line,
+            "log_modified_at": log_modified_at,
+            "last_result": last_result,
+            "last_error": last_error,
         }),
         text,
     ))
@@ -218,6 +229,30 @@ fn last_log_line(path: &Path) -> Option<String> {
         .map(|line| line.chars().take(300).collect())
 }
 
+fn log_modified_at(path: &Path) -> Option<String> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    Some(DateTime::<Utc>::from(modified).to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+fn last_json_result(path: &Path) -> Option<Value> {
+    let text = fs::read_to_string(path).ok()?;
+    text.lines().rev().find_map(|line| {
+        let value: Value = serde_json::from_str(line.trim()).ok()?;
+        value.is_object().then_some(value)
+    })
+}
+
+fn last_error(result: Option<&Value>) -> Option<Value> {
+    let result = result?;
+    if result.get("ok") != Some(&Value::Bool(false)) {
+        return None;
+    }
+    Some(json!({
+        "code": result.get("code").cloned().unwrap_or(Value::Null),
+        "error": result.get("error").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +284,73 @@ mod tests {
         );
         assert!(contents.contains("/tmp/a&amp;b/noesora"));
         assert!(contents.contains("/tmp/log&amp;x/autosync.log"));
+    }
+
+    #[test]
+    fn status_reports_log_mtime_last_result_and_last_error() {
+        let temp = crate::cloud::test_support::TempStore::new();
+        let plist = temp.path.join("missing.plist");
+        let log = temp.path.join("autosync.log");
+        fs::write(
+            &log,
+            concat!(
+                "cloud sync: syncing records... 0/1\n",
+                "{\"ok\":true,\"command\":\"cloud sync\",\"created\":1,\"failed\":0}\n",
+                "cloud sync: syncing records... 1/1\n",
+                "{\"ok\":false,\"command\":\"cloud sync\",\"created\":0,\"failed\":2,\"code\":\"CLOUD_SYNC_INCOMPLETE\",\"error\":\"2 record(s) failed.\"}\n",
+                "cloud sync: partial line"
+            ),
+        )
+        .expect("write autosync log");
+
+        let output = status_for(&plist, &log).expect("autosync status");
+        assert_eq!(output.payload["ok"], true);
+        assert_eq!(output.payload["command"], "cloud autosync status");
+        assert_eq!(output.payload["enabled"], false);
+        assert_eq!(output.payload["loaded"], false);
+        assert_eq!(output.payload["log_path"], json!(log));
+        let modified = output.payload["log_modified_at"]
+            .as_str()
+            .expect("RFC3339 log mtime");
+        chrono::DateTime::parse_from_rfc3339(modified).expect("RFC3339 log modified_at");
+        assert_eq!(
+            output.payload["last_result"],
+            json!({
+                "ok": false,
+                "command": "cloud sync",
+                "created": 0,
+                "failed": 2,
+                "code": "CLOUD_SYNC_INCOMPLETE",
+                "error": "2 record(s) failed.",
+            })
+        );
+        assert_eq!(
+            output.payload["last_error"],
+            json!({"code": "CLOUD_SYNC_INCOMPLETE", "error": "2 record(s) failed."})
+        );
+        assert_eq!(output.payload["last_log_line"], "cloud sync: partial line");
+
+        fs::write(
+            &log,
+            "cloud sync: progress\n{\"ok\":true,\"created\":0,\"failed\":0}\n",
+        )
+        .expect("write successful log");
+        let success = status_for(&plist, &log).expect("successful autosync status");
+        assert_eq!(success.payload["last_result"]["ok"], true);
+        assert_eq!(success.payload["last_error"], Value::Null);
+
+        // Missing or unreadable/partial logs must not crash status.
+        let missing = status_for(&plist, &temp.path.join("absent.log")).expect("missing log");
+        assert_eq!(missing.payload["log_modified_at"], Value::Null);
+        assert_eq!(missing.payload["last_result"], Value::Null);
+        assert_eq!(missing.payload["last_error"], Value::Null);
+        assert_eq!(missing.payload["last_log_line"], Value::Null);
+
+        let partial = temp.path.join("partial.log");
+        fs::write(&partial, "not json\n{\"ok\":false,").expect("write partial log");
+        let partial = status_for(&plist, &partial).expect("partial log status");
+        assert!(partial.payload["log_modified_at"].is_string());
+        assert_eq!(partial.payload["last_result"], Value::Null);
+        assert_eq!(partial.payload["last_error"], Value::Null);
     }
 }

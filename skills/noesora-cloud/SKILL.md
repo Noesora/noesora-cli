@@ -1,6 +1,6 @@
 ---
 name: noesora-cloud
-description: Use the signed-in Noesora Cloud account from the CLI or MCP for personal Cloud KB notes, cited search, usage, and read-only billing. Use when the user asks about their Noesora Cloud notes, Cloud KB, cloud memory search, cloud usage, or cloud billing.
+description: Use the signed-in Noesora Cloud account from the CLI or MCP for personal Cloud KB notes, cited search, usage, read-only billing, and the read-only Cloud Brain. Use when the user asks about their Noesora Cloud notes, Cloud KB, Cloud Brain, brain graph, cloud memory search, cloud usage, or cloud billing.
 ---
 
 # Noesora Cloud
@@ -17,7 +17,8 @@ Run `noesora app status` (add `--json` for scripts). If Cloud is not connected, 
 - Create a note: `noesora app create --title "<title>" --stdin` (or `--file <path>` or positional body). Create only. The same title and Markdown returns the same document with `unchanged: true`; different bytes are a new document. Never claim the CLI can update or delete a Cloud document.
 - Billing: `noesora app billing`. Read-only plan, usage, payment method, credits, and invoices. Never claim a payment action; no payment write exists.
 - Sync local notes, handoffs, sessions, messages, and passages: `noesora cloud sync`. It is one-way push only: `note` and `handoff` records sync as Cloud KB documents, and `session`, `message`, and `passage` records sync as Brain nodes. Local snapshot files and local embedding vectors are not uploaded; Atlas auto-embeds node text.
-- Background sync: `noesora cloud autosync status|enable|disable`. Check status first; enable installs a macOS LaunchAgent that runs `cloud sync` every 60 seconds. Never claim autosync is enabled unless status says loaded.
+- Background sync: `noesora cloud autosync status|enable|disable`. Check status first; enable installs a macOS LaunchAgent that runs `cloud sync` every 60 seconds. Never claim autosync is enabled unless status says loaded. Status reports the log path, `log_modified_at` (RFC3339), the last JSON log line as `last_result`, and `last_error` when that result has `ok: false`.
+- Read the Cloud Brain: `noesora brain status`, `noesora brain graph [--limit 1-400] [--kind session|message|passage|document|chunk] [--session-id <ID>] [--focus <NODE_ID>] [--semantic [true|false]] [--project <P>]`, and `noesora brain node <NODE_ID>`. All three are read-only and never sync, create, update, or delete brain data. `--project` filters the already-fetched graph nodes client-side after the request; it is not a server filter, so raise `--limit` if needed. Use `brain graph` to discover node IDs such as `session:s1` or `passage:p1` before `brain node`.
 
 Every command accepts `--json`. Failures are one JSON object with `ok: false`, `code`, and `error`, exit 2.
 
@@ -64,7 +65,7 @@ Run `noesora app mcp` as the one MCP server for the full premium surface:
 
 It exposes `kb_search`, `kb_list_documents`, `kb_get_document`, `kb_create_document`, and `billing_overview`. `kb_create_document` only creates documents; it never updates or deletes documents. `billing_overview` is read-only. `kb_search` accepts a mode of `hybrid`, `text`, or `semantic` and defaults to `hybrid`.
 
-`noesora cloud mcp` is a separate read-only server exposing `kb_search`, `kb_list_documents`, and `kb_get_document`, plus `connect` and `connect_status` for the two-step sign-in below. Its kb tools never create, update, or delete documents. Its `kb_search` also defaults to `hybrid`.
+`noesora cloud mcp` is a separate read-only server exposing `kb_search`, `kb_list_documents`, and `kb_get_document`, the read-only Cloud Brain tools `brain_status` and `brain_graph`, plus `connect` and `connect_status` for the two-step sign-in below. Its kb and brain tools never create, update, or delete anything. Its `kb_search` also defaults to `hybrid`. `brain_graph` takes the same optional `limit`, `kind`, `session_id`, `focus`, `semantic`, and client-side `project` filters as the CLI; `brain node` is CLI-only.
 
 ## Connect from an agent (MCP device grant)
 

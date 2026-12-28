@@ -192,9 +192,13 @@ The bridge serves Cloud memory/tooling (`kb_search`, `memory_search`,
    `connected` and enables the Cloud KB tools.
 
 `noesora cloud mcp` is the local read-only Cloud MCP server that carries this
-flow (`kb_search`, `kb_list_documents`, `kb_get_document`, `connect`,
-`connect_status`). `noesora app mcp` adds `kb_create_document` (create-only)
-and read-only `billing_overview`.
+flow (`kb_search`, `kb_list_documents`, `kb_get_document`, read-only
+`brain_status`, read-only `brain_graph`, `connect`, `connect_status`).
+`brain_graph` accepts optional `limit` (1-400), `kind` (`session`, `message`,
+`passage`, `document`, `chunk`), `session_id`, `focus`, `semantic`
+(`true`/`false`), and `project`; `project` filters the already-fetched nodes
+client-side. `noesora app mcp` adds `kb_create_document` (create-only) and
+read-only `billing_overview`.
 
 ## Real command list
 
@@ -252,6 +256,10 @@ noesora app search <QUERY> [--mode hybrid|text|semantic]
 noesora app create --title <T> [--file <PATH> | --stdin | BODY...]
 noesora app billing
 noesora app mcp
+noesora brain status
+noesora brain graph [--limit <1-400>] [--kind session|message|passage|document|chunk]
+  [--session-id <ID>] [--focus <NODE_ID>] [--semantic [true|false]] [--project <P>]
+noesora brain node <NODE_ID>
 ```
 
 Notes:
@@ -267,3 +275,9 @@ Notes:
   disabled roots. `sync` imports only enabled roots.
 - Cloud KB documents are create-only from the CLI; there is no update or
   delete. `cloud sync` is a one-way, idempotent push.
+- The `noesora brain` commands are read-only Cloud Brain inspection: `status`
+  returns counts, edge count, last sync time, and vector index state; `graph`
+  returns nodes and edges; `node` returns one node by ID. `--project` on
+  `brain graph` filters the fetched nodes client-side, not on the server.
+  `brain node` exists in the CLI only; the local Cloud MCP exposes
+  `brain_status` and `brain_graph`.
