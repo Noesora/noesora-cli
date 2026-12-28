@@ -133,9 +133,10 @@ fn help_discovers_optional_cloud_and_its_subcommands() {
     assert!(text.contains("cloud"), "{text}");
     assert!(text.contains("noesora cloud connect"), "{text}");
     assert!(
-        text.contains("Only Cloud and app commands use the network"),
+        text.contains("Only Cloud, app, and brain commands use the network"),
         "{text}"
     );
+    assert!(text.contains("noesora brain --help"), "{text}");
 
     let cloud_help = output(
         &mut bin(&home, &cwd).args(["cloud", "--help"]),
@@ -152,6 +153,91 @@ fn help_discovers_optional_cloud_and_its_subcommands() {
     );
     assert!(connect_help.status.success());
     assert!(String::from_utf8_lossy(&connect_help.stdout).contains("--api-origin"));
+}
+
+#[test]
+fn brain_commands_are_discoverable_require_login_and_reject_bad_arguments() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    init(&home, &cwd);
+
+    let top_help = output(&mut bin(&home, &cwd).arg("--help"), "top-level help");
+    assert!(top_help.status.success());
+    let text = String::from_utf8(top_help.stdout).expect("UTF-8 help");
+    assert!(text.contains("brain"), "{text}");
+    assert!(text.contains("noesora brain --help"), "{text}");
+
+    let brain_help = output(
+        &mut bin(&home, &cwd).args(["brain", "--help"]),
+        "brain help",
+    );
+    assert!(brain_help.status.success());
+    let text = String::from_utf8(brain_help.stdout).expect("UTF-8 brain help");
+    for command in ["status", "graph", "node"] {
+        assert!(text.contains(command), "missing {command}: {text}");
+    }
+    let graph_help = output(
+        &mut bin(&home, &cwd).args(["brain", "graph", "--help"]),
+        "brain graph help",
+    );
+    assert!(graph_help.status.success());
+    let text = String::from_utf8(graph_help.stdout).expect("UTF-8 graph help");
+    for flag in [
+        "--limit",
+        "--kind",
+        "--session-id",
+        "--focus",
+        "--semantic",
+        "--project",
+    ] {
+        assert!(text.contains(flag), "missing {flag}: {text}");
+    }
+    assert!(
+        text.contains("client") || text.contains("client-side"),
+        "project filter must be described as client-side: {text}"
+    );
+
+    for args in [
+        vec!["brain", "status", "--json"],
+        vec!["brain", "graph", "--json"],
+        vec!["brain", "node", "passage:p1", "--json"],
+    ] {
+        let (out, value) = json_output(&mut bin(&home, &cwd).args(&args), "brain login required");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        assert_eq!(value["ok"], false, "{args:?}");
+        assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED", "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+    }
+
+    let cases: [(&[&str], &str); 5] = [
+        (
+            &["brain", "graph", "--limit", "0", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (
+            &["brain", "graph", "--limit", "401", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (
+            &["brain", "graph", "--kind", "bogus", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (
+            &["brain", "graph", "--project", "", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (&["brain", "node", "", "--json"], "INVALID_ARGUMENT"),
+    ];
+    for (args, expected) in cases {
+        let (out, value) = json_output(&mut bin(&home, &cwd).args(args), "brain invalid argument");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        assert_eq!(value["ok"], false, "{args:?}");
+        assert_eq!(value["code"], expected, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+    }
 }
 
 #[test]
@@ -308,6 +394,8 @@ fn cloud_mcp_starts_unauthenticated_and_exposes_two_step_connect() {
     assert_eq!(
         names,
         [
+            "brain_graph",
+            "brain_status",
             "connect",
             "connect_status",
             "kb_get_document",
