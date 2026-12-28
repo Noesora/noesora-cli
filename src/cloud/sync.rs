@@ -31,6 +31,7 @@ const DOCUMENT_ID_DOMAIN: &[u8] = b"noesora.cloud-kb.doc-id/v1\0";
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct SyncSummary {
     pub(crate) created: usize,
+    pub(crate) updated: usize,
     pub(crate) unchanged: usize,
     pub(crate) failed: usize,
     pub(crate) records: usize,
@@ -68,6 +69,17 @@ struct RecordRow {
     title: String,
     path: String,
     hash: String,
+}
+
+/// Outcome of syncing one local record to the Cloud KB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncedRecord {
+    /// The record created its Cloud KB document.
+    Created,
+    /// The document already existed with different content and was rewritten.
+    Updated,
+    /// The document already held the same content.
+    Unchanged,
 }
 
 pub(crate) fn sync(store: &Store, json_output: bool) -> Result<CloudOutput, CloudError> {
@@ -161,6 +173,7 @@ where
     let records = enumerate_records(store)?;
     let mut summary = SyncSummary {
         created: 0,
+        updated: 0,
         unchanged: 0,
         failed: 0,
         records: records.len(),
@@ -183,15 +196,19 @@ where
         pacer.step();
         let doc_id = doc_id_for_record(&record.id);
         match sync_record(store, &api, token, &record, &doc_id) {
-            Ok(PutOutcome::Created(_)) => {
+            Ok(SyncedRecord::Created) => {
                 summary.created += 1;
                 summary.synced_hashes.insert(record.id, record.hash);
             }
-            Ok(PutOutcome::Unchanged(_)) => {
+            Ok(SyncedRecord::Updated) => {
+                summary.updated += 1;
+                summary.synced_hashes.insert(record.id, record.hash);
+            }
+            Ok(SyncedRecord::Unchanged) => {
                 summary.unchanged += 1;
                 summary.synced_hashes.insert(record.id, record.hash);
             }
-            Ok(PutOutcome::Conflict(error)) | Err(error) => {
+            Err(error) => {
                 summary.failed += 1;
                 summary.errors.push(SyncRecordError {
                     record_id: record.id,
@@ -266,7 +283,7 @@ fn sync_record(
     token: &str,
     record: &RecordRow,
     doc_id: &str,
-) -> Result<PutOutcome, CloudError> {
+) -> Result<SyncedRecord, CloudError> {
     if !matches!(record.kind.as_str(), "note" | "handoff") {
         return Err(CloudError::new(
             "UNSUPPORTED_RECORD_KIND",
@@ -282,7 +299,42 @@ fn sync_record(
     })?;
     let cloud_title = sanitize_cloud_title(&record.title);
     validate_document(&cloud_title, markdown)?;
-    api.put_document(token, doc_id, &cloud_title, markdown)
+    match api.put_document(token, doc_id, &cloud_title, markdown)? {
+        PutOutcome::Created(_) => Ok(SyncedRecord::Created),
+        PutOutcome::Unchanged(_) => Ok(SyncedRecord::Unchanged),
+        PutOutcome::Conflict(error) if error.code == "DOCUMENT_REVISION_MISMATCH" => {
+            update_existing_document(api, token, doc_id, &cloud_title, markdown)
+        }
+        PutOutcome::Conflict(error) => Err(error),
+    }
+}
+
+/// Rewrite a Cloud KB document that exists with an outdated revision.
+///
+/// The document write endpoint only creates: an identical write is reported as
+/// unchanged and differing content is reported as a conflict. When the conflict
+/// reports a document revision mismatch, the existing document is read to
+/// obtain its current revision, and the new canonical Markdown is written as an
+/// update based on that revision.
+fn update_existing_document(
+    api: &CloudApi,
+    token: &str,
+    doc_id: &str,
+    title: &str,
+    markdown: &str,
+) -> Result<SyncedRecord, CloudError> {
+    let existing = api.get_document(token, doc_id)?;
+    let base_revision = existing
+        .get("revision")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            CloudError::new(
+                "CLOUD_INTEGRITY",
+                "Existing Cloud KB document is missing its revision.",
+            )
+        })?;
+    api.update_document(token, doc_id, title, markdown, base_revision)?;
+    Ok(SyncedRecord::Updated)
 }
 
 fn read_canonical_bytes(store: &Store, record: &RecordRow) -> Result<Vec<u8>, CloudError> {
@@ -435,7 +487,7 @@ fn load_sync_state(store: &Store) -> Option<SyncStateV1> {
 }
 
 /// Persist the confirmed-sync ledger after a sync run. Only records that
-/// reached the Cloud KB (created or unchanged) are listed, so anything
+/// reached the Cloud KB (created, updated, or unchanged) are listed, so anything
 /// missing or changed since counts as pending.
 pub(crate) fn write_sync_state(store: &Store, summary: &SyncSummary) -> Result<(), CloudError> {
     let state = SyncStateV1 {
@@ -473,9 +525,10 @@ pub(crate) fn sync_state_info(store: &Store) -> SyncStateInfo {
 
 pub(crate) fn summary_text(summary: &SyncSummary) -> String {
     format!(
-        "Cloud sync: {} records, {} created, {} unchanged, {} failed; brain {} nodes, {} edges, {} failed batches.",
+        "Cloud sync: {} records, {} created, {} updated, {} unchanged, {} failed; brain {} nodes, {} edges, {} failed batches.",
         summary.records,
         summary.created,
+        summary.updated,
         summary.unchanged,
         summary.failed,
         summary.nodes_created + summary.nodes_updated + summary.nodes_unchanged,
@@ -590,6 +643,20 @@ mod tests {
         )
     }
 
+    fn existing_document_response(revision: u64) -> TestReply {
+        TestReply::json(json!({
+            "schema": "noesora.cloud-kb.document/v1",
+            "revision": revision,
+        }))
+    }
+
+    fn update_document_response(revision: u64) -> TestReply {
+        TestReply::json(json!({
+            "schema": "noesora.cloud-kb.document/v1",
+            "revision": revision,
+        }))
+    }
+
     #[test]
     fn sync_reports_created_unchanged_and_conflict_then_continues() {
         let temp = TempStore::new();
@@ -609,12 +676,15 @@ mod tests {
             doc_response(),
             TestReply::status_json(200, json!({})),
             conflict_response(),
+            existing_document_response(4),
+            conflict_response(),
         ]);
         let account = test_account(&server.origin);
         let summary = sync_with_token(&temp.store, &account, "fixture-access-token")
             .expect("complete sync with one conflict");
         assert_eq!(summary.records, 3);
         assert_eq!(summary.created, 1);
+        assert_eq!(summary.updated, 0);
         assert_eq!(summary.unchanged, 1);
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.errors.len(), 1);
@@ -627,6 +697,7 @@ mod tests {
         assert_eq!(output.payload["ok"], false);
         assert_eq!(output.payload["command"], "cloud sync");
         assert_eq!(output.payload["created"], 1);
+        assert_eq!(output.payload["updated"], 0);
         assert_eq!(output.payload["unchanged"], 1);
         assert_eq!(output.payload["failed"], 1);
         assert_eq!(output.payload["records"], 3);
@@ -636,17 +707,28 @@ mod tests {
         assert_eq!(output.exit, ExitCode::from(2));
 
         let requests = server.finish();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 5);
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, ["PUT", "PUT", "PUT", "GET", "PUT"]);
+        let expected_indices = [0usize, 1, 2, 2, 2];
         for (index, request) in requests.iter().enumerate() {
-            assert_eq!(request.method, "PUT");
             assert_eq!(
                 request.path,
-                format!("/v1/me/kb/documents/{}", doc_id_for_record(&ids[index]))
+                format!(
+                    "/v1/me/kb/documents/{}",
+                    doc_id_for_record(&ids[expected_indices[index]])
+                )
             );
             assert_eq!(
                 request.headers.get("authorization").map(String::as_str),
                 Some("Bearer fixture-access-token")
             );
+        }
+
+        for (index, request) in requests.iter().enumerate().take(3) {
             assert!(request
                 .headers
                 .get("content-type")
@@ -661,6 +743,178 @@ mod tests {
             assert_eq!(body["markdown"], expected_markdown);
             assert!(expected_markdown.starts_with("---\n"));
         }
+
+        assert!(requests[3].body.is_empty());
+
+        assert!(requests[4]
+            .headers
+            .get("content-type")
+            .is_some_and(|value| value.starts_with("application/json")));
+        let update_body: Value =
+            serde_json::from_slice(&requests[4].body).expect("update body JSON");
+        let update_object = update_body.as_object().expect("update object");
+        assert_eq!(update_object.len(), 4);
+        assert_eq!(update_body["schema"], "noesora.cloud-kb.document-update/v1");
+        let (title, write) = by_id.get(&ids[2]).expect("write by id");
+        assert_eq!(update_body["title"], title.as_str());
+        let expected_markdown = fs::read_to_string(&write.path).expect("canonical markdown");
+        assert_eq!(update_body["markdown"], expected_markdown);
+        assert_eq!(update_body["base_revision"], 4);
+    }
+
+    #[test]
+    fn changed_record_is_updated_in_place_with_base_revision() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Changed note", "Changed body", "note");
+        let server = TestServer::start(vec![
+            conflict_response(),
+            existing_document_response(7),
+            update_document_response(8),
+        ]);
+        let account = test_account(&server.origin);
+        let summary = sync_with_token(&temp.store, &account, "fixture-access-token")
+            .expect("sync updates the existing document in place");
+        assert_eq!(summary.records, 1);
+        assert_eq!(summary.created, 0);
+        assert_eq!(summary.updated, 1);
+        assert_eq!(summary.unchanged, 0);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.errors.is_empty());
+        assert!(summary.synced_hashes.contains_key(&written.id));
+        assert!(summary_text(&summary)
+            .contains("1 records, 0 created, 1 updated, 0 unchanged, 0 failed"));
+        write_sync_state(&temp.store, &summary).expect("write sync state");
+        assert_eq!(sync_state_info(&temp.store).pending_records, Some(0));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, ["PUT", "GET", "PUT"]);
+        let expected_path = format!("/v1/me/kb/documents/{}", doc_id_for_record(&written.id));
+        for request in &requests {
+            assert_eq!(request.path, expected_path);
+        }
+
+        let write_body: Value = serde_json::from_slice(&requests[0].body).expect("write body JSON");
+        let write_object = write_body.as_object().expect("write object");
+        assert_eq!(write_object.len(), 3);
+        assert_eq!(write_body["schema"], "noesora.cloud-kb.document-write/v1");
+        assert_eq!(write_body["title"], "Changed note");
+        let expected_markdown = fs::read_to_string(&written.path).expect("canonical markdown");
+        assert_eq!(write_body["markdown"], expected_markdown);
+
+        assert!(requests[1].body.is_empty());
+
+        let update_body: Value =
+            serde_json::from_slice(&requests[2].body).expect("update body JSON");
+        let update_object = update_body.as_object().expect("update object");
+        assert_eq!(update_object.len(), 4);
+        assert_eq!(update_body["schema"], "noesora.cloud-kb.document-update/v1");
+        assert_eq!(update_body["title"], write_body["title"]);
+        assert_eq!(update_body["markdown"], write_body["markdown"]);
+        assert_eq!(update_body["base_revision"], 7);
+    }
+
+    #[test]
+    fn update_conflict_keeps_record_failed() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Conflicting note", "Conflicting body", "note");
+        let server = TestServer::start(vec![
+            conflict_response(),
+            existing_document_response(3),
+            conflict_response(),
+        ]);
+        let account = test_account(&server.origin);
+        let summary = sync_with_token(&temp.store, &account, "fixture-access-token")
+            .expect("update conflict is reported per record");
+        assert_eq!(summary.updated, 0);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.errors.len(), 1);
+        assert_eq!(summary.errors[0].code, "DOCUMENT_REVISION_MISMATCH");
+        assert_eq!(summary.errors[0].http_status, Some(409));
+        assert!(!summary.synced_hashes.contains_key(&written.id));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, ["PUT", "GET", "PUT"]);
+
+        let output = sync_output(summary);
+        assert_eq!(output.payload["ok"], false);
+        assert_eq!(output.exit, ExitCode::from(2));
+    }
+
+    #[test]
+    fn missing_document_after_conflict_is_surfaced() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Missing note", "Missing body", "note");
+        let server = TestServer::start(vec![
+            conflict_response(),
+            TestReply::status_json(
+                404,
+                json!({
+                    "schema": "noesora.error/v1",
+                    "code": "RESOURCE_NOT_FOUND",
+                    "message": "The requested resource was not found.",
+                }),
+            ),
+        ]);
+        let account = test_account(&server.origin);
+        let summary = sync_with_token(&temp.store, &account, "fixture-access-token")
+            .expect("missing document is reported per record");
+        assert_eq!(summary.updated, 0);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.errors.len(), 1);
+        assert_eq!(summary.errors[0].code, "RESOURCE_NOT_FOUND");
+        assert_eq!(summary.errors[0].http_status, Some(404));
+        assert!(!summary.synced_hashes.contains_key(&written.id));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, ["PUT", "GET"]);
+    }
+
+    #[test]
+    fn create_path_sends_single_write_and_counts_created() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Fresh note", "Fresh body", "note");
+        let server = TestServer::start(vec![doc_response()]);
+        let account = test_account(&server.origin);
+        let summary = sync_with_token(&temp.store, &account, "fixture-access-token")
+            .expect("sync creates the document");
+        assert_eq!(summary.records, 1);
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.updated, 0);
+        assert_eq!(summary.unchanged, 0);
+        assert_eq!(summary.failed, 0);
+        assert!(summary.synced_hashes.contains_key(&written.id));
+        assert!(summary_text(&summary)
+            .contains("1 records, 1 created, 0 updated, 0 unchanged, 0 failed"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(
+            requests[0].path,
+            format!("/v1/me/kb/documents/{}", doc_id_for_record(&written.id))
+        );
+        let write_body: Value = serde_json::from_slice(&requests[0].body).expect("write body JSON");
+        let write_object = write_body.as_object().expect("write object");
+        assert_eq!(write_object.len(), 3);
+        assert_eq!(write_body["schema"], "noesora.cloud-kb.document-write/v1");
+        assert_eq!(write_body["title"], "Fresh note");
+        let expected_markdown = fs::read_to_string(&written.path).expect("canonical markdown");
+        assert_eq!(write_body["markdown"], expected_markdown);
     }
 
     #[test]

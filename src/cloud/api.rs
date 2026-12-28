@@ -15,6 +15,7 @@ use super::CloudError;
 
 pub(crate) const AUTH_METADATA_SCHEMA: &str = "noesora.auth-metadata/v1";
 pub(crate) const DOCUMENT_WRITE_SCHEMA: &str = "noesora.cloud-kb.document-write/v1";
+pub(crate) const DOCUMENT_UPDATE_SCHEMA: &str = "noesora.cloud-kb.document-update/v1";
 
 #[derive(Clone)]
 pub(crate) struct CloudApi {
@@ -53,6 +54,14 @@ struct DocumentWrite<'a> {
     schema: &'static str,
     title: &'a str,
     markdown: &'a str,
+}
+
+#[derive(Serialize)]
+struct DocumentUpdate<'a> {
+    schema: &'static str,
+    title: &'a str,
+    markdown: &'a str,
+    base_revision: u64,
 }
 
 impl CloudApi {
@@ -189,6 +198,37 @@ impl CloudApi {
                 let error = public_error(status, &value, Some("DOCUMENT_REVISION_MISMATCH"));
                 Ok(PutOutcome::Conflict(error))
             }
+            _ => Err(public_error(status, &value, None)),
+        }
+    }
+
+    pub(crate) fn update_document(
+        &self,
+        token: &str,
+        doc_id: &str,
+        title: &str,
+        markdown: &str,
+        base_revision: u64,
+    ) -> Result<Value, CloudError> {
+        if !is_doc_id(doc_id) {
+            return Err(invalid_document_id());
+        }
+        let url = self.endpoint(&format!("/v1/me/kb/documents/{doc_id}"))?;
+        let body = DocumentUpdate {
+            schema: DOCUMENT_UPDATE_SCHEMA,
+            title,
+            markdown,
+            base_revision,
+        };
+        let response = self.send(Method::PUT, url, Some(token), Some(&body))?;
+        let (status, value) = read_json(status_and_body(response)?)?;
+        match status {
+            200 => Ok(value),
+            409 => Err(public_error(
+                status,
+                &value,
+                Some("DOCUMENT_REVISION_MISMATCH"),
+            )),
             _ => Err(public_error(status, &value, None)),
         }
     }
