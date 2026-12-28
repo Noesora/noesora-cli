@@ -21,7 +21,7 @@ use super::auth::{self, CloudAccountV1, CredentialStore, OsCredentialStore};
 use super::CloudError;
 
 const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. The kb tools are read-only: they search and read only the signed-in user's own personal Cloud knowledge base. The brain tools brain_status and brain_graph are read-only and only describe the signed-in user's own Cloud Brain; brain_graph --project filters the already-fetched nodes client-side. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. Sign-in is two steps: call connect, show the user the returned verification link and user code, wait for them to authorize, then call connect_status (optionally with wait_seconds) until it returns status connected; the token is stored in the OS keyring and the kb tools become enabled. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, run that connect flow or tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
-const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents. billing_overview reads the plan, usage, credits, and invoices and never changes payment, credit, or invoice records. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. If kb_create_document returns DOCUMENT_REVISION_MISMATCH, do not overwrite or retry with changed content; report the conflict to the user. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, stop and tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
+const APP_INSTRUCTIONS: &str = "Noesora personal Cloud KB app control. This server searches, reads, and creates documents only in the signed-in user's own personal Cloud knowledge base. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. kb_create_document only creates a new document; it never updates or deletes documents. billing_overview reads the plan, usage, credits, and invoices and never changes payment, credit, or invoice records. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. If kb_create_document returns DOCUMENT_REVISION_MISMATCH, do not overwrite or retry with changed content; report the conflict to the user. feedback_submit sends feedback, a ticket, or a dispute to the Noesora Cloud team; it requires explicit boolean consent flags consent_share_identity and consent_share_context, and the agent must obtain explicit user consent before setting either to true (both default to false; never share identity or context without explicit user consent). feedback_list is read-only and lists the user's own Cloud feedback tickets. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, stop and tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
 
 pub(crate) fn run() -> ExitCode {
     emit_run(serve())
@@ -169,6 +169,38 @@ struct BrainGraphArgs {
     #[serde(default)]
     project: Option<String>,
 }
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FeedbackReferenceArgs {
+    /// Content hash of the cited record, sha256:<64 lowercase hex>.
+    sha256: String,
+    /// Zero-based start byte offset of the cited span.
+    span_start: u64,
+    /// Zero-based end byte offset of the cited span.
+    span_end: u64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FeedbackSubmitArgs {
+    /// Feedback kind: feedback, ticket, or dispute.
+    kind: String,
+    /// Feedback category, at most 64 UTF-16 code units.
+    category: String,
+    /// One-line feedback summary, at most 200 UTF-16 code units.
+    summary: String,
+    /// Feedback details, at most 8192 UTF-16 code units.
+    details: String,
+    /// Explicit user consent to share the Cloud account identity. Must be obtained from the user before setting true.
+    consent_share_identity: bool,
+    /// Explicit user consent to share details and any cited reference. Must be obtained from the user before setting true.
+    consent_share_context: bool,
+    /// Optional cited record reference used by disputes.
+    #[serde(default)]
+    reference: Option<FeedbackReferenceArgs>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct FeedbackListArgs {}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ConnectArgs {
@@ -568,6 +600,57 @@ impl AppMcp {
             self.api.clone(),
             self.credentials.clone(),
             move |api, token| api.get_billing_overview(token),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Submit feedback, a ticket, or a dispute to the Noesora Cloud team. Requires kind (feedback, ticket, or dispute), category, summary, details, and explicit boolean consent flags consent_share_identity and consent_share_context. Consent rule: the agent MUST obtain explicit user consent before setting consent_share_identity or consent_share_context to true; both default to false and sharing identity or context without explicit user consent is forbidden. Optional reference (sha256, span_start, span_end) cites a record for disputes. Returns the Cloud API response JSON unchanged: schema, ticket_number, status, created_at."
+    )]
+    async fn feedback_submit(
+        &self,
+        Parameters(args): Parameters<FeedbackSubmitArgs>,
+    ) -> CallToolResult {
+        let reference = args
+            .reference
+            .map(|reference| super::feedback::FeedbackReference {
+                sha256: reference.sha256,
+                span_start: reference.span_start,
+                span_end: reference.span_end,
+            });
+        let request = match super::feedback::validate_submit(super::feedback::SubmitFields {
+            kind: &args.kind,
+            category: &args.category,
+            summary: &args.summary,
+            details: &args.details,
+            consent_share_identity: args.consent_share_identity,
+            consent_share_context: args.consent_share_context,
+            reference,
+        }) {
+            Ok(request) => request,
+            Err(error) => return invalid_argument(&error.message),
+        };
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.submit_feedback(token, &request),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "List your own Cloud feedback tickets. Returns the Cloud API response JSON unchanged: schema and tickets (ticket_number, kind, category, summary, status, created_at). This tool is read-only."
+    )]
+    async fn feedback_list(
+        &self,
+        Parameters(_args): Parameters<FeedbackListArgs>,
+    ) -> CallToolResult {
+        api_call(
+            self.account.clone(),
+            self.api.clone(),
+            self.credentials.clone(),
+            move |api, token| api.list_tickets(token),
         )
         .await
     }
@@ -1184,6 +1267,8 @@ mod tests {
             names,
             [
                 "billing_overview",
+                "feedback_list",
+                "feedback_submit",
                 "kb_create_document",
                 "kb_get_document",
                 "kb_list_documents",
@@ -1200,6 +1285,9 @@ mod tests {
         assert!(instructions.contains("noesora cloud connect"));
         assert!(instructions.contains("kb_list_documents"));
         assert!(instructions.contains("DOCUMENT_REVISION_MISMATCH"));
+        assert!(instructions.contains("consent_share_identity"));
+        assert!(instructions.contains("consent_share_context"));
+        assert!(instructions.contains("explicit user consent"));
         for tool in router.list_all() {
             assert!(
                 !tool.name.contains("delete") && !tool.name.contains("update"),
@@ -1596,5 +1684,191 @@ mod tests {
         assert_eq!(requests[3].path, "/oauth/token");
         assert_eq!(requests[4].path, "/oauth/token");
         assert!(credentials.load(&origin).expect("load").is_none());
+    }
+
+    #[test]
+    fn app_feedback_submit_and_list_call_feedback_routes() {
+        let submit_response = json!({
+            "schema": "noesora.feedback-ticket/v1",
+            "ticket_number": 11,
+            "status": "open",
+            "created_at": "2026-12-28T00:00:00.000Z",
+        });
+        let list_response = json!({
+            "schema": "noesora.feedback-ticket-list/v1",
+            "tickets": [{
+                "ticket_number": 11,
+                "kind": "dispute",
+                "category": "accuracy",
+                "summary": "Wrong citation span",
+                "status": "open",
+                "created_at": "2026-12-28T00:00:00.000Z",
+            }],
+        });
+        let server = TestServer::start(vec![
+            TestReply::status_json(201, submit_response.clone()),
+            TestReply::json(list_response.clone()),
+        ]);
+        let account = test_account(&server.origin);
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(
+                    &account,
+                    "fixture-access-token",
+                    u64::MAX - 1,
+                    Some("refresh"),
+                ),
+            )
+            .expect("seed memory credential");
+        let api = CloudApi::new(&server.origin).expect("API client");
+        let mcp = AppMcp::new(account, api, credentials);
+        let runtime = connect_runtime();
+
+        let sha256 = format!("sha256:{}", "e".repeat(64));
+        let submitted = runtime.block_on(mcp.feedback_submit(Parameters(FeedbackSubmitArgs {
+            kind: "dispute".to_owned(),
+            category: "accuracy".to_owned(),
+            summary: "Wrong citation span".to_owned(),
+            details: "The span points to the wrong paragraph.".to_owned(),
+            consent_share_identity: true,
+            consent_share_context: true,
+            reference: Some(FeedbackReferenceArgs {
+                sha256: sha256.clone(),
+                span_start: 0,
+                span_end: 5,
+            }),
+        })));
+        assert_eq!(submitted.is_error, Some(false));
+        assert_eq!(submitted.structured_content, Some(submit_response));
+
+        let listed = runtime.block_on(mcp.feedback_list(Parameters(FeedbackListArgs {})));
+        assert_eq!(listed.is_error, Some(false));
+        assert_eq!(listed.structured_content, Some(list_response));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/me/feedback");
+        assert_eq!(
+            requests[0].headers.get("authorization").map(String::as_str),
+            Some("Bearer fixture-access-token")
+        );
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("feedback body JSON");
+        assert_eq!(
+            body,
+            json!({
+                "schema": "noesora.feedback/v1",
+                "kind": "dispute",
+                "category": "accuracy",
+                "summary": "Wrong citation span",
+                "details": "The span points to the wrong paragraph.",
+                "consent_share_identity": true,
+                "consent_share_context": true,
+                "reference": {
+                    "sha256": sha256,
+                    "span_start": 0,
+                    "span_end": 5,
+                },
+            })
+        );
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].path, "/v1/me/tickets");
+        assert_eq!(
+            requests[1].headers.get("authorization").map(String::as_str),
+            Some("Bearer fixture-access-token")
+        );
+    }
+
+    #[test]
+    fn app_feedback_submit_rejects_invalid_arguments_and_requires_explicit_consent() {
+        let server = TestServer::start(vec![]);
+        let account = test_account(&server.origin);
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let api = CloudApi::new(&server.origin).expect("API client");
+        let mcp = AppMcp::new(account, api, credentials);
+        let runtime = connect_runtime();
+
+        let cases = [
+            ("other", "bug", "summary", "details", None),
+            ("feedback", "  ", "summary", "details", None),
+            ("feedback", "bug", &"s".repeat(201), "details", None),
+            ("feedback", "bug", "summary", &"d".repeat(8193), None),
+            (
+                "dispute",
+                "bug",
+                "summary",
+                "details",
+                Some(FeedbackReferenceArgs {
+                    sha256: "not-a-digest".to_owned(),
+                    span_start: 0,
+                    span_end: 1,
+                }),
+            ),
+            (
+                "dispute",
+                "bug",
+                "summary",
+                "details",
+                Some(FeedbackReferenceArgs {
+                    sha256: format!("sha256:{}", "a".repeat(64)),
+                    span_start: 5,
+                    span_end: 4,
+                }),
+            ),
+        ];
+        for (kind, category, summary, details, reference) in cases {
+            let result = runtime.block_on(mcp.feedback_submit(Parameters(FeedbackSubmitArgs {
+                kind: kind.to_owned(),
+                category: category.to_owned(),
+                summary: summary.to_owned(),
+                details: details.to_owned(),
+                consent_share_identity: false,
+                consent_share_context: false,
+                reference,
+            })));
+            assert_eq!(result.is_error, Some(true), "{kind} {category}");
+            assert_eq!(
+                result.structured_content.expect("error body")["code"],
+                "INVALID_ARGUMENT"
+            );
+        }
+        assert!(server.finish().is_empty());
+
+        // Omitting either consent boolean must fail deserialization so the
+        // handler is never reached and nothing is submitted.
+        let missing_consents = json!({
+            "kind": "feedback",
+            "category": "bug",
+            "summary": "summary",
+            "details": "details",
+        });
+        assert!(serde_json::from_value::<FeedbackSubmitArgs>(missing_consents).is_err());
+        let missing_context = json!({
+            "kind": "feedback",
+            "category": "bug",
+            "summary": "summary",
+            "details": "details",
+            "consent_share_identity": false,
+        });
+        assert!(serde_json::from_value::<FeedbackSubmitArgs>(missing_context).is_err());
+        let missing_identity = json!({
+            "kind": "feedback",
+            "category": "bug",
+            "summary": "summary",
+            "details": "details",
+            "consent_share_context": false,
+        });
+        assert!(serde_json::from_value::<FeedbackSubmitArgs>(missing_identity).is_err());
+        let explicit_false = json!({
+            "kind": "feedback",
+            "category": "bug",
+            "summary": "summary",
+            "details": "details",
+            "consent_share_identity": false,
+            "consent_share_context": false,
+        });
+        assert!(serde_json::from_value::<FeedbackSubmitArgs>(explicit_false).is_ok());
     }
 }

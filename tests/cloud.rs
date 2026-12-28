@@ -133,10 +133,11 @@ fn help_discovers_optional_cloud_and_its_subcommands() {
     assert!(text.contains("cloud"), "{text}");
     assert!(text.contains("noesora cloud connect"), "{text}");
     assert!(
-        text.contains("Only Cloud, app, and brain commands use the network"),
+        text.contains("Only Cloud, app, brain, and feedback commands use the network"),
         "{text}"
     );
     assert!(text.contains("noesora brain --help"), "{text}");
+    assert!(text.contains("noesora feedback --help"), "{text}");
 
     let cloud_help = output(
         &mut bin(&home, &cwd).args(["cloud", "--help"]),
@@ -646,6 +647,12 @@ fn cloud_premium_skill_manifest_documents_commands_and_citations() {
         "noesora app create",
         "noesora app billing",
         "noesora app mcp",
+        "noesora feedback submit",
+        "noesora feedback list",
+        "feedback_submit",
+        "consent_share_identity",
+        "consent_share_context",
+        "explicit user consent",
         "doc_sha256",
         "no_evidence",
         "never updates or deletes",
@@ -721,4 +728,183 @@ fn query_help_describes_query_and_mcp_help_lists_tools() {
         assert!(mcp_text.contains(tool), "missing {tool}: {mcp_text}");
     }
     assert!(mcp_text.contains("MCP-only"), "{mcp_text}");
+}
+
+fn feedback_commands_are_in_help_and_validate_before_login_or_network() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    init(&home, &cwd);
+
+    let help = output(&mut bin(&home, &cwd).arg("--help"), "top-level help");
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).expect("UTF-8 help");
+    assert!(text.contains("feedback"), "{text}");
+
+    let feedback_help = output(
+        &mut bin(&home, &cwd).args(["feedback", "--help"]),
+        "feedback help",
+    );
+    assert!(feedback_help.status.success());
+    let text = String::from_utf8(feedback_help.stdout).expect("UTF-8 feedback help");
+    for command in ["submit", "list"] {
+        assert!(text.contains(command), "missing {command}: {text}");
+    }
+
+    let submit_help = output(
+        &mut bin(&home, &cwd).args(["feedback", "submit", "--help"]),
+        "feedback submit help",
+    );
+    assert!(submit_help.status.success());
+    let text = String::from_utf8(submit_help.stdout).expect("UTF-8 submit help");
+    for flag in [
+        "--category",
+        "--summary",
+        "--body",
+        "--file",
+        "--stdin",
+        "--consent-share-identity",
+        "--consent-share-context",
+        "--reference-sha256",
+        "--span-start",
+        "--span-end",
+    ] {
+        assert!(text.contains(flag), "missing {flag}: {text}");
+    }
+
+    let (list, value) = json_output(
+        &mut bin(&home, &cwd).args(["feedback", "list", "--json"]),
+        "feedback list JSON without an account",
+    );
+    assert_eq!(list.status.code(), Some(2), "{list:?}");
+    assert!(list.stderr.is_empty(), "{list:?}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
+    assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
+
+    let base = [
+        "feedback",
+        "submit",
+        "feedback",
+        "--category",
+        "bug",
+        "--summary",
+        "Summary",
+    ];
+    let mut args = base.to_vec();
+    args.extend(["--body", "Details", "--json"]);
+    let (submit, value) = json_output(
+        &mut bin(&home, &cwd).args(args),
+        "feedback submit JSON without an account",
+    );
+    assert_eq!(submit.status.code(), Some(2), "{submit:?}");
+    assert!(submit.stderr.is_empty(), "{submit:?}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
+    assert_eq!(String::from_utf8_lossy(&submit.stdout).lines().count(), 1);
+
+    let dir = fixture.dir("files");
+    let details_file = dir.join("details.txt");
+    fs::write(&details_file, "Details from file").expect("write details file");
+    let mut args = base.to_vec();
+    args.extend([
+        "--file",
+        details_file.to_str().expect("UTF-8 path"),
+        "--consent-share-identity",
+        "--consent-share-context",
+        "--json",
+    ]);
+    let (submit, value) = json_output(
+        &mut bin(&home, &cwd).args(args),
+        "feedback submit file details without an account",
+    );
+    assert_eq!(submit.status.code(), Some(2), "{submit:?}");
+    assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
+
+    let reference_sha = format!("sha256:{}", "a".repeat(64));
+    let partial_reference = [
+        "feedback",
+        "submit",
+        "dispute",
+        "--category",
+        "bug",
+        "--summary",
+        "Summary",
+        "--body",
+        "Details",
+        "--reference-sha256",
+        &reference_sha,
+        "--json",
+    ];
+    let (out, value) = json_output(
+        &mut bin(&home, &cwd).args(partial_reference),
+        "feedback submit partial reference",
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(value["code"], "INVALID_ARGUMENT");
+
+    let bad_reference = [
+        "feedback",
+        "submit",
+        "dispute",
+        "--category",
+        "bug",
+        "--summary",
+        "Summary",
+        "--body",
+        "Details",
+        "--reference-sha256",
+        "sha256:NOTHEX",
+        "--span-start",
+        "0",
+        "--span-end",
+        "1",
+        "--json",
+    ];
+    let (out, value) = json_output(
+        &mut bin(&home, &cwd).args(bad_reference),
+        "feedback submit bad reference",
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(value["code"], "INVALID_ARGUMENT");
+
+    let mut too_many = base.to_vec();
+    too_many.extend(["Details", "--body", "Body", "--json"]);
+    let (out, value) = json_output(
+        &mut bin(&home, &cwd).args(too_many),
+        "feedback submit multiple details sources",
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(value["code"], "INVALID_ARGUMENT");
+
+    let missing = dir.join("missing.txt");
+    let mut missing_args = base.to_vec();
+    missing_args.extend(["--file", missing.to_str().expect("UTF-8 path"), "--json"]);
+    let (out, value) = json_output(
+        &mut bin(&home, &cwd).args(missing_args),
+        "feedback submit missing file",
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(value["code"], "CLOUD_LOCAL_IO");
+
+    let long_category = "c".repeat(65);
+    let bad_category = [
+        "feedback",
+        "submit",
+        "feedback",
+        "--category",
+        long_category.as_str(),
+        "--summary",
+        "Summary",
+        "--body",
+        "Details",
+        "--json",
+    ];
+    let (out, value) = json_output(
+        &mut bin(&home, &cwd).args(bad_category),
+        "feedback submit long category",
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(value["code"], "INVALID_ARGUMENT");
 }
