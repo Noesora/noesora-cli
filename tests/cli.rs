@@ -1781,3 +1781,324 @@ fn records_ls_lists_stored_records_by_project() {
     assert_eq!(records[0]["kind"], "note");
     assert_eq!(records[0]["revision"], 1);
 }
+
+#[test]
+fn cli_remember_upserts_by_identity() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("project");
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+
+    let (first_run, first) = json_output(
+        &mut bin(&home, &cwd).args([
+            "remember",
+            "--json",
+            "--title",
+            "Deploy policy",
+            "--project",
+            "infra",
+            "Deployments follow the green path.",
+        ]),
+        "first remember",
+    );
+    assert_success(&first_run, "first remember");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["updated"], true);
+
+    // A case/whitespace variant of the title updates the same record in place.
+    let (second_run, second) = json_output(
+        &mut bin(&home, &cwd).args([
+            "remember",
+            "--json",
+            "--title",
+            " deploy  POLICY ",
+            "--project",
+            "infra",
+            "Deployments follow the blue path.",
+        ]),
+        "second remember",
+    );
+    assert_success(&second_run, "second remember");
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["path"], first["path"]);
+    assert_eq!(second["revision"], 2);
+    assert_eq!(second["updated"], true);
+
+    // Replaying identical content is a dedup no-op.
+    let (replay_run, replay) = json_output(
+        &mut bin(&home, &cwd).args([
+            "remember",
+            "--json",
+            "--title",
+            " deploy  POLICY ",
+            "--project",
+            "infra",
+            "Deployments follow the blue path.",
+        ]),
+        "replay remember",
+    );
+    assert_success(&replay_run, "replay remember");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["revision"], 2);
+    assert_eq!(replay["updated"], false);
+
+    let (count_run, count) = json_output(
+        &mut bin(&home, &cwd).args(["query", "SELECT COUNT(*) AS count FROM records", "--json"]),
+        "remember record count",
+    );
+    assert_success(&count_run, "remember record count");
+    assert_eq!(count["rows"], json!([["1"]]));
+
+    // Omitted project/status default to local/open; text output says Wrote note.
+    let text = output(
+        &mut bin(&home, &cwd).args([
+            "remember",
+            "--title",
+            "Default decision",
+            "Use the local default.",
+        ]),
+        "text remember",
+    );
+    assert_success(&text, "text remember");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 remember text");
+    assert!(stdout.contains("Wrote note "), "{stdout}");
+    let (records_run, records) = json_output(
+        &mut bin(&home, &cwd).args(["records", "ls", "--project", "local", "--json"]),
+        "local remember records",
+    );
+    assert_success(&records_run, "local remember records");
+    let local = records["records"].as_array().unwrap();
+    assert_eq!(local.len(), 1, "{records}");
+    assert_eq!(local[0]["kind"], "note");
+    assert_eq!(local[0]["status"], "open");
+}
+
+#[test]
+fn cli_handoff_writes_sections_and_replays_idempotently() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("project");
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+
+    let args = [
+        "handoff",
+        "--json",
+        "--title",
+        "Nightly handoff",
+        "--goal",
+        "Import the store",
+        "--outcome",
+        "Sessions imported",
+        "--file",
+        "src/sync.rs",
+        "--file",
+        "src/autosync.rs",
+        "--dead-end",
+        "Polling every file",
+        "--next",
+        "Verify autosync",
+        "--project",
+        "infra",
+    ];
+
+    let (first_run, first) = json_output(&mut bin(&home, &cwd).args(args), "first handoff");
+    assert_success(&first_run, "first handoff");
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["command"], "handoff");
+    assert_eq!(first["kind"], "handoff");
+    assert_eq!(first["project"], "infra");
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["updated"], true);
+
+    let raw_path = first["path"]
+        .as_str()
+        .expect("handoff report provides a stored path");
+    let path = if Path::new(raw_path).is_absolute() {
+        PathBuf::from(raw_path)
+    } else {
+        home.join("store").join(raw_path)
+    };
+    let written = fs::read_to_string(&path).expect("read stored handoff record");
+    assert!(written.contains("## Goal\n\nImport the store"), "{written}");
+    assert!(
+        written.contains("## Outcome\n\nSessions imported"),
+        "{written}"
+    );
+    assert!(
+        written.contains("## Files\n\n- src/sync.rs\n- src/autosync.rs"),
+        "{written}"
+    );
+    assert!(
+        written.contains("## Dead ends\n\n- Polling every file"),
+        "{written}"
+    );
+    assert!(
+        written.contains("## Next\n\n- Verify autosync"),
+        "{written}"
+    );
+
+    // Replaying the same handoff is idempotent: same identity, no new bytes.
+    let bytes = fs::read(&path).expect("read handoff bytes");
+    let (replay_run, replay) = json_output(&mut bin(&home, &cwd).args(args), "replay handoff");
+    assert_success(&replay_run, "replay handoff");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["path"], first["path"]);
+    assert_eq!(replay["revision"], 1);
+    assert_eq!(replay["updated"], false);
+    assert_eq!(
+        fs::read(&path).expect("reread handoff bytes"),
+        bytes,
+        "idempotent handoff replay must not rewrite bytes"
+    );
+
+    // Omitted status/project default to done/local; text output says Wrote handoff.
+    let text = output(
+        &mut bin(&home, &cwd).args([
+            "handoff",
+            "--title",
+            "Default handoff",
+            "--goal",
+            "Check defaults",
+        ]),
+        "text handoff",
+    );
+    assert_success(&text, "text handoff");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 handoff text");
+    assert!(stdout.contains("Wrote handoff "), "{stdout}");
+    let (records_run, records) = json_output(
+        &mut bin(&home, &cwd).args(["records", "--project", "local", "--json"]),
+        "local handoff records",
+    );
+    assert_success(&records_run, "local handoff records");
+    let local = records["records"].as_array().unwrap();
+    assert_eq!(local.len(), 1, "{records}");
+    assert_eq!(local[0]["kind"], "handoff");
+    assert_eq!(local[0]["status"], "done");
+}
+
+#[test]
+fn records_without_subcommand_and_search_status_display() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("project");
+    let init = bin(&home, &cwd).args(["init"]).output().unwrap();
+    assert_success(&init, "init");
+
+    let remember = bin(&home, &cwd)
+        .args([
+            "remember",
+            "--title",
+            "Cache policy",
+            "--status",
+            "done",
+            "--project",
+            "infra",
+            "Cache entries expire after an hour.",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&remember, "remember");
+
+    let other = bin(&home, &cwd)
+        .args([
+            "remember",
+            "--title",
+            "Queue policy",
+            "--status",
+            "blocked",
+            "--project",
+            "billing",
+            "Queue retries use a dead-letter topic.",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&other, "other remember");
+
+    // `records` with no subcommand displays the same listing as `records ls`.
+    let (bare_run, bare) = json_output(
+        &mut bin(&home, &cwd).args(["records", "--json"]),
+        "records without subcommand",
+    );
+    assert_success(&bare_run, "records without subcommand");
+    assert_eq!(bare["ok"], true);
+    assert_eq!(bare["records"].as_array().unwrap().len(), 2);
+
+    let (ls_run, listed) = json_output(
+        &mut bin(&home, &cwd).args(["--json", "records", "ls"]),
+        "records ls",
+    );
+    assert_success(&ls_run, "records ls");
+    assert_eq!(bare["records"], listed["records"]);
+
+    // `records --project P` matches `records ls --project P`.
+    let (alias_run, alias) = json_output(
+        &mut bin(&home, &cwd).args(["records", "--project", "infra", "--json"]),
+        "records alias project",
+    );
+    assert_success(&alias_run, "records alias project");
+    let (ls_project_run, ls_project) = json_output(
+        &mut bin(&home, &cwd).args(["records", "ls", "--project", "infra", "--json"]),
+        "records ls project",
+    );
+    assert_success(&ls_project_run, "records ls project");
+    assert_eq!(alias["records"], ls_project["records"]);
+    let records = alias["records"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["title"], "Cache policy");
+
+    let bare_text = output(&mut bin(&home, &cwd).args(["records"]), "records text");
+    assert_success(&bare_text, "records text");
+    let rendered = String::from_utf8(bare_text.stdout).expect("UTF-8 records output");
+    assert!(rendered.contains("Cache policy"), "{rendered}");
+
+    // Search JSON and text carry the stored status on record hits.
+    let (search_json_run, search_json) = json_output(
+        &mut bin(&home, &cwd).args([
+            "search",
+            "cache entries expire",
+            "--project",
+            "infra",
+            "--json",
+        ]),
+        "search note status json",
+    );
+    assert_success(&search_json_run, "search note status json");
+    assert_eq!(search_json["hits"][0]["type"], "note");
+    assert_eq!(search_json["hits"][0]["status"], "done");
+
+    let search_text = output(
+        &mut bin(&home, &cwd).args(["search", "cache entries expire", "--project", "infra"]),
+        "search note status text",
+    );
+    assert_success(&search_text, "search note status text");
+    let search_stdout = String::from_utf8(search_text.stdout).expect("UTF-8 search output");
+    assert!(search_stdout.contains("Status: done"), "{search_stdout}");
+
+    // Session hits stay status-free and do not crash.
+    let source = fixture.path().join("session.jsonl");
+    omp_fixture(&source, "cli-status-session");
+    let imported = bin(&home, &cwd)
+        .args(["session", "import", "--client", "omp"])
+        .arg(&source)
+        .arg("--json")
+        .output()
+        .expect("import session fixture");
+    assert_success(&imported, "import session fixture");
+    let (session_json_run, session_json) = json_output(
+        &mut bin(&home, &cwd).args(["search", "application access secrets", "--json"]),
+        "search session status json",
+    );
+    assert_success(&session_json_run, "search session status json");
+    assert_eq!(session_json["hits"][0]["type"], "session");
+    assert!(session_json["hits"][0].get("status").is_none());
+    let session_text = output(
+        &mut bin(&home, &cwd).args(["search", "application access secrets"]),
+        "search session status text",
+    );
+    assert_success(&session_text, "search session status text");
+    let session_stdout = String::from_utf8(session_text.stdout).expect("UTF-8 session search");
+    assert!(!session_stdout.contains("Status:"), "{session_stdout}");
+}
