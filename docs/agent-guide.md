@@ -109,7 +109,7 @@ Stdout carries MCP protocol frames only; diagnostics go to stderr.
 
 ## Owner MCP tools
 
-Owner mode (`noesora mcp`) exposes seven tools:
+Owner mode (`noesora mcp`) exposes eight tools:
 
 | Tool | Purpose |
 | --- | --- |
@@ -117,6 +117,7 @@ Owner mode (`noesora mcp`) exposes seven tools:
 | `query` | One read-only, row-capped `SELECT`/`WITH`. |
 | `note` | Durable approved note; upserts in place by project + title. |
 | `remember` | Durable decision upserted by identity (project + title); identical payloads are a dedup no-op. |
+| `record_get` | Read the current record for identity project + note + normalized title; returns id, kind, title, project, status, revision, updated_at, path, and body when available, or a structured error if not found. |
 | `handoff` | Durable handoff record with fixed sections. |
 | `session_list` | Browse imported raw sessions. |
 | `session_read` | Read one raw transcript page. |
@@ -135,6 +136,52 @@ A refusal (`refused: true`, `reason: "no_evidence"`) means say no evidence was
 found; never invent a citation. Text-mode search falls back to semantic
 retrieval on zero hits when the local model is installed, and a refusal
 carries a hint (for example to install the model or retry `--mode semantic`).
+Hits for notes and handoffs also carry `status` (`open` / `done` / `blocked`)
+in CLI `--json` payloads and MCP structured content; CLI text output prints a
+`Status: <s>` line for those hits.
+
+## Automation hooks (KB on push)
+
+Autosync (the macOS LaunchAgent) imports raw sessions only; curated records
+need a hook. The hook-callable surface is the CLI `noesora remember` and
+`noesora handoff`; agents in a session can use the MCP `remember` and
+`handoff` tools. `noesora records --project P` works without `ls`
+(equivalent to `noesora records ls --project P`). The MCP `query` tool
+already returns structured content (`columns`, `rows`, `truncated`);
+there is no `--json` flag for MCP tools.
+
+### Repo rule template (AGENTS.md / CLAUDE.md)
+
+Copy this into the repo's agent instructions:
+
+```markdown
+## Noesora memory
+- On handoff or before push, upsert canonical notes with `noesora remember --title "Status" --project <project> "<body>" --json` (or MCP `remember`) and write the handoff with `noesora handoff --title "Handoff" --project <project> --goal "..." --outcome "..." --next "..." --json` (or MCP `handoff`).
+- Reuse the same canonical titles (`Status`, `Handoff`, `Decisions`) for every update; never edit a title to rename it — renaming creates a new record.
+- Use one canonical project tag per repo; check existing tags with `noesora records ls --json` or `noesora query 'SELECT DISTINCT project FROM records'`.
+```
+
+### Fail-silent pre-push hook
+
+The executable template lives at [`docs/hooks/pre-push`](hooks/pre-push). It:
+
+- reads the project tag from `NOESORA_KB_PROJECT`, otherwise the git remote or
+  repo basename lowercased (falling back to `local`);
+- upserts one `Status` note via `noesora remember --title "Status" --project "$P" ... --json`
+  and a `Handoff` via `noesora handoff --title "Handoff" --project "$P" ... --json`
+  with a short body from `git log -1`;
+- never fails the push (`|| true`, always exits 0) and skips quietly when
+  `noesora` is not on PATH.
+
+Install it in a repo:
+
+```bash
+cp docs/hooks/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+```
+
+The hook is fail-silent by design: a missing CLI, store, or network never
+blocks a push. Run `noesora records --project <project>` afterwards to confirm
+the upsert landed.
 
 ## Connecting Noesora Cloud
 
@@ -214,7 +261,9 @@ noesora --version
 noesora init [--no-autosync]
 noesora status
 noesora note --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...
-noesora records ls [--project <P>]
+noesora remember --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...
+noesora handoff --title <T> [--goal <S>] [--outcome <S>] [--file <PATH>]... [--dead-end <S>]... [--next <S>]... [--status done|open|blocked] [--project <P>]
+noesora records [ls] [--project <P>]
 noesora search <QUERY> [--mode text|semantic] [--project <P>]
   [--client omp|claude-code|codex|grok|opencode|cursor-agent]
   [--scope conversation|tools|all] [--limit 1-100]
@@ -275,14 +324,18 @@ Notes:
 - `search --mode hybrid` does not exist for local search. Hybrid (`hybrid`
   default, plus `text` and `semantic`) exists only on Cloud KB search
   (`noesora app search` / `kb_search`).
-- Local `note` and MCP `remember`/`note` upsert by identity (project + title);
-  handoffs are written through the MCP `handoff` tool. There is no CLI
-  `handoff` command.
+- Local `note`, CLI `remember`, CLI `handoff`, and the MCP `note`/`remember`/
+  `handoff` tools all upsert by identity (project + title); reusing a canonical
+  title updates the record in place. `records` is a shorthand for `records ls`.
+  MCP `record_get` reads a record back by identity project + note + normalized
+  title, the MCP `query` tool returns structured content (`columns`, `rows`,
+  `truncated`), and search hits for notes and handoffs carry `status`.
 - `source discover` is read-only discovery of known coding-tool session roots;
   it enables native roots (OMP, Claude Code, Codex) and never re-enables
   disabled roots. `sync` imports only enabled roots.
-- Cloud KB documents are create-only from the CLI; there is no update or
-  delete. `cloud sync` is a one-way, idempotent push.
+- Cloud sync updates existing Cloud docs in place (create-first; on 409 it
+  fetches the revision and sends a document-update with base_revision); there
+  is no delete from the CLI.
 - The `noesora brain` commands are read-only Cloud Brain inspection: `status`
   returns counts, edge count, last sync time, and vector index state; `graph`
   returns nodes and edges; `node` returns one node by ID. `--project` on

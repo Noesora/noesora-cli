@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Noesora KB pre-push hook: upsert a status note and handoff, fail-silent.
+# Project tag: $NOESORA_KB_PROJECT, else the git remote/repo basename lowercased.
+
+command -v noesora >/dev/null 2>&1 || exit 0
+
+P="${NOESORA_KB_PROJECT:-}"
+if [ -z "$P" ]; then
+  url="${2:-}"
+  [ -n "$url" ] || url="$(git remote get-url origin 2>/dev/null || true)"
+  P="$(basename "${url%.git}" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+fi
+if [ -z "$P" ]; then
+  P="$(basename "$(git rev-parse --show-toplevel 2>/dev/null)" 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+fi
+[ -n "$P" ] || P="local"
+
+branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+msg="$(git log -1 --pretty='%h %s' 2>/dev/null || true)"
+[ -n "$msg" ] || msg="pushed"
+
+noesora remember --title "Status" --project "$P" --json \
+  "Branch ${branch}: ${msg}" >/dev/null 2>&1 || true
+noesora handoff --title "Handoff" --project "$P" \
+  --goal "Push on ${branch}" \
+  --outcome "Latest commit: ${msg}" \
+  --next "Continue from ${branch}" \
+  --status done --json >/dev/null 2>&1 || true
+
+exit 0
