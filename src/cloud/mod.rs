@@ -17,17 +17,20 @@ pub(crate) mod app;
 pub(crate) mod auth;
 pub(crate) mod autosync;
 pub(crate) mod brain;
+pub(crate) mod brain_state;
 pub(crate) mod brain_sync;
 pub(crate) mod feedback;
 pub(crate) mod local;
 pub(crate) mod mcp;
 pub(crate) mod pacing;
 pub(crate) mod sync;
+pub(crate) mod sync_lock;
 
 pub(crate) const DEFAULT_API_ORIGIN: &str = "https://api.noesora.xyz";
 pub(crate) const DEFAULT_APP_ORIGIN: &str = "https://app.noesora.xyz";
 pub(crate) const API_ORIGIN_ENV: &str = "NOESORA_CLOUD_API_ORIGIN";
 const APP_DOC_ID_DOMAIN: &[u8] = b"noesora.cloud-kb.app-doc-id/v1\0";
+const ACCOUNT_FINGERPRINT_DOMAIN: &[u8] = b"noesora.cloud-kb.account-fingerprint/v1\0";
 
 #[derive(Subcommand)]
 pub(crate) enum CloudCommand {
@@ -40,7 +43,11 @@ pub(crate) enum CloudCommand {
     /// Show whether this store is connected to a personal Cloud KB.
     Status,
     /// Sync local notes, handoffs, sessions, messages, and passages to the personal Cloud.
-    Sync,
+    Sync {
+        /// Force a full sync instead of an incremental one.
+        #[arg(long)]
+        full: bool,
+    },
     /// Manage automatic background sync on macOS.
     Autosync {
         #[command(subcommand)]
@@ -269,7 +276,7 @@ pub(crate) fn run(command: CloudCommand, json_output: bool) -> ExitCode {
     let result = match command {
         CloudCommand::Connect { api_origin } => auth::connect(&store, api_origin.as_deref()),
         CloudCommand::Status => auth::status(&store),
-        CloudCommand::Sync => sync::sync(&store, json_output),
+        CloudCommand::Sync { full } => sync::sync(&store, json_output, full),
         CloudCommand::Autosync { action } => match action {
             AutosyncCommand::Enable => autosync::enable(&store),
             AutosyncCommand::Disable => autosync::disable(&store),
@@ -447,6 +454,25 @@ pub(crate) fn app_doc_id(title: &str, markdown: &str) -> String {
     hasher.update(markdown.as_bytes());
     let bytes: [u8; 32] = hasher.finalize().into();
     format_doc_uuid(&bytes)
+}
+
+/// Stable fingerprint for a Cloud account identity: API origin, issuer, and client id.
+///
+/// Tokens are fully opaque to this crate: no access token, refresh token, or ID
+/// token bytes are hashed, compared, or stored here. The fingerprint binds only
+/// the API origin, issuer, and client id, and deliberately omits any user
+/// subject id. A different user signing in through the same client and issuer
+/// therefore gets the same fingerprint, and reuses an existing ledger only
+/// where the local data already matches that account.
+pub(crate) fn account_fingerprint(api_origin: &str, issuer: &str, client_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ACCOUNT_FINGERPRINT_DOMAIN);
+    for part in [api_origin, issuer, client_id] {
+        hasher.update((part.len() as u32).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let bytes: [u8; 32] = hasher.finalize().into();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn emit_output(json_output: bool, output: CloudOutput) -> ExitCode {

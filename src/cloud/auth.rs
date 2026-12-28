@@ -238,9 +238,10 @@ where
         }
     };
     let mut state_diagnostics = Vec::new();
-    if let Err(error) = super::sync::write_sync_state(store, &summary) {
-        state_diagnostics.push(super::sync::state_write_diagnostic(&error));
+    if let Some(error) = &summary.state_error {
+        state_diagnostics.push(error.clone());
     }
+    state_diagnostics.extend(summary.ledger_diagnostics.iter().cloned());
     let failed = summary.failed > 0;
     let sync_value = serde_json::to_value(&summary).map_err(|_| {
         CloudError::new("CLOUD_LOCAL_IO", "Could not encode the Cloud sync summary.")
@@ -436,6 +437,11 @@ fn persist_connected(
         response,
     )?;
     save_account(store, account)?;
+    // A fresh connect starts with empty ledgers: the account fingerprint has no
+    // user identity, so a re-connect after switching accounts must never reuse
+    // a ledger and skip syncing.
+    let _ = super::sync::clear_sync_state(store);
+    let _ = super::brain_state::clear(store);
     if let Err(error) = credentials.save(&account.api_origin, &stored) {
         let _ = local::remove_account(store);
         return Err(error);
@@ -531,6 +537,8 @@ fn logout_with(
     attempt_revocation: bool,
 ) -> Result<CloudOutput, CloudError> {
     let Some(account) = load_account(store)? else {
+        let _ = super::sync::clear_sync_state(store);
+        let _ = super::brain_state::clear(store);
         return Ok(CloudOutput::success(
             "cloud logout",
             json!({"connected": false, "remote_revocation": "not_attempted"}),
@@ -578,6 +586,8 @@ fn logout_with(
     }
     credentials.remove(&account.api_origin)?;
     local::remove_account(store)?;
+    let _ = super::sync::clear_sync_state(store);
+    let _ = super::brain_state::clear(store);
     Ok(CloudOutput::success(
         "cloud logout",
         json!({
@@ -1615,6 +1625,10 @@ mod tests {
             })
             .expect("write local note");
         assert!(!record.id.is_empty());
+        let cloud_dir = temp.store.root().join("cloud");
+        fs::create_dir_all(&cloud_dir).unwrap();
+        fs::write(cloud_dir.join("sync-state.json"), b"{}").unwrap();
+        fs::write(cloud_dir.join("brain-sync-state.json"), b"{}").unwrap();
         let connected = status_with(&temp.store, &credentials).expect("status while connected");
         assert_eq!(connected.payload["connected"], true);
         let output = logout_with(&temp.store, &credentials, false).expect("logout");
@@ -1622,6 +1636,8 @@ mod tests {
         assert!(credentials.load(&account.api_origin).unwrap().is_none());
         assert!(load_account(&temp.store).unwrap().is_none());
         assert!(!temp.store.root().join("cloud/account.json").exists());
+        assert!(!cloud_dir.join("sync-state.json").exists());
+        assert!(!cloud_dir.join("brain-sync-state.json").exists());
         assert_eq!(temp.store.status().unwrap().records, 1);
         let disconnected = status_with(&temp.store, &credentials).expect("status after logout");
         assert_eq!(disconnected.payload["connected"], false);
@@ -1795,6 +1811,20 @@ mod tests {
         let state = super::super::sync::sync_state_info(&temp.store);
         assert!(state.last_sync.is_some());
         assert_eq!(state.pending_records, Some(0));
+        let ledger: Value = serde_json::from_slice(
+            &fs::read(temp.store.root().join("cloud/sync-state.json")).expect("ledger file"),
+        )
+        .expect("ledger JSON");
+        assert_eq!(ledger["schema"], "noesora.cloud-sync-state/v2");
+        assert_eq!(
+            ledger["account"],
+            super::super::account_fingerprint(
+                &server.origin,
+                &server.origin,
+                "fixture-public-client"
+            )
+        );
+        assert!(ledger["records"].get(&written.id).is_some());
         let requests = server.finish();
         assert_eq!(requests.len(), 5);
         let put = requests.last().expect("initial sync PUT");
