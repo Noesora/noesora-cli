@@ -1791,7 +1791,7 @@ mod tests {
         assert_eq!(output.payload["sync"]["failed"], 0);
         assert!(output
             .text
-            .contains("1 records, 1 created, 0 unchanged, 0 failed"));
+            .contains("1 records, 1 created, 0 updated, 0 unchanged, 0 failed"));
         let state = super::super::sync::sync_state_info(&temp.store);
         assert!(state.last_sync.is_some());
         assert_eq!(state.pending_records, Some(0));

@@ -143,4 +143,4 @@ Never invent a user code, never claim authorization happened before `connect_sta
 - Raw session imports are history, not approved records; only `note`, `remember`, and `handoff` writes are approved memory.
 - `remember` and `note` upsert in place by `project` + `title` — the same title overwrites the previous record rather than appending a second one.
 - `handoff` remains an approved-record write, with the same sections and status rules as the MCP tool.
-- Cloud sync is one-way push and idempotent. Cloud KB has no update or delete from the CLI.
+- Cloud sync is one-way push and idempotent. Local edits update the existing Cloud doc in place (create-first; on 409 sync fetches the revision and sends a document-update with base_revision). Cloud KB has no delete from the CLI.
