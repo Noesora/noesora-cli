@@ -366,6 +366,7 @@ fn advertises_global_search_query_notes_handoffs_and_session_read_tools() {
         "note",
         "handoff",
         "remember",
+        "record_get",
         "session_list",
         "session_read",
     ] {
@@ -1109,4 +1110,244 @@ fn remember_tool_upserts_decisions_by_identity() {
     );
     assert_eq!(records["structuredContent"]["rows"], json!([["1"]]));
     session.finish();
+}
+
+#[test]
+fn record_get_finds_records_by_normalized_title_and_reports_missing() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+
+    let note = session.call(
+        "note",
+        json!({
+            "title":"Credential policy",
+            "body":"Keep service tokens in the operating system credential store.",
+            "status":"blocked",
+            "project":"security"
+        }),
+    );
+    assert_eq!(note["isError"], false, "{note}");
+    let id = note["structuredContent"]["id"].clone();
+
+    let found = session.call(
+        "record_get",
+        json!({"title":"  credential   POLICY ","project":"security"}),
+    );
+    assert_eq!(found["isError"], false, "{found}");
+    let record = &found["structuredContent"];
+    assert_eq!(record["ok"], true, "{found}");
+    assert_eq!(record["command"], "record_get", "{found}");
+    assert_eq!(record["id"], id, "{found}");
+    assert_eq!(record["kind"], "note", "{found}");
+    assert_eq!(record["title"], "Credential policy", "{found}");
+    assert_eq!(record["project"], "security", "{found}");
+    assert_eq!(record["status"], "blocked", "{found}");
+    assert_eq!(record["revision"], 1, "{found}");
+    assert!(
+        record.as_object().unwrap().contains_key("updated_at"),
+        "{found}"
+    );
+    assert!(record["path"].as_str().is_some(), "{found}");
+    assert!(
+        record["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("Keep service tokens")),
+        "{found}"
+    );
+
+    let missing = session.call(
+        "record_get",
+        json!({"title":"No such stored record","project":"security"}),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    assert_eq!(missing["structuredContent"]["ok"], false, "{missing}");
+    assert!(
+        missing["structuredContent"]["error"]
+            .as_str()
+            .is_some_and(|message| !message.is_empty()),
+        "{missing}"
+    );
+
+    // Omitted project defaults to local; omitted project also applies to title lookup.
+    let local = session.call(
+        "remember",
+        json!({"title":"Local default decision","body":"Local records resolve by default."}),
+    );
+    assert_eq!(local["isError"], false, "{local}");
+    let local_found = session.call("record_get", json!({"title":"local   DEFAULT decision"}));
+    assert_eq!(local_found["isError"], false, "{local_found}");
+    assert_eq!(
+        local_found["structuredContent"]["project"], "local",
+        "{local_found}"
+    );
+    assert_eq!(
+        local_found["structuredContent"]["status"], "open",
+        "{local_found}"
+    );
+
+    // Handoff records return their fixed sections as body text.
+    let handoff = session.call(
+        "handoff",
+        json!({
+            "title":"Next security review",
+            "goal":"Review token handling",
+            "outcome":"Stored in keychain",
+            "next":["Confirm platform keychain behavior"],
+            "status":"blocked",
+            "project":"security"
+        }),
+    );
+    assert_eq!(handoff["isError"], false, "{handoff}");
+    let handoff_found = session.call(
+        "record_get",
+        json!({"title":"next SECURITY review","project":"security"}),
+    );
+    assert_eq!(handoff_found["isError"], false, "{handoff_found}");
+    assert_eq!(
+        handoff_found["structuredContent"]["kind"], "handoff",
+        "{handoff_found}"
+    );
+    assert_eq!(
+        handoff_found["structuredContent"]["status"], "blocked",
+        "{handoff_found}"
+    );
+    assert!(
+        handoff_found["structuredContent"]["body"]
+            .as_str()
+            .is_some_and(|body| body.contains("## Goal\n\nReview token handling")),
+        "{handoff_found}"
+    );
+    session.finish();
+}
+
+#[test]
+fn search_hits_include_record_status_without_touching_session_hits() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+
+    let note = session.call(
+        "note",
+        json!({
+            "title":"Application secrets rollout",
+            "body":"Track the application secrets rollout in this record.",
+            "status":"blocked",
+            "project":"security"
+        }),
+    );
+    assert_eq!(note["isError"], false, "{note}");
+    let note_id = note["structuredContent"]["id"].clone();
+
+    let found = session.call(
+        "search",
+        json!({"query":"application secrets","mode":"text"}),
+    );
+    assert_eq!(found["isError"], false, "{found}");
+    assert_eq!(found["structuredContent"]["refused"], false, "{found}");
+    let hits = found["structuredContent"]["hits"].as_array().unwrap();
+
+    let record_hit = hits
+        .iter()
+        .find(|hit| hit["type"] == "note")
+        .unwrap_or_else(|| panic!("missing record hit: {hits:?}"));
+    assert_eq!(record_hit["id"], note_id, "{record_hit}");
+    assert_eq!(record_hit["status"], "blocked", "{record_hit}");
+
+    let session_hit = hits
+        .iter()
+        .find(|hit| hit["type"] == "session")
+        .unwrap_or_else(|| panic!("missing session hit: {hits:?}"));
+    assert!(
+        session_hit.get("status").map_or(true, Value::is_null),
+        "session hit gained a record status: {session_hit}"
+    );
+    session.finish();
+}
+
+#[test]
+fn record_get_kind_disambiguates_note_and_handoff_with_same_title() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+    let note = session.call(
+        "note",
+        json!({"title":"Runbook","body":"note body","project":"ops"}),
+    );
+    assert_eq!(note["isError"], false, "{note}");
+    let handoff = session.call(
+        "handoff",
+        json!({"title":"Runbook","goal":"ship","outcome":"shipped","project":"ops"}),
+    );
+    assert_eq!(handoff["isError"], false, "{handoff}");
+
+    let ambiguous = session.call("record_get", json!({"title":"Runbook","project":"ops"}));
+    assert_eq!(ambiguous["isError"], true, "{ambiguous}");
+    assert!(
+        ambiguous["structuredContent"]["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("kind")),
+        "{ambiguous}"
+    );
+
+    let as_note = session.call(
+        "record_get",
+        json!({"title":"Runbook","kind":"note","project":"ops"}),
+    );
+    assert_eq!(as_note["isError"], false, "{as_note}");
+    assert_eq!(as_note["structuredContent"]["kind"], "note", "{as_note}");
+    let as_handoff = session.call(
+        "record_get",
+        json!({"title":"Runbook","kind":"handoff","project":"ops"}),
+    );
+    assert_eq!(as_handoff["isError"], false, "{as_handoff}");
+    assert_eq!(
+        as_handoff["structuredContent"]["kind"], "handoff",
+        "{as_handoff}"
+    );
+
+    let bad_kind = session.call(
+        "record_get",
+        json!({"title":"Runbook","kind":"bogus","project":"ops"}),
+    );
+    assert_eq!(bad_kind["isError"], true, "{bad_kind}");
+}
+
+#[test]
+fn handoff_tool_upserts_by_identity_so_replays_do_not_duplicate() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+    let first = session.call(
+        "handoff",
+        json!({"title":"Handoff","goal":"g","outcome":"o","project":"ops"}),
+    );
+    assert_eq!(first["isError"], false, "{first}");
+    let first_id = first["structuredContent"]["id"].clone();
+    assert_eq!(first["structuredContent"]["updated"], true, "{first}");
+    assert_eq!(first["structuredContent"]["revision"], 1, "{first}");
+
+    let replay = session.call(
+        "handoff",
+        json!({"title":"Handoff","goal":"g","outcome":"o","project":"ops"}),
+    );
+    assert_eq!(replay["isError"], false, "{replay}");
+    assert_eq!(replay["structuredContent"]["id"], first_id, "{replay}");
+    assert_eq!(replay["structuredContent"]["updated"], false, "{replay}");
+    assert_eq!(replay["structuredContent"]["revision"], 1, "{replay}");
+
+    let changed = session.call(
+        "handoff",
+        json!({"title":"Handoff","goal":"g","outcome":"done","project":"ops"}),
+    );
+    assert_eq!(changed["isError"], false, "{changed}");
+    assert_eq!(changed["structuredContent"]["id"], first_id, "{changed}");
+    assert_eq!(changed["structuredContent"]["updated"], true, "{changed}");
+    assert_eq!(changed["structuredContent"]["revision"], 2, "{changed}");
+
+    let count = session.call(
+        "query",
+        json!({"sql":"SELECT COUNT(*) AS count FROM records WHERE kind = 'handoff'"}),
+    );
+    assert_eq!(
+        count["structuredContent"]["rows"],
+        json!([["1"]]),
+        "{count}"
+    );
 }

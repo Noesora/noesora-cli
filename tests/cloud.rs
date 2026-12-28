@@ -722,12 +722,12 @@ fn query_help_describes_query_and_mcp_help_lists_tools() {
         "note",
         "remember",
         "handoff",
+        "record_get",
         "session_list",
         "session_read",
     ] {
         assert!(mcp_text.contains(tool), "missing {tool}: {mcp_text}");
     }
-    assert!(mcp_text.contains("MCP-only"), "{mcp_text}");
 }
 
 fn feedback_commands_are_in_help_and_validate_before_login_or_network() {

@@ -2,13 +2,14 @@
 //!
 //! Stdout is reserved for MCP protocol frames; startup failures and diagnostics go to stderr.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::str::FromStr;
 
 use noesora_engine::{
-    Client, ContentScope, RecordInput, SearchFilters, SearchMode, SearchResponse, Store,
-    UpsertedRecord,
+    Client, ContentScope, RecordInput, RecordSummary, SearchFilters, SearchMode, SearchResponse,
+    Store, UpsertedRecord,
 };
 use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -160,6 +161,18 @@ struct HandoffArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct RecordGetArgs {
+    /// Record title; matched case- and whitespace-insensitively within the project scope.
+    title: String,
+    /// Optional record kind: note or handoff. Required when both kinds share the title.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Optional project metadata; lookups default to the "local" project when omitted.
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct SessionListArgs {
     /// Optional project filter; managed connections cannot widen their configured scope.
     #[serde(default)]
@@ -202,7 +215,7 @@ impl Noesora {
     pub(crate) fn new(store: Store, policy: MemoryPolicy) -> Self {
         let mut tool_router = Self::tool_router();
         if policy.managed() {
-            for name in ["query", "note", "handoff", "remember"] {
+            for name in ["query", "note", "handoff", "remember", "record_get"] {
                 tool_router.disable_route(name);
             }
         }
@@ -238,7 +251,12 @@ impl Noesora {
                     &filters,
                 ) {
                     Ok(outcome) => {
-                        structured(&search_payload(outcome.response, outcome.hint.as_deref()))
+                        let statuses = record_status_map(&store);
+                        structured(&search_payload(
+                            outcome.response,
+                            outcome.hint.as_deref(),
+                            &statuses,
+                        ))
                     }
                     Err(error) => Ok(CallToolResult::structured_error(json!({
                         "ok": false,
@@ -347,8 +365,77 @@ impl Noesora {
                     project: args.project.unwrap_or_else(|| "local".to_owned()),
                     files,
                 };
-                let written = store.write_record(&input).map_err(|err| err.to_string())?;
-                structured(&written_payload("handoff", written))
+                let upserted = store.upsert_record(&input).map_err(|err| err.to_string())?;
+                structured(&upserted_payload("handoff", upserted))
+            })
+            .await;
+        respond(result)
+    }
+
+    #[tool(
+        description = "Read one approved record by project + title from the global store, returning its stored status, revision, metadata and markdown body."
+    )]
+    async fn record_get(&self, Parameters(args): Parameters<RecordGetArgs>) -> CallToolResult {
+        if !self.policy.owner_tools() {
+            return managed_tool_denied();
+        }
+        let result = self
+            .blocking(move |store| {
+                let project = args
+                    .project
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|project| !project.is_empty())
+                    .unwrap_or("local")
+                    .to_owned();
+                let wanted = normalize_record_title(&args.title);
+                let kind = match args.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+                    Some(kind) if matches!(kind, "note" | "handoff") => Some(kind.to_owned()),
+                    Some(other) => {
+                        return Err(format!(
+                            "record kind must be note or handoff, got {other:?}"
+                        ))
+                    }
+                    None => None,
+                };
+                let mut matches: Vec<_> = store
+                    .list_records(Some(project.as_str()))
+                    .map_err(|err| err.to_string())?
+                    .into_iter()
+                    .filter(|summary| normalize_record_title(&summary.title) == wanted)
+                    .filter(|summary| kind.as_deref().is_none_or(|kind| summary.kind == kind))
+                    .collect();
+                if matches.len() > 1 {
+                    let kinds: Vec<_> = matches.iter().map(|m| m.kind.as_str()).collect();
+                    return Err(format!(
+                        "multiple records titled {:?} in project {project:?} (kinds: {}); pass kind=note or kind=handoff",
+                        args.title.trim(),
+                        kinds.join(", ")
+                    ));
+                }
+                let summary = matches.pop().ok_or_else(|| {
+                    format!(
+                        "no record titled {:?} in project {project:?}",
+                        args.title.trim()
+                    )
+                })?;
+                let body = record_body_from_file(std::path::Path::new(&summary.path));
+                let mut payload = json!({
+                    "ok": true,
+                    "command": "record_get",
+                    "id": summary.id,
+                    "kind": summary.kind,
+                    "title": summary.title,
+                    "project": summary.project,
+                    "status": summary.status,
+                    "revision": summary.revision,
+                    "updated_at": summary.updated_at,
+                    "path": summary.path,
+                });
+                if let Some(body) = body {
+                    payload["body"] = Value::String(body);
+                }
+                structured(&payload)
             })
             .await;
         respond(result)
@@ -469,16 +556,28 @@ fn with_command<T: Serialize>(command: &'static str, payload: T) -> Value {
     }
 }
 
-fn search_payload(response: SearchResponse, hint: Option<&str>) -> Value {
+fn search_payload(
+    response: SearchResponse,
+    hint: Option<&str>,
+    statuses: &HashMap<String, String>,
+) -> Value {
     let reason = if response.refused {
         Some(response.reason.unwrap_or_else(|| "no_evidence".to_owned()))
     } else {
         response.reason
     };
+    let mut hits = match serde_json::to_value(&response.hits) {
+        Ok(Value::Array(items)) => items,
+        Ok(value) => vec![value],
+        Err(_) => Vec::new(),
+    };
+    for hit in &mut hits {
+        enrich_search_hit(hit, statuses);
+    }
     let mut payload = json!({
         "ok": true,
         "command": "search",
-        "hits": response.hits,
+        "hits": hits,
         "refused": response.refused,
         "reason": reason,
         "truncated": response.truncated,
@@ -529,7 +628,7 @@ fn parse_status(status: Option<&str>, default: &'static str) -> Result<String, S
     }
 }
 
-fn clean_items(items: &[String]) -> Vec<String> {
+pub(crate) fn clean_items(items: &[String]) -> Vec<String> {
     items
         .iter()
         .map(|item| item.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -557,7 +656,7 @@ fn list_section(items: &[String]) -> String {
 }
 
 /// Fixed section order keeps handoffs scannable by the next session.
-fn handoff_body(
+pub(crate) fn handoff_body(
     goal: &str,
     outcome: &str,
     files: &[String],
@@ -575,4 +674,82 @@ fn handoff_body(
     .map(|(heading, content)| format!("## {heading}\n\n{content}"))
     .collect::<Vec<_>>()
     .join("\n\n")
+}
+
+/// Stored record statuses keyed by record id.
+pub(crate) fn record_status_map(store: &Store) -> HashMap<String, String> {
+    let mut statuses = HashMap::new();
+    let records: Vec<RecordSummary> = match store.list_records(None) {
+        Ok(records) => records,
+        Err(_) => return statuses,
+    };
+    for summary in records {
+        if summary.kind != "note" && summary.kind != "handoff" {
+            continue;
+        }
+        statuses.insert(summary.id, summary.status);
+    }
+    statuses
+}
+
+/// Attach the stored status to a serialized record hit so search results stay actionable.
+pub(crate) fn enrich_search_hit(hit: &mut Value, statuses: &HashMap<String, String>) {
+    if statuses.is_empty() {
+        return;
+    }
+    let Some(object) = hit.as_object_mut() else {
+        return;
+    };
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if kind != "note" && kind != "handoff" {
+        return;
+    }
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(status) = statuses.get(&id).cloned() {
+        object.insert("status".to_owned(), Value::String(status));
+    }
+}
+
+/// Case- and whitespace-insensitive key used to match a record title.
+fn normalize_record_title(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Read a record body from its stored markdown file, dropping any leading frontmatter.
+fn record_body_from_file(path: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let body = strip_frontmatter(&text).trim();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_owned())
+    }
+}
+
+/// Drop a leading `---` frontmatter block, which only ends at a line holding `---`.
+fn strip_frontmatter(text: &str) -> &str {
+    let Some(remainder) = text.strip_prefix("---") else {
+        return text;
+    };
+    let mut cursor = remainder;
+    while let Some(newline) = cursor.find('\n') {
+        let line = &cursor[..newline];
+        cursor = &cursor[newline + 1..];
+        if line.trim_end_matches('\r') == "---" {
+            return cursor;
+        }
+    }
+    text
 }

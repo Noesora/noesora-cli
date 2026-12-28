@@ -106,16 +106,63 @@ enum Command {
         /// Note body.
         body: Vec<String>,
     },
-    /// List stored records (notes and handoffs).
+    /// Remember a durable decision or fact, upserted by project and title.
+    Remember {
+        /// One-line title.
+        #[arg(long)]
+        title: String,
+        /// open, done, or blocked.
+        #[arg(long, default_value = "open")]
+        status: String,
+        /// Paths this decision is about.
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Optional project metadata.
+        #[arg(long)]
+        project: Option<String>,
+        /// Decision or fact body.
+        body: Vec<String>,
+    },
+    /// Write a durable handoff with fixed Goal, Outcome, Files, Dead ends, and Next sections.
+    Handoff {
+        /// One-line title.
+        #[arg(long)]
+        title: String,
+        /// What the session set out to do.
+        #[arg(long)]
+        goal: Option<String>,
+        /// What actually happened.
+        #[arg(long)]
+        outcome: Option<String>,
+        /// Paths touched or relevant to the next session.
+        #[arg(long = "file")]
+        files: Vec<String>,
+        /// Approaches tried that did not work.
+        #[arg(long = "dead-end")]
+        dead_ends: Vec<String>,
+        /// What the next session should do.
+        #[arg(long = "next")]
+        next: Vec<String>,
+        /// open, done, or blocked.
+        #[arg(long, default_value = "done")]
+        status: String,
+        /// Optional project metadata.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// List stored records (notes and handoffs), optionally filtered by project.
     Records {
+        /// Restrict to one project.
+        #[arg(long)]
+        project: Option<String>,
         #[command(subcommand)]
-        action: RecordsCommand,
+        action: Option<RecordsCommand>,
     },
     /// Run one read-only, row-capped SQL query and print CSV.
     Query { sql: String },
     /// Serve shared engine tools over MCP stdio.
     #[command(
-        after_help = "MCP exposes search, query, note, remember, handoff, session_list, and session_read; handoff and remember are MCP-only."
+        after_help = "MCP exposes search, query, note, remember, handoff, record_get, session_list, and session_read."
     )]
     Mcp {
         /// Restrict this MCP connection to an explicit read-only memory scope.
@@ -769,7 +816,17 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 &filters,
             ) {
                 Ok(outcome) => {
-                    let mut text = format_search(&outcome.response);
+                    let needs_statuses = outcome
+                        .response
+                        .hits
+                        .iter()
+                        .any(|hit| matches!(hit.kind.as_str(), "note" | "handoff"));
+                    let statuses = if needs_statuses {
+                        mcp::record_status_map(&store)
+                    } else {
+                        std::collections::HashMap::new()
+                    };
+                    let mut text = format_search(&outcome.response, &statuses);
                     if let Some(hint) = outcome.hint.as_deref() {
                         text.push('\n');
                         text.push_str("hint: ");
@@ -780,6 +837,11 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                         Ok(payload) => payload,
                         Err(err) => return fail(json_output, err),
                     };
+                    if let Some(hits) = payload.get_mut("hits").and_then(Value::as_array_mut) {
+                        for hit in hits {
+                            mcp::enrich_search_hit(hit, &statuses);
+                        }
+                    }
                     if let Some(hint) = outcome.hint {
                         if let Value::Object(ref mut object) = payload {
                             object.insert("hint".to_owned(), Value::String(hint));
@@ -835,8 +897,69 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 Err(err) => fail(json_output, err),
             }
         }
-        Command::Records { action } => match action {
-            RecordsCommand::Ls { project } => match store.list_records(project.as_deref()) {
+        Command::Remember {
+            title,
+            status,
+            files,
+            project,
+            body,
+        } => {
+            let input = RecordInput {
+                title,
+                body: body.join(" "),
+                kind: "note".to_owned(),
+                status,
+                project: project.unwrap_or_else(|| "local".to_owned()),
+                files,
+            };
+            match store.upsert_record(&input) {
+                Ok(upserted) => {
+                    let text = format_written_record("note", &upserted);
+                    emit_command(json_output, "remember", upserted, text)
+                }
+                Err(err) => fail(json_output, err),
+            }
+        }
+        Command::Handoff {
+            title,
+            goal,
+            outcome,
+            files,
+            dead_ends,
+            next,
+            status,
+            project,
+        } => {
+            let files = mcp::clean_items(&files);
+            let body = mcp::handoff_body(
+                goal.as_deref().unwrap_or(""),
+                outcome.as_deref().unwrap_or(""),
+                &files,
+                &dead_ends,
+                &next,
+            );
+            let input = RecordInput {
+                title,
+                body,
+                kind: "handoff".to_owned(),
+                status,
+                project: project.unwrap_or_else(|| "local".to_owned()),
+                files,
+            };
+            match store.upsert_record(&input) {
+                Ok(upserted) => {
+                    let text = format_written_record("handoff", &upserted);
+                    emit_command(json_output, "handoff", upserted, text)
+                }
+                Err(err) => fail(json_output, err),
+            }
+        }
+        Command::Records { project, action } => {
+            let project = match action {
+                Some(RecordsCommand::Ls { project: nested }) => nested.or(project),
+                None => project,
+            };
+            match store.list_records(project.as_deref()) {
                 Ok(records) => {
                     let text = format_records(&records);
                     let payload = if json_output {
@@ -852,8 +975,8 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                     ExitCode::SUCCESS
                 }
                 Err(err) => fail(json_output, err),
-            },
-        },
+            }
+        }
         Command::Query { sql } => match store.query(&sql) {
             Ok(result) => {
                 let truncated = result.truncated;
@@ -1200,7 +1323,37 @@ fn format_model(model: &noesora_engine::ModelStatus) -> String {
     )
 }
 
-fn format_search(response: &noesora_engine::SearchResponse) -> String {
+fn format_written_record(noun: &str, upserted: &noesora_engine::UpsertedRecord) -> String {
+    if !upserted.updated {
+        let label = match noun {
+            "handoff" => "Handoff",
+            _ => "Note",
+        };
+        format!(
+            "{label} {} unchanged at {}",
+            upserted.id,
+            upserted.path.display()
+        )
+    } else if upserted.revision > 1 {
+        format!(
+            "Updated {noun} {} (revision {}) at {}",
+            upserted.id,
+            upserted.revision,
+            upserted.path.display()
+        )
+    } else {
+        format!(
+            "Wrote {noun} {} at {}",
+            upserted.id,
+            upserted.path.display()
+        )
+    }
+}
+
+fn format_search(
+    response: &noesora_engine::SearchResponse,
+    statuses: &std::collections::HashMap<String, String>,
+) -> String {
     if response.refused {
         return format!(
             "Refused: no evidence found ({})",
@@ -1214,11 +1367,19 @@ fn format_search(response: &noesora_engine::SearchResponse) -> String {
         .hits
         .iter()
         .map(|hit| {
+            let status = if matches!(hit.kind.as_str(), "note" | "handoff") {
+                statuses
+                    .get(&hit.id)
+                    .map(|status| format!("Status: {}\n", clean_terminal(status)))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             format!(
                 "{} [{}] {} · {} · {}
 ID: {}
 Type: {}
-Role: {}
+{}Role: {}
 Path: {}
 Span: {}..{}
 Hash: {}
@@ -1231,6 +1392,7 @@ Field: {}
                 clean_terminal(&hit.session_id.as_deref().unwrap_or("approved record")),
                 clean_terminal(&hit.id),
                 clean_terminal(&hit.kind),
+                status,
                 clean_terminal(&hit.role),
                 clean_terminal(&hit.path),
                 hit.span[0],
