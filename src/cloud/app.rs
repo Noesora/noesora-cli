@@ -171,6 +171,27 @@ const KNOWN_BILLING_PLAN_IDS: [&str; 6] = [
     "team",
 ];
 
+const BILLING_BASE_KEYS: [&str; 6] = [
+    "schema",
+    "plan",
+    "usage",
+    "payment_method",
+    "credits",
+    "invoices",
+];
+
+const BILLING_SUBSCRIPTION_STATUSES: [&str; 9] = [
+    "none",
+    "trialing",
+    "active",
+    "past_due",
+    "canceled",
+    "unpaid",
+    "incomplete",
+    "incomplete_expired",
+    "paused",
+];
+
 struct BillingUsage {
     documents: u64,
     chunks: u64,
@@ -183,12 +204,16 @@ struct BillingFields {
     plan_line: String,
     usage_line: String,
     storage_lines: Vec<String>,
+    subscription_line: Option<String>,
 }
 
 fn format_billing_text(value: &Value) -> Result<String, CloudError> {
     let fields = parse_billing_fields(value)?;
     let mut lines = vec![fields.plan_line, fields.usage_line];
     lines.extend(fields.storage_lines);
+    if let Some(line) = fields.subscription_line {
+        lines.push(line);
+    }
     lines.push("Payment method: none".to_owned());
     lines.push("Credits: none".to_owned());
     lines.push("Invoices: none".to_owned());
@@ -199,22 +224,23 @@ pub(crate) fn format_billing_status(value: &Value) -> Result<String, CloudError>
     let fields = parse_billing_fields(value)?;
     let mut lines = vec![fields.plan_line];
     lines.extend(fields.storage_lines);
+    if let Some(line) = fields.subscription_line {
+        lines.push(line);
+    }
     Ok(lines.join("\n"))
 }
 
 fn parse_billing_fields(value: &Value) -> Result<BillingFields, CloudError> {
     let object = value.as_object().ok_or_else(billing_integrity)?;
-    if !has_exact_keys(
-        object,
-        &[
-            "schema",
-            "plan",
-            "usage",
-            "payment_method",
-            "credits",
-            "invoices",
-        ],
-    ) || object.get("schema").and_then(Value::as_str) != Some("noesora.billing-overview/v1")
+    let known_base_keys = BILLING_BASE_KEYS
+        .iter()
+        .all(|key| object.contains_key(*key));
+    let no_unknown_keys = object
+        .keys()
+        .all(|key| key == "subscription" || BILLING_BASE_KEYS.contains(&key.as_str()));
+    if !known_base_keys
+        || !no_unknown_keys
+        || object.get("schema").and_then(Value::as_str) != Some("noesora.billing-overview/v1")
     {
         return Err(billing_integrity());
     }
@@ -260,11 +286,58 @@ fn parse_billing_fields(value: &Value) -> Result<BillingFields, CloudError> {
         return Err(billing_integrity());
     }
 
+    let subscription_line = parse_billing_subscription_line(object.get("subscription"))?;
+
     Ok(BillingFields {
         plan_line,
         usage_line,
         storage_lines,
+        subscription_line,
     })
+}
+
+fn parse_billing_subscription_line(value: Option<&Value>) -> Result<Option<String>, CloudError> {
+    let value = match value {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some("Subscription: none".to_owned())),
+        Some(value) => value,
+    };
+    let object = value.as_object().ok_or_else(billing_integrity)?;
+    if !has_exact_keys(object, &["status", "trial_end", "checkout_available"]) {
+        return Err(billing_integrity());
+    }
+    let status = object
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|status| BILLING_SUBSCRIPTION_STATUSES.contains(status))
+        .ok_or_else(billing_integrity)?;
+    let trial_end = match object.get("trial_end") {
+        Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(billing_integrity)?),
+        None => return Err(billing_integrity()),
+    };
+    let checkout_available = object
+        .get("checkout_available")
+        .and_then(Value::as_bool)
+        .ok_or_else(billing_integrity)?;
+    let _ = checkout_available;
+    let line = if status == "trialing" {
+        if let Some(epoch) = trial_end {
+            let timestamp = i64::try_from(epoch)
+                .ok()
+                .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
+                .ok_or_else(billing_integrity)?;
+            format!(
+                "Subscription: {status} (trial ends {})",
+                timestamp.format("%Y-%m-%d")
+            )
+        } else {
+            format!("Subscription: {status}")
+        }
+    } else {
+        format!("Subscription: {status}")
+    };
+    Ok(Some(line))
 }
 
 fn format_billing_plan_line(object: &serde_json::Map<String, Value>) -> Result<String, CloudError> {
@@ -1250,5 +1323,97 @@ mod tests {
         assert!(below_limit_text.contains("(25%)"));
         assert!(!below_limit_text
             .contains("Storage limit reached or exceeded. Upgrade your plan to store more."));
+    }
+
+    fn live_trial_billing_fixture() -> Value {
+        let mut value = billing_fixture_with_plan(
+            json!({
+                "id": "personal-trial",
+                "name": "Personal Trial",
+                "access": "trial",
+                "live_billing": true,
+            }),
+            json!({
+                "documents": 2,
+                "chunks": 3,
+                "markdown_bytes": 1260,
+                "used_bytes": 1536,
+                "limit_bytes": 1048576,
+            }),
+        );
+        value["subscription"] = json!({
+            "status": "trialing",
+            "trial_end": 1767225600u64,
+            "checkout_available": true,
+        });
+        value
+    }
+
+    #[test]
+    fn billing_accepts_live_subscription_field_and_formats_it() {
+        let live = live_trial_billing_fixture();
+        assert_eq!(
+            format_billing_text(&live).expect("billing text"),
+            "Plan: Personal Trial (trial, live billing on)\n\
+Usage: 2 documents · 3 chunks · 1.2 KB Markdown stored\n\
+Storage: 1.5 KB / 1 MB (0.1%)\n\
+Subscription: trialing (trial ends 2026-01-01)\n\
+Payment method: none\n\
+Credits: none\n\
+Invoices: none"
+        );
+        assert_eq!(
+            format_billing_status(&live).expect("status billing text"),
+            "Plan: Personal Trial (trial, live billing on)\n\
+Storage: 1.5 KB / 1 MB (0.1%)\n\
+Subscription: trialing (trial ends 2026-01-01)"
+        );
+        assert_eq!(live["payment_method"], Value::Null);
+        assert_eq!(live["credits"], json!([]));
+        assert_eq!(live["invoices"], json!([]));
+    }
+
+    #[test]
+    fn billing_formats_null_subscription_as_none() {
+        let mut value = live_trial_billing_fixture();
+        value["subscription"] = Value::Null;
+        let text = format_billing_text(&value).expect("billing text");
+        assert!(text.contains(
+            "Storage: 1.5 KB / 1 MB (0.1%)\nSubscription: none\nPayment method: none\nCredits: none\nInvoices: none"
+        ));
+        let status = format_billing_status(&value).expect("status billing text");
+        assert!(status.ends_with("\nSubscription: none"));
+    }
+
+    #[test]
+    fn billing_rejects_malformed_subscription_and_unknown_keys() {
+        let malformed_subscriptions = [
+            json!({"status": "delinquent", "trial_end": null, "checkout_available": true}),
+            json!({"status": "active", "trial_end": null}),
+            json!({"status": "active", "trial_end": null, "checkout_available": true, "extra": true}),
+            json!({"status": "trialing", "trial_end": -1, "checkout_available": true}),
+            json!({"status": "active", "trial_end": "2026-01-01", "checkout_available": true}),
+            json!({"status": "active", "trial_end": null, "checkout_available": "yes"}),
+            json!("active"),
+        ];
+        for subscription in malformed_subscriptions {
+            let mut value = live_trial_billing_fixture();
+            value["subscription"] = subscription;
+            assert_eq!(
+                format_billing_text(&value).unwrap_err().code,
+                "CLOUD_INTEGRITY"
+            );
+            assert_eq!(
+                format_billing_status(&value).unwrap_err().code,
+                "CLOUD_INTEGRITY"
+            );
+        }
+
+        let mut unknown_top_level = live_trial_billing_fixture();
+        unknown_top_level["unexpected"] = json!(true);
+        assert_eq!(
+            format_billing_text(&unknown_top_level).unwrap_err().code,
+            "CLOUD_INTEGRITY"
+        );
     }
 }
