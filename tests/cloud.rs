@@ -746,6 +746,7 @@ fn query_help_describes_query_and_mcp_help_lists_tools() {
     }
 }
 
+#[test]
 fn feedback_commands_are_in_help_and_validate_before_login_or_network() {
     let fixture = Fixture::new();
     let home = fixture.dir("home");
