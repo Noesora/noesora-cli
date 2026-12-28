@@ -585,7 +585,7 @@ impl AppMcp {
     }
 
     #[tool(
-        description = "Read the personal Cloud billing overview. Returns the Cloud API response JSON unchanged: schema, plan, usage, payment_method, credits, and invoices. This tool is read-only and never creates, changes, or deletes payment, credit, or invoice records."
+        description = "Read the personal Cloud billing overview. Returns the Cloud API response JSON unchanged: schema, plan, usage, payment_method, credits, and invoices. The usage fields include used_bytes and limit_bytes (limit_bytes may be null for unlimited). If used_bytes >= limit_bytes, Cloud storage is full and writes are blocked with 402 STORAGE_LIMIT_EXCEEDED; tell the user to upgrade at https://app.noesora.xyz/settings — Personal $4.99/mo (500 MB), Pro $20/mo (2 GB, most popular), or Premium $50/mo (5 GB). This tool is read-only and never creates, changes, or deletes payment, credit, or invoice records."
     )]
     async fn billing_overview(
         &self,

@@ -266,9 +266,9 @@ fn parse_billing_fields(value: &Value) -> Result<BillingFields, CloudError> {
             .limit_bytes
             .is_some_and(|limit| usage.used_bytes >= limit)
         {
-            lines.push(
-                "Storage limit reached or exceeded. Upgrade your plan to store more.".to_owned(),
-            );
+            lines.push(format!(
+                "Your memory is full. Upgrade at {DEFAULT_APP_ORIGIN}/settings — Pro ($20/mo, 2 GB) is most popular."
+            ));
         }
         (usage_line, lines)
     };
@@ -1297,8 +1297,14 @@ mod tests {
         }));
         let over_limit_text = format_billing_text(&over_limit).expect("over-limit storage");
         assert!(over_limit_text.contains("Storage: 1.5 KB / 1 KB (150%)"));
-        assert!(over_limit_text
-            .contains("Storage limit reached or exceeded. Upgrade your plan to store more."));
+        let full_warning = format!(
+            "Your memory is full. Upgrade at {DEFAULT_APP_ORIGIN}/settings — Pro ($20/mo, 2 GB) is most popular."
+        );
+        assert!(over_limit_text.contains(&full_warning));
+        assert!(over_limit_text.contains(DEFAULT_APP_ORIGIN));
+        assert!(over_limit_text.contains("Pro ($20/mo, 2 GB) is most popular"));
+        let over_limit_status = format_billing_status(&over_limit).expect("over-limit status");
+        assert!(over_limit_status.contains(&full_warning));
 
         let at_limit = billing_fixture(json!({
             "documents": 1,
@@ -1309,8 +1315,7 @@ mod tests {
         }));
         let at_limit_text = format_billing_text(&at_limit).expect("at-limit storage");
         assert!(at_limit_text.contains("(100%)"));
-        assert!(at_limit_text
-            .contains("Storage limit reached or exceeded. Upgrade your plan to store more."));
+        assert!(at_limit_text.contains(&full_warning));
 
         let below_limit = billing_fixture(json!({
             "documents": 1,
@@ -1321,8 +1326,8 @@ mod tests {
         }));
         let below_limit_text = format_billing_text(&below_limit).expect("below-limit storage");
         assert!(below_limit_text.contains("(25%)"));
-        assert!(!below_limit_text
-            .contains("Storage limit reached or exceeded. Upgrade your plan to store more."));
+        assert!(!below_limit_text.contains("Your memory is full"));
+        assert!(!below_limit_text.contains(&full_warning));
     }
 
     fn live_trial_billing_fixture() -> Value {
