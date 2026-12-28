@@ -584,3 +584,53 @@ fn shipped_cloud_skill_documents_failure_follow_up() {
         assert!(skill.contains(needle), "skill missing: {needle}");
     }
 }
+
+#[test]
+fn query_help_describes_query_and_mcp_help_lists_tools() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+
+    let query_help = output(
+        &mut bin(&home, &cwd).args(["query", "--help"]),
+        "query help",
+    );
+    assert!(query_help.status.success());
+    let query_text = String::from_utf8(query_help.stdout).expect("UTF-8 query help");
+    assert!(
+        query_text.contains("Run one read-only, row-capped SQL query and print CSV"),
+        "{query_text}"
+    );
+    assert!(!query_text.contains("List stored records"), "{query_text}");
+
+    let records_help = output(
+        &mut bin(&home, &cwd).args(["records", "--help"]),
+        "records help",
+    );
+    assert!(records_help.status.success());
+    let records_text = String::from_utf8(records_help.stdout).expect("UTF-8 records help");
+    assert!(
+        records_text.contains("List stored records (notes and handoffs)"),
+        "{records_text}"
+    );
+    assert!(
+        !records_text.contains("Run one read-only"),
+        "{records_text}"
+    );
+
+    let mcp_help = output(&mut bin(&home, &cwd).args(["mcp", "--help"]), "mcp help");
+    assert!(mcp_help.status.success());
+    let mcp_text = String::from_utf8(mcp_help.stdout).expect("UTF-8 mcp help");
+    for tool in [
+        "search",
+        "query",
+        "note",
+        "remember",
+        "handoff",
+        "session_list",
+        "session_read",
+    ] {
+        assert!(mcp_text.contains(tool), "missing {tool}: {mcp_text}");
+    }
+    assert!(mcp_text.contains("MCP-only"), "{mcp_text}");
+}

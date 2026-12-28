@@ -71,9 +71,7 @@ enum Command {
     /// Rebuild derived store data from canonical snapshots and records.
     Rebuild,
     /// Import existing Markdown records without modifying their originals.
-    ImportVault {
-        path: PathBuf,
-    },
+    ImportVault { path: PathBuf },
     /// Search local evidence with source citations.
     Search {
         /// Text or semantic retrieval over the local store.
@@ -108,16 +106,17 @@ enum Command {
         /// Note body.
         body: Vec<String>,
     },
-    /// Run one read-only, row-capped SQL query and print CSV.
     /// List stored records (notes and handoffs).
     Records {
         #[command(subcommand)]
         action: RecordsCommand,
     },
-    Query {
-        sql: String,
-    },
+    /// Run one read-only, row-capped SQL query and print CSV.
+    Query { sql: String },
     /// Serve shared engine tools over MCP stdio.
+    #[command(
+        after_help = "MCP exposes search, query, note, remember, handoff, session_list, and session_read; handoff and remember are MCP-only."
+    )]
     Mcp {
         /// Restrict this MCP connection to an explicit read-only memory scope.
         #[arg(long)]

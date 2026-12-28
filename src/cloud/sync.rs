@@ -70,11 +70,51 @@ struct RecordRow {
     hash: String,
 }
 
-pub(crate) fn sync(store: &Store) -> Result<CloudOutput, CloudError> {
+pub(crate) fn sync(store: &Store, json_output: bool) -> Result<CloudOutput, CloudError> {
     let (account, token) = auth::authenticated_token(store)?;
-    let mut summary = sync_with_token(store, &account, &token)?;
+    sync_with_credentials(store, &account, &token, !json_output)
+}
+
+fn sync_with_credentials(
+    store: &Store,
+    account: &CloudAccountV1,
+    token: &str,
+    show_progress: bool,
+) -> Result<CloudOutput, CloudError> {
+    sync_with_credentials_and_brain(store, account, token, show_progress, |store, api, token| {
+        super::brain_sync::sync_brain(store, api, token)
+    })
+}
+
+fn sync_with_credentials_and_brain<B>(
+    store: &Store,
+    account: &CloudAccountV1,
+    token: &str,
+    show_progress: bool,
+    run_brain: B,
+) -> Result<CloudOutput, CloudError>
+where
+    B: FnOnce(&Store, &CloudApi, &str) -> Result<super::brain_sync::BrainSyncSummary, CloudError>,
+{
+    let mut pacer = Pacer::new(super::pacing::configured_pause());
+    let mut summary = sync_with_token_with(store, account, token, &mut pacer, show_progress)?;
+    let mut state_diagnostics = Vec::new();
+    if let Err(error) = write_sync_state(store, &summary) {
+        state_diagnostics.push(state_write_diagnostic(&error));
+    }
     let api = CloudApi::new(&account.api_origin)?;
-    let brain = super::brain_sync::sync_brain(store, &api, &token)?;
+    let brain = match run_brain(store, &api, token) {
+        Ok(brain) => brain,
+        Err(error) => return Err(error),
+    };
+    let brain_changed = brain.nodes_created
+        + brain.nodes_updated
+        + brain.nodes_unchanged
+        + brain.edges_created
+        + brain.edges_updated
+        + brain.edges_unchanged
+        + brain.failed_batches
+        > 0;
     summary.nodes_created = brain.nodes_created;
     summary.nodes_updated = brain.nodes_updated;
     summary.nodes_unchanged = brain.nodes_unchanged;
@@ -83,10 +123,18 @@ pub(crate) fn sync(store: &Store) -> Result<CloudOutput, CloudError> {
     summary.edges_unchanged = brain.edges_unchanged;
     summary.failed_batches = brain.failed_batches;
     summary.brain_errors = brain.errors;
-    if let Err(error) = write_sync_state(store, &summary) {
-        eprintln!("cloud sync: could not record sync state: {}", error.message);
+    if brain_changed {
+        if let Err(error) = write_sync_state(store, &summary) {
+            state_diagnostics.push(state_write_diagnostic(&error));
+        }
     }
-    Ok(sync_output(summary))
+    let mut output = sync_output(summary);
+    output.diagnostics.extend(state_diagnostics);
+    Ok(output)
+}
+
+pub(crate) fn state_write_diagnostic(error: &CloudError) -> String {
+    format!("could not record sync state: {}", error.message)
 }
 
 pub(crate) fn sync_with_token(
@@ -95,7 +143,7 @@ pub(crate) fn sync_with_token(
     token: &str,
 ) -> Result<SyncSummary, CloudError> {
     let mut pacer = Pacer::new(super::pacing::configured_pause());
-    sync_with_token_with(store, account, token, &mut pacer)
+    sync_with_token_with(store, account, token, &mut pacer, true)
 }
 
 /// Sync records to the Cloud KB, pacing between record PUT requests.
@@ -104,6 +152,7 @@ pub(crate) fn sync_with_token_with<S>(
     account: &CloudAccountV1,
     token: &str,
     pacer: &mut Pacer<S>,
+    show_progress: bool,
 ) -> Result<SyncSummary, CloudError>
 where
     S: FnMut(Duration),
@@ -127,7 +176,9 @@ where
         synced_hashes: BTreeMap::new(),
     };
     let total = records.len();
-    eprintln!("cloud sync: syncing records... 0/{total}");
+    if show_progress {
+        eprintln!("cloud sync: syncing records... 0/{total}");
+    }
     for (index, record) in records.into_iter().enumerate() {
         pacer.step();
         let doc_id = doc_id_for_record(&record.id);
@@ -151,7 +202,9 @@ where
                 });
             }
         }
-        eprintln!("cloud sync: syncing records... {}/{total}", index + 1);
+        if show_progress {
+            eprintln!("cloud sync: syncing records... {}/{total}", index + 1);
+        }
     }
     Ok(summary)
 }
@@ -775,6 +828,106 @@ mod tests {
         let title = sanitize_cloud_title(&raw);
         assert_eq!(title.encode_utf16().count(), MAX_TITLE_UTF16_UNITS);
         assert!(validate_document(&title, "body").is_ok());
+    }
+
+    #[test]
+    fn sync_writes_state_before_brain_and_keeps_it_on_brain_error() {
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Ordered note", "Ordered body", "note");
+        let server = TestServer::start(vec![doc_response()]);
+        let account = test_account(&server.origin);
+        let output = sync_with_credentials_and_brain(
+            &temp.store,
+            &account,
+            "fixture-access-token",
+            false,
+            |store, _api, _token| {
+                let state = load_sync_state(store).expect("state written before brain");
+                assert!(state.records.contains_key(&written.id));
+                assert_eq!(sync_state_info(store).pending_records, Some(0));
+                Ok(super::super::brain_sync::BrainSyncSummary::default())
+            },
+        )
+        .expect("sync succeeds");
+        assert_eq!(output.exit, ExitCode::SUCCESS);
+        assert_eq!(server.finish().len(), 1);
+        assert_eq!(sync_state_info(&temp.store).pending_records, Some(0));
+
+        let temp = TempStore::new();
+        let written = note(&temp.store, "Brain failure note", "Body", "note");
+        let server = TestServer::start(vec![doc_response()]);
+        let account = test_account(&server.origin);
+        let error = sync_with_credentials_and_brain(
+            &temp.store,
+            &account,
+            "fixture-access-token",
+            false,
+            |_store, _api, _token| Err(CloudError::new("BRAIN_FAILED", "brain failed")),
+        )
+        .expect_err("brain error is returned");
+        assert_eq!(error.code, "BRAIN_FAILED");
+        assert_eq!(server.finish().len(), 1);
+        let state = load_sync_state(&temp.store).expect("state survives brain error");
+        assert!(state.records.contains_key(&written.id));
+        assert_eq!(sync_state_info(&temp.store).pending_records, Some(0));
+    }
+
+    fn run_sync_child(show_progress: bool) {
+        let temp = TempStore::new();
+        note(&temp.store, "Json sync note", "Json sync body", "note");
+        let server = TestServer::start(vec![doc_response(), TestReply::json(json!({}))]);
+        let account = test_account(&server.origin);
+        let output =
+            sync_with_credentials(&temp.store, &account, "fixture-access-token", show_progress)
+                .expect("sync succeeds");
+        assert_eq!(output.exit, ExitCode::SUCCESS, "{}", output.payload);
+        assert_eq!(server.finish().len(), 2);
+    }
+
+    #[test]
+    fn json_sync_has_empty_stderr_on_success() {
+        let test_name = "cloud::sync::tests::json_sync_has_empty_stderr_on_success";
+        match std::env::var("NOESORA_SYNC_STDERR_CHILD").as_deref() {
+            Ok("quiet") => {
+                run_sync_child(false);
+                return;
+            }
+            Ok("progress") => {
+                run_sync_child(true);
+                return;
+            }
+            _ => {}
+        }
+        let exe = std::env::current_exe().expect("current test binary");
+        let child = |mode: &str| {
+            std::process::Command::new(&exe)
+                .args([test_name, "--exact", "--nocapture"])
+                .env("NOESORA_SYNC_STDERR_CHILD", mode)
+                .output()
+                .expect("run sync child")
+        };
+        let quiet = child("quiet");
+        assert!(
+            quiet.status.success(),
+            "quiet child failed: {}",
+            String::from_utf8_lossy(&quiet.stderr)
+        );
+        assert!(
+            quiet.stderr.is_empty(),
+            "JSON sync stderr not empty: {}",
+            String::from_utf8_lossy(&quiet.stderr)
+        );
+        let progress = child("progress");
+        assert!(
+            progress.status.success(),
+            "progress child failed: {}",
+            String::from_utf8_lossy(&progress.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&progress.stderr).contains("cloud sync: syncing records"),
+            "text sync progress missing: {}",
+            String::from_utf8_lossy(&progress.stderr)
+        );
     }
 
     #[test]
