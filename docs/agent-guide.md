@@ -197,9 +197,13 @@ flow (`kb_search`, `kb_list_documents`, `kb_get_document`, read-only
 `brain_graph` accepts optional `limit` (1-400), `kind` (`session`, `message`,
 `passage`, `document`, `chunk`), `session_id`, `focus`, `semantic`
 (`true`/`false`), and `project`; `project` filters the already-fetched nodes
-client-side. `noesora app mcp` adds `kb_create_document` (create-only) and
-read-only `billing_overview`.
-
+client-side. `noesora app mcp` adds `kb_create_document` (create-only),
+read-only `billing_overview`, `feedback_submit`, and `feedback_list`.
+`feedback_submit` requires `kind` (`feedback`, `ticket`, or `dispute`),
+`category`, `summary`, `details`, and explicit boolean consent fields
+`consent_share_identity` and `consent_share_context`; omitting either consent
+field is a validation error. The agent must obtain explicit user consent
+before setting either consent field to true.
 ## Real command list
 
 Local commands (offline):
@@ -260,7 +264,11 @@ noesora brain status
 noesora brain graph [--limit <1-400>] [--kind session|message|passage|document|chunk]
   [--session-id <ID>] [--focus <NODE_ID>] [--semantic [true|false]] [--project <P>]
 noesora brain node <NODE_ID>
-```
+noesora feedback submit <feedback|ticket|dispute> --category <CAT> --summary <SUM>
+  [DETAILS... | --body <TEXT> | --file <PATH> | --stdin]
+  [--consent-share-identity] [--consent-share-context]
+  [--reference-sha256 <sha256:...> --span-start <N> --span-end <N>]
+noesora feedback list```
 
 Notes:
 
@@ -281,3 +289,13 @@ Notes:
   `brain graph` filters the fetched nodes client-side, not on the server.
   `brain node` exists in the CLI only; the local Cloud MCP exposes
   `brain_status` and `brain_graph`.
+- `feedback submit` consent flags default to false. Set
+  `--consent-share-identity` only with explicit user consent to store the Cloud
+  identity with the ticket, and `--consent-share-context` only with explicit
+  user consent to store details and any cited reference. Never set either
+  without explicit user consent. Details may be empty and accept at most one of
+  `DETAILS...`, `--body`, `--file`, or `--stdin`; the reference flags must be
+  passed together and validate `sha256:<64 lowercase hex>` with
+  `span_end >= span_start`. `feedback list` returns your own tickets; anonymous
+  submissions without identity consent do not appear. Feedback is rate limited
+  to 10 per 10 minutes per user (`RATE_LIMITED`).

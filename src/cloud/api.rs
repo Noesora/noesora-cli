@@ -256,6 +256,24 @@ impl CloudApi {
         Ok(value)
     }
 
+    pub(crate) fn submit_feedback(
+        &self,
+        token: &str,
+        body: &impl Serialize,
+    ) -> Result<Value, CloudError> {
+        let url = self.endpoint("/v1/me/feedback")?;
+        let response = self.send(Method::POST, url, Some(token), Some(body))?;
+        let (status, value) = read_json(status_and_body(response)?)?;
+        if !(200..300).contains(&status) {
+            return Err(public_error(status, &value, None));
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn list_tickets(&self, token: &str) -> Result<Value, CloudError> {
+        self.get_json("/v1/me/tickets", Some(token))
+    }
+
     fn get_json(&self, path: &str, token: Option<&str>) -> Result<Value, CloudError> {
         let url = self.endpoint(path)?;
         self.get_json_url(url, token)

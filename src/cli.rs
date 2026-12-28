@@ -14,7 +14,7 @@ use crate::{config, mcp, memory_policy::MemoryPolicy};
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Optional Cloud: run `noesora cloud connect` to sign in and sync note and handoff records to your personal Cloud Knowledge Base.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOptional Cloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nOnly Cloud, app, and brain commands use the network. Local commands and local MCP stay offline."
+    after_help = "Optional Cloud: run `noesora cloud connect` to sign in and sync note and handoff records to your personal Cloud Knowledge Base.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOptional Cloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nOptional Cloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nOnly Cloud, app, brain, and feedback commands use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -148,6 +148,11 @@ enum Command {
     Brain {
         #[command(subcommand)]
         action: crate::cloud::BrainCommand,
+    },
+    /// Submit Cloud feedback, tickets, or disputes and list your Cloud tickets.
+    Feedback {
+        #[command(subcommand)]
+        action: crate::cloud::FeedbackCommand,
     },
 }
 
@@ -343,6 +348,7 @@ pub fn run() -> ExitCode {
         Command::Cloud { action } => crate::cloud::run(action, json),
         Command::App { action } => crate::cloud::run_app(action, json),
         Command::Brain { action } => crate::cloud::run_brain(action, json),
+        Command::Feedback { action } => crate::cloud::run_feedback(action, json),
         command => match config::open_store() {
             Ok(store) => {
                 if json {
@@ -866,6 +872,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
         Command::Cloud { .. }
         | Command::App { .. }
         | Command::Brain { .. }
+        | Command::Feedback { .. }
         | Command::Mcp { .. }
         | Command::Tui => {
             unreachable!("handled before opening the store")

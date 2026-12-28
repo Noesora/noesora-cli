@@ -128,7 +128,7 @@ noesora cloud logout
 Cloud read surfaces:
 
 - `noesora cloud mcp` — read-only stdio MCP over the personal Cloud KB: `kb_search`, `kb_list_documents`, `kb_get_document`, plus the two-step `connect` / `connect_status` device sign-in so an agent can connect the user without a terminal.
-- `noesora app mcp` — stdio MCP adding `kb_create_document` (create-only, idempotent by title+bytes) and read-only `billing_overview`.
+- `noesora app mcp` — stdio MCP adding `kb_create_document` (create-only, idempotent by title+bytes), read-only `billing_overview`, and feedback tools `feedback_submit` (with required consent flags `consent_share_identity`/`consent_share_context`) + read-only `feedback_list`. CLI equivalent: `noesora feedback submit|list` (opt-in `--consent-share-identity`/`--consent-share-context`). Never share identity or context without explicit user consent.
 - `noesora app open|status|list|get|search|create|billing|mcp` — direct Cloud KB commands; `--mode hybrid|text|semantic` applies to Cloud app search.
 - Remote hosted bridge: `https://mcp.noesora.xyz/v1` (streamable HTTP) is the only endpoint. Agents connect through that hostname only, never a raw platform URL. It serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) and, for session-mode connections, the same two-step `connect` / `connect_status` device grant: show the user the returned `verification_uri` and `user_code` exactly as given, wait for them to approve, then poll `connect_status`.
 

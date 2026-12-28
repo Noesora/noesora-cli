@@ -18,6 +18,7 @@ pub(crate) mod auth;
 pub(crate) mod autosync;
 pub(crate) mod brain;
 pub(crate) mod brain_sync;
+pub(crate) mod feedback;
 pub(crate) mod local;
 pub(crate) mod mcp;
 pub(crate) mod pacing;
@@ -144,6 +145,51 @@ pub(crate) enum AppCommand {
     Billing,
     /// Serve the personal Cloud app as an MCP stdio server with read, create, and billing tools.
     Mcp,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum FeedbackCommand {
+    /// Submit feedback, a ticket, or a dispute to the Noesora Cloud team.
+    Submit {
+        /// Feedback kind: feedback, ticket, or dispute.
+        #[arg(value_enum)]
+        kind: feedback::FeedbackKindArg,
+        /// Feedback category, at most 64 UTF-16 code units.
+        #[arg(long)]
+        category: String,
+        /// One-line feedback summary, at most 200 UTF-16 code units.
+        #[arg(long)]
+        summary: String,
+        /// Feedback details passed as arguments; joined with newlines.
+        #[arg(value_name = "DETAILS")]
+        details: Vec<String>,
+        /// Feedback details passed with --body; joined with newlines.
+        #[arg(long = "body", value_name = "TEXT")]
+        body: Vec<String>,
+        /// Read feedback details from a file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Read feedback details from standard input.
+        #[arg(long)]
+        stdin: bool,
+        /// Consent to store your Cloud identity with this submission (default false).
+        #[arg(long)]
+        consent_share_identity: bool,
+        /// Consent to store details and any cited reference with this submission (default false).
+        #[arg(long)]
+        consent_share_context: bool,
+        /// Referenced record sha256:<64 lowercase hex> (disputes).
+        #[arg(long, value_name = "SHA256")]
+        reference_sha256: Option<String>,
+        /// Referenced span start byte offset (requires --reference-sha256 and --span-end).
+        #[arg(long, value_name = "BYTE")]
+        span_start: Option<u64>,
+        /// Referenced span end byte offset (requires --reference-sha256 and --span-start).
+        #[arg(long, value_name = "BYTE")]
+        span_end: Option<u64>,
+    },
+    /// List your Cloud feedback tickets.
+    List,
 }
 
 #[derive(Debug)]
@@ -309,6 +355,70 @@ pub(crate) fn run_app(command: AppCommand, json_output: bool) -> ExitCode {
         } => app::create(&store, &title, file.as_deref(), stdin, &body),
         AppCommand::Billing => app::billing(&store),
         AppCommand::Open { .. } | AppCommand::Mcp => unreachable!("handled above"),
+    };
+    match result {
+        Ok(output) => emit_output(json_output, output),
+        Err(err) => emit_error(json_output, err),
+    }
+}
+
+pub(crate) fn run_feedback(command: FeedbackCommand, json_output: bool) -> ExitCode {
+    let store = match crate::config::open_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return emit_error(
+                json_output,
+                CloudError::new("CLOUD_LOCAL_STORE", err.to_string()),
+            )
+        }
+    };
+    let result = match command {
+        FeedbackCommand::Submit {
+            kind,
+            category,
+            summary,
+            details,
+            body,
+            file,
+            stdin,
+            consent_share_identity,
+            consent_share_context,
+            reference_sha256,
+            span_start,
+            span_end,
+        } => {
+            let reference = match (reference_sha256, span_start, span_end) {
+                (None, None, None) => None,
+                (Some(sha256), Some(span_start), Some(span_end)) => {
+                    Some(feedback::FeedbackReference {
+                        sha256,
+                        span_start,
+                        span_end,
+                    })
+                }
+                _ => return emit_error(
+                    json_output,
+                    CloudError::new(
+                        "INVALID_ARGUMENT",
+                        "--reference-sha256, --span-start, and --span-end must be passed together.",
+                    ),
+                ),
+            };
+            feedback::submit(
+                &store,
+                kind.as_str(),
+                &category,
+                &summary,
+                &details,
+                &body,
+                file.as_deref(),
+                stdin,
+                consent_share_identity,
+                consent_share_context,
+                reference,
+            )
+        }
+        FeedbackCommand::List => feedback::list(&store),
     };
     match result {
         Ok(output) => emit_output(json_output, output),
