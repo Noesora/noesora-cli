@@ -162,13 +162,56 @@ pub(crate) fn create_with(
     Ok(CloudOutput::success("app create", payload, text))
 }
 
-const KNOWN_BILLING_PLAN_IDS: [&str; 6] = [
-    "personal-alpha",
-    "personal-trial",
-    "personal-paid",
-    "personal-pro",
-    "personal-premium",
-    "team",
+struct KnownBillingPlan {
+    id: &'static str,
+    name: &'static str,
+    access: &'static str,
+    live_billing: bool,
+}
+
+const KNOWN_BILLING_PLANS: [KnownBillingPlan; 7] = [
+    KnownBillingPlan {
+        id: "free",
+        name: "Free",
+        access: "free",
+        live_billing: true,
+    },
+    KnownBillingPlan {
+        id: "personal-alpha",
+        name: "Personal Alpha",
+        access: "invite_only",
+        live_billing: false,
+    },
+    KnownBillingPlan {
+        id: "personal-trial",
+        name: "Personal Cloud Trial",
+        access: "trial",
+        live_billing: true,
+    },
+    KnownBillingPlan {
+        id: "personal-paid",
+        name: "Personal Cloud",
+        access: "paid",
+        live_billing: true,
+    },
+    KnownBillingPlan {
+        id: "personal-pro",
+        name: "Personal Cloud Pro",
+        access: "paid",
+        live_billing: true,
+    },
+    KnownBillingPlan {
+        id: "personal-premium",
+        name: "Personal Cloud Premium",
+        access: "paid",
+        live_billing: true,
+    },
+    KnownBillingPlan {
+        id: "team",
+        name: "Team",
+        access: "team",
+        live_billing: true,
+    },
 ];
 
 const BILLING_BASE_KEYS: [&str; 6] = [
@@ -349,27 +392,22 @@ fn format_billing_plan_line(object: &serde_json::Map<String, Value>) -> Result<S
     let id = plan
         .get("id")
         .and_then(Value::as_str)
-        .filter(|id| KNOWN_BILLING_PLAN_IDS.contains(id))
         .ok_or_else(billing_integrity)?;
-    let _ = id;
-    let name = plan
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.trim().is_empty())
+    let expected = KNOWN_BILLING_PLANS
+        .iter()
+        .find(|known| known.id == id)
         .ok_or_else(billing_integrity)?;
-    let access = plan
-        .get("access")
-        .and_then(Value::as_str)
-        .filter(|access| !access.trim().is_empty())
-        .ok_or_else(billing_integrity)?;
-    let live_billing = plan
-        .get("live_billing")
-        .and_then(Value::as_bool)
-        .ok_or_else(billing_integrity)?;
+    if plan.get("name").and_then(Value::as_str) != Some(expected.name)
+        || plan.get("access").and_then(Value::as_str) != Some(expected.access)
+        || plan.get("live_billing").and_then(Value::as_bool) != Some(expected.live_billing)
+    {
+        return Err(billing_integrity());
+    }
     Ok(format!(
-        "Plan: {name} ({}, live billing {})",
-        access.replace('_', " "),
-        if live_billing { "on" } else { "off" }
+        "Plan: {} ({}, live billing {})",
+        expected.name,
+        expected.access.replace('_', " "),
+        if expected.live_billing { "on" } else { "off" }
     ))
 }
 
@@ -1118,6 +1156,36 @@ mod tests {
             },
             {
                 let mut value = valid.clone();
+                value["plan"] = json!({
+                    "id": "free",
+                    "name": "Free Plan",
+                    "access": "free",
+                    "live_billing": true,
+                });
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["plan"] = json!({
+                    "id": "free",
+                    "name": "Free",
+                    "access": "trial",
+                    "live_billing": true,
+                });
+                value
+            },
+            {
+                let mut value = valid.clone();
+                value["plan"] = json!({
+                    "id": "free",
+                    "name": "Free",
+                    "access": "free",
+                    "live_billing": false,
+                });
+                value
+            },
+            {
+                let mut value = valid.clone();
                 value["plan"]["live_billing"] = json!("yes");
                 value
             },
@@ -1212,6 +1280,13 @@ mod tests {
     fn billing_accepts_known_plans_and_quota_states() {
         let plans = [
             (
+                "free",
+                "Free",
+                "free",
+                true,
+                "Plan: Free (free, live billing on)",
+            ),
+            (
                 "personal-alpha",
                 "Personal Alpha",
                 "invite_only",
@@ -1220,31 +1295,31 @@ mod tests {
             ),
             (
                 "personal-trial",
-                "Personal Trial",
+                "Personal Cloud Trial",
                 "trial",
-                false,
-                "Plan: Personal Trial (trial, live billing off)",
+                true,
+                "Plan: Personal Cloud Trial (trial, live billing on)",
             ),
             (
                 "personal-paid",
-                "Personal Paid",
+                "Personal Cloud",
                 "paid",
                 true,
-                "Plan: Personal Paid (paid, live billing on)",
+                "Plan: Personal Cloud (paid, live billing on)",
             ),
             (
                 "personal-pro",
-                "Personal Pro",
+                "Personal Cloud Pro",
                 "paid",
                 true,
-                "Plan: Personal Pro (paid, live billing on)",
+                "Plan: Personal Cloud Pro (paid, live billing on)",
             ),
             (
                 "personal-premium",
-                "Personal Premium",
+                "Personal Cloud Premium",
                 "paid",
                 true,
-                "Plan: Personal Premium (paid, live billing on)",
+                "Plan: Personal Cloud Premium (paid, live billing on)",
             ),
             (
                 "team",
@@ -1330,11 +1405,35 @@ mod tests {
         assert!(!below_limit_text.contains(&full_warning));
     }
 
+    #[test]
+    fn billing_accepts_free_plan_with_100_mb_quota() {
+        let free = billing_fixture_with_plan(
+            json!({
+                "id": "free",
+                "name": "Free",
+                "access": "free",
+                "live_billing": true,
+            }),
+            json!({
+                "documents": 2,
+                "chunks": 3,
+                "markdown_bytes": 1260,
+                "used_bytes": 1536,
+                "limit_bytes": 104857600,
+            }),
+        );
+        let text = format_billing_text(&free).expect("free plan billing text");
+        assert!(text.contains("Plan: Free (free, live billing on)"));
+        assert!(text.contains("Storage: 1.5 KB / 100 MB (0%)"));
+        assert!(!text.contains("Your memory is full"));
+        assert!(!text.contains("Upgrade"));
+    }
+
     fn live_trial_billing_fixture() -> Value {
         let mut value = billing_fixture_with_plan(
             json!({
                 "id": "personal-trial",
-                "name": "Personal Trial",
+                "name": "Personal Cloud Trial",
                 "access": "trial",
                 "live_billing": true,
             }),
@@ -1359,7 +1458,7 @@ mod tests {
         let live = live_trial_billing_fixture();
         assert_eq!(
             format_billing_text(&live).expect("billing text"),
-            "Plan: Personal Trial (trial, live billing on)\n\
+            "Plan: Personal Cloud Trial (trial, live billing on)\n\
 Usage: 2 documents · 3 chunks · 1.2 KB Markdown stored\n\
 Storage: 1.5 KB / 1 MB (0.1%)\n\
 Subscription: trialing (trial ends 2026-01-01)\n\
@@ -1369,7 +1468,7 @@ Invoices: none"
         );
         assert_eq!(
             format_billing_status(&live).expect("status billing text"),
-            "Plan: Personal Trial (trial, live billing on)\n\
+            "Plan: Personal Cloud Trial (trial, live billing on)\n\
 Storage: 1.5 KB / 1 MB (0.1%)\n\
 Subscription: trialing (trial ends 2026-01-01)"
         );

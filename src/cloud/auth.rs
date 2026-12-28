@@ -1763,7 +1763,7 @@ mod tests {
             "schema": "noesora.billing-overview/v1",
             "plan": {
                 "id": "personal-pro",
-                "name": "Personal Pro",
+                "name": "Personal Cloud Pro",
                 "access": "paid",
                 "live_billing": true,
             },
@@ -1813,7 +1813,7 @@ mod tests {
         assert!(
             output
                 .text
-                .contains("Plan: Personal Pro (paid, live billing on)"),
+                .contains("Plan: Personal Cloud Pro (paid, live billing on)"),
             "{}",
             output.text
         );
@@ -1830,6 +1830,46 @@ mod tests {
             requests[0].headers.get("authorization").map(String::as_str),
             Some("Bearer fixture-access-token")
         );
+    }
+
+    #[test]
+    fn status_connected_reports_free_plan_and_100_mb_storage() {
+        let server = TestServer::start(vec![TestReply::json(json!({
+            "schema": "noesora.billing-overview/v1",
+            "plan": {
+                "id": "free",
+                "name": "Free",
+                "access": "free",
+                "live_billing": true,
+            },
+            "usage": {
+                "documents": 2,
+                "chunks": 3,
+                "markdown_bytes": 1260,
+                "used_bytes": 1536,
+                "limit_bytes": 104857600,
+            },
+            "payment_method": null,
+            "credits": [],
+            "invoices": [],
+        }))]);
+        let (temp, credentials) = connected_status_fixture(&server.origin);
+        let output = status_with(&temp.store, &credentials).expect("status with billing");
+        assert_eq!(output.payload["connected"], true);
+        assert!(
+            output.text.contains("Plan: Free (free, live billing on)"),
+            "{}",
+            output.text
+        );
+        assert!(
+            output.text.contains("Storage: 1.5 KB / 100 MB (0%)"),
+            "{}",
+            output.text
+        );
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/me/billing");
     }
 
     #[test]
