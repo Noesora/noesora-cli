@@ -14,7 +14,7 @@ use crate::{config, mcp, memory_policy::MemoryPolicy};
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Optional Cloud: run `noesora cloud connect` to sign in and sync note and handoff records to your personal Cloud Knowledge Base.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOptional Cloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nOptional Cloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nOnly Cloud, app, brain, and feedback commands use the network. Local commands and local MCP stay offline."
+    after_help = "Optional Cloud: run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOptional Cloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nOptional Cloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nOnly Cloud, app, brain, and feedback commands use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -874,6 +874,9 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 project: project.unwrap_or_else(|| "local".to_owned()),
                 files,
             };
+            if let Err(err) = mcp::validate_record_fields(&input.title, &input.body, &input.files) {
+                return fail(json_output, err);
+            }
             match store.upsert_record(&input) {
                 Ok(upserted) => {
                     let text = if !upserted.updated {
@@ -912,6 +915,9 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 project: project.unwrap_or_else(|| "local".to_owned()),
                 files,
             };
+            if let Err(err) = mcp::validate_record_fields(&input.title, &input.body, &input.files) {
+                return fail(json_output, err);
+            }
             match store.upsert_record(&input) {
                 Ok(upserted) => {
                     let text = format_written_record("note", &upserted);
@@ -946,6 +952,9 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 project: project.unwrap_or_else(|| "local".to_owned()),
                 files,
             };
+            if let Err(err) = mcp::validate_record_fields(&input.title, &input.body, &input.files) {
+                return fail(json_output, err);
+            }
             match store.upsert_record(&input) {
                 Ok(upserted) => {
                     let text = format_written_record("handoff", &upserted);

@@ -187,6 +187,17 @@ the upsert landed.
 
 Cloud is optional; local commands and local MCP stay offline without it.
 
+In plain terms: connecting copies data off your machine. Nothing is sent to
+Noesora Cloud until you run `noesora cloud connect` (or an app-level connect)
+and approve it in a browser; after that, the Cloud commands below, the hosted
+MCP endpoint, and Cloud autosync read and write records in your Noesora Cloud
+account over the network. When connected, Cloud sync also uploads your local
+notes, handoffs, and session history (sessions, messages, and passages) as
+brain nodes. Sync from CLI to Cloud is one-way and only updates existing Cloud
+docs — the CLI never deletes anything in Cloud. Local notes,
+search, and MCP keep working from `~/.noesora/store` while you are offline or
+after `noesora cloud logout`.
+
 ### Terminal device grant
 
 ```bash

@@ -69,7 +69,7 @@ pub(crate) fn install(store: &Store, interval: u64) -> Result<AutosyncState, Str
     let plist = plist_path()?;
     let log_path = log_path(store);
     ensure_parent(&plist)?;
-    ensure_parent(&log_path)?;
+    ensure_private_log(&log_path)?;
     let binary = std::env::current_exe()
         .map_err(|_| "could not resolve the current noesora binary path".to_owned())?;
     fs::write(&plist, plist_contents(&binary, &log_path, interval))
@@ -166,6 +166,43 @@ fn ensure_parent(path: &Path) -> Result<(), String> {
         return Err("the autosync path has no parent directory".to_owned());
     };
     fs::create_dir_all(parent).map_err(|_| "could not create the autosync directory".to_owned())
+}
+
+/// Create the autosync log directory and log file with owner-only permissions
+/// (0700 directory, 0600 file). The log can record local file paths, so it must
+/// not be readable by other users on the machine. Existing, looser permissions
+/// are tightened on every install.
+fn ensure_private_log(path: &Path) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err("the autosync log path has no parent directory".to_owned());
+    };
+    fs::create_dir_all(parent)
+        .map_err(|_| "could not create the autosync log directory".to_owned())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "could not tighten the autosync log permissions".to_owned())?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| "could not create the autosync log file".to_owned())?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|_| "could not tighten the autosync log permissions".to_owned())?;
+    }
+    #[cfg(not(unix))]
+    {
+        if !path.exists() {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|_| "could not create the autosync log file".to_owned())?;
+        }
+    }
+    Ok(())
 }
 
 fn xml_escape(value: &str) -> String {
@@ -270,6 +307,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plist_interval(&path), Some(120));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_directory_and_file_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn mode_of(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "noesora-autosync-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let log_dir = dir.join("logs");
+        let log_path = log_dir.join("local-autosync.log");
+
+        // Pre-create both with loose permissions to prove they get tightened.
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::set_permissions(&log_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&log_path, "existing line\n").unwrap();
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(mode_of(&log_dir), 0o755);
+        assert_eq!(mode_of(&log_path), 0o644);
+
+        ensure_private_log(&log_path).unwrap();
+        assert_eq!(mode_of(&log_dir), 0o700);
+        assert_eq!(mode_of(&log_path), 0o600);
+        // Tightening must not truncate existing log contents.
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), "existing line\n");
+
+        // A fresh path creates both entries with the same private modes.
+        let fresh_dir = dir.join("fresh-logs");
+        let fresh_log = fresh_dir.join("local-autosync.log");
+        ensure_private_log(&fresh_log).unwrap();
+        assert_eq!(mode_of(&fresh_dir), 0o700);
+        assert_eq!(mode_of(&fresh_log), 0o600);
+        assert!(fresh_log.exists());
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

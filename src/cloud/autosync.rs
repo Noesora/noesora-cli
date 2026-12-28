@@ -17,7 +17,7 @@ pub(crate) fn enable(store: &Store) -> Result<CloudOutput, CloudError> {
     let plist = plist_path()?;
     let log_path = log_path(store)?;
     ensure_parent(&plist)?;
-    ensure_parent(&log_path)?;
+    ensure_private_log(&log_path)?;
     let binary = std::env::current_exe().map_err(|_| {
         CloudError::new(
             "CLOUD_AUTOSYNC_FAILED",
@@ -187,6 +187,63 @@ fn ensure_parent(path: &Path) -> Result<(), CloudError> {
     })
 }
 
+#[cfg(unix)]
+fn ensure_private_log(path: &Path) -> Result<(), CloudError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let Some(parent) = path.parent() else {
+        return Err(CloudError::new(
+            "CLOUD_AUTOSYNC_FAILED",
+            "The autosync log path has no parent directory. Check HOME and retry.",
+        ));
+    };
+    fs::create_dir_all(parent).map_err(|_| {
+        CloudError::new(
+            "CLOUD_AUTOSYNC_FAILED",
+            "Could not create the autosync log directory. Check permissions and retry.",
+        )
+    })?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| {
+        CloudError::new(
+            "CLOUD_AUTOSYNC_FAILED",
+            "Could not restrict the autosync log directory to 0700. Check permissions and retry.",
+        )
+    })?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_AUTOSYNC_FAILED",
+                "Could not create the autosync log file. Check permissions and retry.",
+            )
+        })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| {
+        CloudError::new(
+            "CLOUD_AUTOSYNC_FAILED",
+            "Could not restrict the autosync log file to 0600. Check permissions and retry.",
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn ensure_private_log(path: &Path) -> Result<(), CloudError> {
+    ensure_parent(path)?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map(|_| ())
+        .map_err(|_| {
+            CloudError::new(
+                "CLOUD_AUTOSYNC_FAILED",
+                "Could not create the autosync log file. Check permissions and retry.",
+            )
+        })
+}
+
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -352,5 +409,63 @@ mod tests {
         assert!(partial.payload["log_modified_at"].is_string());
         assert_eq!(partial.payload["last_result"], Value::Null);
         assert_eq!(partial.payload["last_error"], Value::Null);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_log_creates_0700_dir_and_0600_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = crate::cloud::test_support::TempStore::new();
+        let logs = temp.path.join("logs");
+        let log = logs.join("autosync.log");
+        ensure_private_log(&log).expect("create private autosync log");
+
+        let dir_mode = fs::metadata(&logs)
+            .expect("log directory metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = fs::metadata(&log)
+            .expect("log file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_log_tightens_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = crate::cloud::test_support::TempStore::new();
+        let logs = temp.path.join("logs");
+        let log = logs.join("autosync.log");
+        fs::create_dir_all(&logs).expect("create loose log directory");
+        fs::write(&log, "existing log\n").expect("write loose log file");
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o755))
+            .expect("loosen log directory");
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).expect("loosen log file");
+
+        ensure_private_log(&log).expect("tighten autosync log permissions");
+
+        let dir_mode = fs::metadata(&logs)
+            .expect("log directory metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = fs::metadata(&log)
+            .expect("log file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(
+            fs::read_to_string(&log).expect("read log file"),
+            "existing log\n"
+        );
     }
 }

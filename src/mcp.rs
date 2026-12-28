@@ -307,6 +307,7 @@ impl Noesora {
                     project: args.project.unwrap_or_else(|| "local".to_owned()),
                     files: args.files,
                 };
+                validate_record_fields(&input.title, &input.body, &input.files)?;
                 let upserted = store.upsert_record(&input).map_err(|err| err.to_string())?;
                 structured(&upserted_payload("note", upserted))
             })
@@ -332,6 +333,7 @@ impl Noesora {
                     project: args.project.unwrap_or_else(|| "local".to_owned()),
                     files: args.files,
                 };
+                validate_record_fields(&input.title, &input.body, &input.files)?;
                 let upserted = store.upsert_record(&input).map_err(|err| err.to_string())?;
                 structured(&upserted_payload("remember", upserted))
             })
@@ -365,6 +367,7 @@ impl Noesora {
                     project: args.project.unwrap_or_else(|| "local".to_owned()),
                     files,
                 };
+                validate_record_fields(&input.title, &input.body, &input.files)?;
                 let upserted = store.upsert_record(&input).map_err(|err| err.to_string())?;
                 structured(&upserted_payload("handoff", upserted))
             })
@@ -628,6 +631,23 @@ fn parse_status(status: Option<&str>, default: &'static str) -> Result<String, S
     }
 }
 
+pub(crate) fn validate_record_fields(
+    title: &str,
+    body: &str,
+    files: &[String],
+) -> Result<(), String> {
+    if title.contains('\0') {
+        return Err("INVALID_ARGUMENT: record title must not contain NUL bytes".to_owned());
+    }
+    if body.contains('\0') {
+        return Err("INVALID_ARGUMENT: record body must not contain NUL bytes".to_owned());
+    }
+    if files.iter().any(|file| file.contains('\0')) {
+        return Err("INVALID_ARGUMENT: record files must not contain NUL bytes".to_owned());
+    }
+    Ok(())
+}
+
 pub(crate) fn clean_items(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -752,4 +772,19 @@ fn strip_frontmatter(text: &str) -> &str {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_record_fields;
+
+    #[test]
+    fn validate_record_fields_rejects_nul_bytes() {
+        let error = validate_record_fields("bad\0title", "body", &[]).unwrap_err();
+        assert!(error.starts_with("INVALID_ARGUMENT"));
+        let error = validate_record_fields("title", "bad\0body", &[]).unwrap_err();
+        assert!(error.starts_with("INVALID_ARGUMENT"));
+        let error = validate_record_fields("title", "body", &["bad\0file".to_owned()]).unwrap_err();
+        assert!(error.starts_with("INVALID_ARGUMENT"));
+    }
 }

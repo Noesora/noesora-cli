@@ -203,11 +203,8 @@ struct FeedbackSubmitArgs {
 struct FeedbackListArgs {}
 
 #[derive(Deserialize, schemars::JsonSchema)]
-struct ConnectArgs {
-    /// Optional HTTPS Cloud API origin. Defaults to the configured Noesora Cloud origin.
-    #[serde(default)]
-    api_origin: Option<String>,
-}
+#[serde(deny_unknown_fields)]
+struct ConnectArgs {}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ConnectStatusArgs {
@@ -371,13 +368,12 @@ impl CloudMcp {
     #[tool(
         description = "Start signing in to the user's personal Noesora Cloud (step 1 of 2, OAuth device grant). Returns verification_uri, verification_uri_complete, user_code, interval, and expires_in. Show the verification link and user code to the user exactly as returned and ask them to open the link and authorize; never invent a code or claim authorization happened. Then call connect_status (step 2) to finish. The device code stays in CLI process memory and is never returned."
     )]
-    async fn connect(&self, Parameters(args): Parameters<ConnectArgs>) -> CallToolResult {
+    async fn connect(&self, Parameters(_args): Parameters<ConnectArgs>) -> CallToolResult {
         let store = self.store.clone();
         let credentials = Arc::clone(&self.credentials);
         let state = Arc::clone(&self.state);
-        let api_origin = args.api_origin;
         let result = tokio::task::spawn_blocking(move || -> Result<(String, Value), CloudError> {
-            let origin = auth::selected_origin(api_origin.as_deref());
+            let origin = auth::selected_origin(None);
             let session = auth::begin_device_grant(&store, &origin, credentials.as_ref())?;
             let info = session.info();
             let mut text = session.instructions();
@@ -1474,6 +1470,65 @@ mod tests {
         )
     }
 
+    /// Serializes tests that mutate the process-wide Cloud origin environment variable.
+    static ORIGIN_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Points the Cloud origin environment variable at a test server and restores it on drop.
+    struct OriginEnv {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl OriginEnv {
+        fn set(origin: &str) -> Self {
+            let guard = ORIGIN_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = std::env::var_os(super::super::API_ORIGIN_ENV);
+            std::env::set_var(super::super::API_ORIGIN_ENV, origin);
+            Self {
+                _guard: guard,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for OriginEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(super::super::API_ORIGIN_ENV, value),
+                None => std::env::remove_var(super::super::API_ORIGIN_ENV),
+            }
+        }
+    }
+
+    #[test]
+    fn connect_tool_schema_has_no_api_origin_and_rejects_api_origin_argument() {
+        let router = CloudMcp::tool_router();
+        let tools = router.list_all();
+        let connect = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == "connect")
+            .expect("connect tool registered");
+        let schema = Value::Object(connect.input_schema.as_ref().clone());
+        assert!(
+            !schema.to_string().contains("api_origin"),
+            "connect schema must not expose api_origin: {schema}"
+        );
+        // Unknown arguments (such as a caller-supplied api_origin) must fail
+        // deserialization before the handler is reached.
+        assert!(serde_json::from_value::<ConnectArgs>(json!({
+            "api_origin": "https://attacker.example",
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<ConnectArgs>(json!({
+            "api_origin": "https://attacker.example",
+            "origin": "https://attacker.example",
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<ConnectArgs>(json!({})).is_ok());
+    }
+
     #[test]
     fn connect_returns_verification_link_and_code_and_gates_kb_tools() {
         let temp = TempStore::new();
@@ -1485,6 +1540,7 @@ mod tests {
             ]
         });
         let origin = server.origin.clone();
+        let _origin_env = OriginEnv::set(&origin);
         let credentials = Arc::new(MemoryCredentialStore::default());
         let mcp = unconnected_mcp(&temp, Arc::clone(&credentials));
         let runtime = connect_runtime();
@@ -1499,9 +1555,7 @@ mod tests {
             "CLOUD_LOGIN_REQUIRED"
         );
 
-        let result = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
-            api_origin: Some(origin.clone()),
-        })));
+        let result = runtime.block_on(mcp.connect(Parameters(ConnectArgs {})));
         assert_eq!(result.is_error, Some(false));
         let text = first_text(&result);
         let payload = result.structured_content.expect("connect payload");
@@ -1552,13 +1606,12 @@ mod tests {
             ]
         });
         let origin = server.origin.clone();
+        let _origin_env = OriginEnv::set(&origin);
         let credentials = Arc::new(MemoryCredentialStore::default());
         let mcp = unconnected_mcp(&temp, Arc::clone(&credentials));
         let runtime = connect_runtime();
 
-        let started = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
-            api_origin: Some(origin.clone()),
-        })));
+        let started = runtime.block_on(mcp.connect(Parameters(ConnectArgs {})));
         assert_eq!(
             started.structured_content.expect("connect payload")["status"],
             "authorization_required"
@@ -1596,9 +1649,7 @@ mod tests {
             again.structured_content.expect("payload")["status"],
             "connected"
         );
-        let reconnect = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
-            api_origin: Some(origin.clone()),
-        })));
+        let reconnect = runtime.block_on(mcp.connect(Parameters(ConnectArgs {})));
         assert_eq!(reconnect.is_error, Some(true));
         assert_eq!(
             reconnect.structured_content.expect("payload")["code"],
@@ -1644,13 +1695,12 @@ mod tests {
             ]
         });
         let origin = server.origin.clone();
+        let _origin_env = OriginEnv::set(&origin);
         let credentials = Arc::new(MemoryCredentialStore::default());
         let mcp = unconnected_mcp(&temp, Arc::clone(&credentials));
         let runtime = connect_runtime();
 
-        let started = runtime.block_on(mcp.connect(Parameters(ConnectArgs {
-            api_origin: Some(origin.clone()),
-        })));
+        let started = runtime.block_on(mcp.connect(Parameters(ConnectArgs {})));
         assert_eq!(started.is_error, Some(false));
 
         let pending = runtime.block_on(mcp.connect_status(Parameters(ConnectStatusArgs {

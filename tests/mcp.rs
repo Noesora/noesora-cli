@@ -1351,3 +1351,76 @@ fn handoff_tool_upserts_by_identity_so_replays_do_not_duplicate() {
         "{count}"
     );
 }
+
+#[test]
+fn mcp_record_writes_reject_nul_bytes() {
+    let world = World::new();
+    let mut session = world.mcp(&[]);
+
+    for (tool, args) in [
+        (
+            "note",
+            json!({"title":"Nul\u{0000}title","body":"clean body","project":"security"}),
+        ),
+        (
+            "note",
+            json!({"title":"Clean note","body":"Nul\u{0000}body","project":"security"}),
+        ),
+        (
+            "remember",
+            json!({"title":"Nul\u{0000}title","body":"clean body","project":"security"}),
+        ),
+        (
+            "remember",
+            json!({"title":"Clean remember","body":"Nul\u{0000}body","project":"security"}),
+        ),
+        (
+            "handoff",
+            json!({
+                "title":"Nul\u{0000}title",
+                "goal":"clean goal",
+                "outcome":"clean outcome",
+                "project":"security"
+            }),
+        ),
+        (
+            "handoff",
+            json!({
+                "title":"Clean handoff",
+                "goal":"Nul\u{0000}goal",
+                "outcome":"clean outcome",
+                "project":"security"
+            }),
+        ),
+        (
+            "handoff",
+            json!({
+                "title":"Clean handoff",
+                "goal":"clean goal",
+                "outcome":"Nul\u{0000}outcome",
+                "project":"security"
+            }),
+        ),
+    ] {
+        let rejected = session.call(tool, args);
+        assert_eq!(rejected["isError"], true, "{tool}: {rejected}");
+        assert_eq!(
+            rejected["structuredContent"]["ok"], false,
+            "{tool}: {rejected}"
+        );
+        assert!(
+            rejected["structuredContent"]["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("INVALID_ARGUMENT")),
+            "{tool}: {rejected}"
+        );
+    }
+
+    let count = session.call(
+        "query",
+        json!({"sql":"SELECT COUNT(*) AS count FROM records"}),
+    );
+    assert_eq!(count["isError"], false, "{count}");
+    assert_eq!(count["structuredContent"]["rows"], json!([["0"]]));
+    session.finish();
+}
