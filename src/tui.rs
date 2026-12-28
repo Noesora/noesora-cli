@@ -7,6 +7,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
+use crate::search_fallback::{search_with_text_fallback, SearchOutcome};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use noesora_engine::{
     embedding, ContentScope, SearchFilters, SearchMode, SearchResponse, SessionSummary, Store,
@@ -275,7 +276,7 @@ enum WorkerPayload {
         id: String,
         result: Result<TranscriptPage, String>,
     },
-    Search(Result<SearchResponse, String>),
+    Search(Result<SearchOutcome, String>),
 }
 
 struct WorkerMessage {
@@ -429,6 +430,7 @@ struct App {
     expanded_tools: HashSet<String>,
     transcript_viewport: RefCell<TranscriptViewport>,
     search_results: Option<SearchResponse>,
+    search_hint: Option<String>,
     search_error: Option<String>,
     selected_hit: usize,
     evidence_scroll: usize,
@@ -462,6 +464,7 @@ impl App {
             transcript_viewport: RefCell::default(),
             expanded_tools: HashSet::new(),
             search_results: None,
+            search_hint: None,
             search_error: None,
             selected_hit: 0,
             evidence_scroll: 0,
@@ -533,6 +536,7 @@ impl App {
     fn request_search(&mut self) {
         self.pending = Pending::Search;
         self.search_results = None;
+        self.search_hint = None;
         self.search_error = None;
         self.selected_hit = 0;
         self.evidence_scroll = 0;
@@ -547,8 +551,7 @@ impl App {
                 source_namespace: None,
             };
             WorkerPayload::Search(
-                store
-                    .search(&query, mode, &filters)
+                search_with_text_fallback(&store, &query, mode, &filters)
                     .map_err(|err| err.to_string()),
             )
         });
@@ -652,13 +655,15 @@ impl App {
                         }
                     }
                 }
-                WorkerPayload::Search(Ok(response)) => {
+                WorkerPayload::Search(Ok(outcome)) => {
                     self.search_error = None;
-                    self.search_results = Some(response);
+                    self.search_hint = outcome.hint;
+                    self.search_results = Some(outcome.response);
                     self.selected_hit = 0;
                 }
                 WorkerPayload::Search(Err(err)) => {
                     self.search_results = None;
+                    self.search_hint = None;
                     self.search_error = Some(err);
                 }
             }
@@ -740,18 +745,21 @@ impl App {
                 self.invalidate();
                 self.search_results = None;
                 self.search_error = None;
+                self.search_hint = None;
                 self.evidence_scroll = 0;
             }
             Action::QueryChanged => {
                 self.invalidate();
                 self.search_results = None;
                 self.search_error = None;
+                self.search_hint = None;
             }
             Action::RunSearch => self.request_search(),
             Action::BackToSessions => {
                 self.invalidate();
                 self.search_results = None;
                 self.search_error = None;
+                self.search_hint = None;
                 self.pending = Pending::None;
                 if self.startup.needs_request() {
                     self.request_startup();
@@ -779,6 +787,7 @@ impl App {
                     self.invalidate();
                     self.search_results = None;
                     self.search_error = None;
+                    self.search_hint = None;
                     self.navigation.focus = Focus::Input;
                 } else {
                     self.request_search();
@@ -2058,7 +2067,32 @@ fn role_style(role: &str) -> Style {
     }
 }
 
+fn draw_search_hint(frame: &mut Frame, area: Rect, hint: Option<&str>) -> Rect {
+    let hint = hint.map(clean).unwrap_or_default();
+    let hint = hint.trim().to_owned();
+    if hint.is_empty() || area.height == 0 || area.width == 0 {
+        return area;
+    }
+    let text = format!("Hint: {}", hint);
+    let width = Span::raw(text.as_str()).width();
+    let wrapped_lines = width.div_ceil(usize::from(area.width)).saturating_add(1);
+    let height = wrapped_lines.clamp(1, usize::from(area.height)) as u16;
+    let paragraph = Paragraph::new(Line::styled(text, Style::default().fg(Color::Yellow)))
+        .wrap(Wrap { trim: false });
+    if height >= area.height {
+        frame.render_widget(paragraph, area);
+        return Rect { height: 0, ..area };
+    }
+    let split = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(0), Constraint::Length(height)])
+        .split(area);
+    frame.render_widget(paragraph, split[1]);
+    split[0]
+}
+
 fn draw_search_list(frame: &mut Frame, app: &App, area: Rect) {
+    let area = draw_search_hint(frame, area, app.search_hint.as_deref());
     let title = format!("Cited results · {} search", mode_name(app.search_mode));
     let block = focused_block(&title, app.navigation.focus == Focus::List);
     if let Some(err) = &app.search_error {
@@ -2141,6 +2175,7 @@ fn draw_search_evidence(frame: &mut Frame, app: &App, area: Rect) {
     let block = focused_block(&title, app.navigation.focus == Focus::Detail);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    let inner = draw_search_hint(frame, inner, app.search_hint.as_deref());
     if let Some(err) = &app.search_error {
         frame.render_widget(
             Paragraph::new(format!("Search error: {}", clean(err))).wrap(Wrap { trim: false }),
@@ -2341,6 +2376,7 @@ mod tests {
             transcript_viewport: RefCell::default(),
             expanded_tools: HashSet::new(),
             search_results: None,
+            search_hint: None,
             search_error: None,
             selected_hit: 0,
             evidence_scroll: 0,
@@ -3124,5 +3160,70 @@ mod tests {
         startup.begin();
         startup.settle();
         assert!(!startup.needs_request());
+    }
+
+    #[test]
+    fn tui_text_search_refusal_falls_back_and_shows_hint() {
+        let home = TestHome::new();
+        let mut app = test_app(home.store(), test_page(0, 0, Vec::new()));
+        app.navigation.screen = Screen::Search;
+        app.navigation.focus = Focus::List;
+        app.navigation.query = "unknown-unrelated-phrase".to_owned();
+        app.search_mode = SearchMode::Text;
+
+        app.request_search();
+        let message = app
+            .receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("search worker responds");
+        app.sender.send(message).expect("queue search result");
+        app.poll_workers();
+
+        assert!(matches!(app.pending, Pending::None));
+        let response = app.search_results.as_ref().expect("search response");
+        assert!(
+            response.refused,
+            "unrelated phrase should be refused: {:?}",
+            response.reason
+        );
+        let hint = app.search_hint.as_deref().expect("refusal hint is present");
+        let hint_lower = hint.to_lowercase();
+        assert!(
+            hint_lower.contains("semantic"),
+            "hint missing semantic guidance: {hint}"
+        );
+        assert!(hint_lower.contains("model"), "hint missing model: {hint}");
+        assert!(
+            hint_lower.contains("install"),
+            "hint missing install guidance: {hint}"
+        );
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 26)).unwrap();
+        terminal
+            .draw(|frame| draw_search_list(frame, &app, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let visible = (0..26)
+            .map(|y| {
+                (0..120)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let visible_lower = visible.to_lowercase();
+        assert!(
+            visible_lower.contains("hint:"),
+            "hint label not rendered: {visible}"
+        );
+        assert!(
+            visible_lower.contains("semantic"),
+            "semantic guidance not rendered: {visible}"
+        );
+
+        assert!(app.handle_key(KeyCode::Esc));
+        assert!(app.search_results.is_none());
+        assert!(app.search_hint.is_none());
     }
 }
