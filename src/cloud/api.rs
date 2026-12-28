@@ -128,6 +128,7 @@ impl CloudApi {
         token: &str,
         offset: Option<usize>,
         limit: Option<usize>,
+        project: Option<&str>,
     ) -> Result<Value, CloudError> {
         let mut url = self.endpoint("/v1/me/kb/documents")?;
         {
@@ -137,6 +138,9 @@ impl CloudApi {
             }
             if let Some(limit) = limit {
                 query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(project) = project {
+                query.append_pair("project", project);
             }
         }
         self.get_json_url(url, Some(token))

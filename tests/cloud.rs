@@ -500,6 +500,15 @@ fn app_commands_are_in_help_and_open_print_needs_no_account() {
     for flag in ["--title", "--file", "--stdin"] {
         assert!(text.contains(flag), "missing {flag}: {text}");
     }
+    let list_help = output(
+        &mut bin(&home, &cwd).args(["app", "list", "--help"]),
+        "app list help",
+    );
+    assert!(list_help.status.success());
+    let text = String::from_utf8(list_help.stdout).expect("UTF-8 list help");
+    for flag in ["--project", "--offset", "--limit"] {
+        assert!(text.contains(flag), "missing {flag}: {text}");
+    }
     let open_help = output(
         &mut bin(&home, &cwd).args(["app", "open", "--help"]),
         "app open help",
@@ -575,13 +584,32 @@ fn app_commands_require_login_and_reject_bad_arguments() {
     assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
     assert_eq!(String::from_utf8_lossy(&list.stdout).lines().count(), 1);
 
-    let cases: [(&[&str], &str); 6] = [
+    let (project_list, value) = json_output(
+        &mut bin(&home, &cwd).args(["app", "list", "--project", "demo", "--json"]),
+        "app list JSON with project without an account",
+    );
+    assert_eq!(project_list.status.code(), Some(2), "{project_list:?}");
+    assert!(project_list.stderr.is_empty(), "{project_list:?}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED");
+    assert_eq!(
+        String::from_utf8_lossy(&project_list.stdout)
+            .lines()
+            .count(),
+        1
+    );
+
+    let cases: [(&[&str], &str); 7] = [
         (
             &["app", "list", "--limit", "0", "--json"],
             "INVALID_ARGUMENT",
         ),
         (
             &["app", "list", "--limit", "101", "--json"],
+            "INVALID_ARGUMENT",
+        ),
+        (
+            &["app", "list", "--project", "  ", "--json"],
             "INVALID_ARGUMENT",
         ),
         (

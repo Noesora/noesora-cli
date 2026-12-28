@@ -126,6 +126,9 @@ struct KbListDocumentsArgs {
     /// Maximum documents to return (Cloud KB default 20, maximum 100).
     #[serde(default)]
     limit: Option<usize>,
+    /// Filter by project.
+    #[serde(default)]
+    project: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -281,7 +284,7 @@ impl CloudMcp {
     }
 
     #[tool(
-        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), and next_offset. Optional offset and limit page through the list. Use returned doc_id values with kb_get_document."
+        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), total, and next_offset. Optional offset and limit page through the list, and the optional project parameter filters documents by project. Use returned doc_id values with kb_get_document."
     )]
     async fn kb_list_documents(
         &self,
@@ -290,14 +293,18 @@ impl CloudMcp {
         if args.limit == Some(0) {
             return invalid_argument("Cloud KB document limit must be positive.");
         }
+        if let Err(error) = super::app::validate_project(args.project.as_deref()) {
+            return invalid_argument(&error.message);
+        }
         let offset = args.offset;
         let limit = args.limit;
+        let project = args.project;
         let (account, api) = match self.connected() {
             Ok(pair) => pair,
             Err(result) => return result,
         };
         api_call(account, api, self.credentials.clone(), move |api, token| {
-            api.list_documents(token, offset, limit)
+            api.list_documents(token, offset, limit, project.as_deref())
         })
         .await
     }
@@ -520,7 +527,7 @@ impl AppMcp {
     }
 
     #[tool(
-        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), and next_offset. Optional offset and limit page through the list. Use returned doc_id values with kb_get_document."
+        description = "List the personal Cloud KB document summaries. Returns the Cloud KB document-list response JSON unchanged: schema, documents (summaries), total, and next_offset. Optional offset and limit page through the list, and the optional project parameter filters documents by project. Use returned doc_id values with kb_get_document."
     )]
     async fn kb_list_documents(
         &self,
@@ -529,13 +536,17 @@ impl AppMcp {
         if let Err(error) = super::app::validate_limit(args.limit) {
             return invalid_argument(&error.message);
         }
+        if let Err(error) = super::app::validate_project(args.project.as_deref()) {
+            return invalid_argument(&error.message);
+        }
         let offset = args.offset;
         let limit = args.limit;
+        let project = args.project;
         api_call(
             self.account.clone(),
             self.api.clone(),
             self.credentials.clone(),
-            move |api, token| api.list_documents(token, offset, limit),
+            move |api, token| api.list_documents(token, offset, limit, project.as_deref()),
         )
         .await
     }
@@ -998,6 +1009,7 @@ mod tests {
         let list = runtime.block_on(mcp.kb_list_documents(Parameters(KbListDocumentsArgs {
             offset: Some(5),
             limit: Some(10),
+            project: Some("demo".to_owned()),
         })));
         assert_eq!(list.is_error, Some(false));
         assert_eq!(list.structured_content, Some(list_response));
@@ -1013,6 +1025,7 @@ mod tests {
         let query = query_fields(&format!("?{query}"));
         assert_eq!(query["offset"], "5");
         assert_eq!(query["limit"], "10");
+        assert_eq!(query["project"], "demo");
         assert_eq!(requests[1].path, format!("/v1/me/kb/documents/{doc_id}"));
         assert_eq!(requests[1].method, "GET");
     }
@@ -1157,6 +1170,7 @@ mod tests {
         let bad_limit = runtime.block_on(mcp.kb_list_documents(Parameters(KbListDocumentsArgs {
             offset: None,
             limit: Some(0),
+            project: None,
         })));
         assert_eq!(bad_limit.is_error, Some(true));
         let bad_brain_limit = runtime.block_on(mcp.brain_graph(Parameters(BrainGraphArgs {
@@ -1397,6 +1411,7 @@ mod tests {
         let list = runtime.block_on(mcp.kb_list_documents(Parameters(KbListDocumentsArgs {
             offset: None,
             limit: Some(101),
+            project: None,
         })));
         assert_eq!(list.is_error, Some(true));
         assert_eq!(
