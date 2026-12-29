@@ -8,7 +8,7 @@
 
 [![Public source checks](https://github.com/Noesora/noesora-cli/actions/workflows/cli.yml/badge.svg)](https://github.com/Noesora/noesora-cli/actions/workflows/cli.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2d4938.svg)](LICENSE)
-[![Status: beta](https://img.shields.io/badge/status-invite--only_beta-625c4f.svg)](#optional-cloud)
+[![Status: beta](https://img.shields.io/badge/status-beta-625c4f.svg)](#install)
 
 [Quick start](#quick-start) · [Commands](#command-reference) · [MCP](#mcp) · [Cloud](#optional-cloud) · [Security](SECURITY.md)
 
@@ -34,7 +34,7 @@ The CLI, the MCP server, and the terminal browser all read the same store. Your 
 
 ## Install
 
-Noesora is in invite-only beta. Prebuilt binaries for macOS Apple Silicon are published on the [GitHub Releases](https://github.com/Noesora/noesora-cli/releases) page. There is no npm package and no `curl | sh` installer.
+Noesora is in beta. Anyone can download the v0.1.0 CLI for macOS on Apple Silicon without an invite from [GitHub Releases](https://github.com/Noesora/noesora-cli/releases). There are no prebuilt binaries for Intel Macs, Linux or Windows. There is no npm package and no `curl | sh` installer.
 
 ### macOS (Apple Silicon)
 
@@ -175,6 +175,8 @@ noesora mcp --managed --all-projects
 Stdout carries MCP protocol frames only. Diagnostics go to stderr.
 
 ## Optional Cloud
+
+Cloud signup at [app.noesora.xyz](https://app.noesora.xyz) is open, and no invite is needed.
 
 Everything is local-only until you connect. Local commands, local MCP, and session imports never leave your machine and make no network calls on their own; nothing is uploaded, including session history, until you run `noesora cloud connect` and then a Cloud command. Cloud is opt-in.
 

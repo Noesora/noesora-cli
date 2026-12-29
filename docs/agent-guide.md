@@ -8,7 +8,7 @@ retrieval contract (cited evidence or `no_evidence`) see
 
 ## Install
 
-Noesora is in invite-only beta. There is no npm package and no `curl | sh`
+Noesora is in beta. Anyone can download the v0.1.0 CLI for macOS on Apple Silicon without an invite. There is no npm package and no `curl | sh`
 installer. Install the prebuilt release binary or build from source; the full
 instructions live in the [README Install section](../README.md#install).
 
