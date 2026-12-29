@@ -230,5 +230,5 @@ Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not post ex
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Future binary releases are packaged with `scripts/package-release.sh`, which puts the binary, `LICENSE`, and `NOTICE` in the release archive.
+`scripts/package-release.sh` is a packaging helper for future releases, not wired into an automated release, writing `<asset>.tar.gz` containing the binary, `LICENSE`, and `NOTICE`.
 
