@@ -10,7 +10,7 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2d4938.svg)](LICENSE)
 [![Status: beta](https://img.shields.io/badge/status-beta-625c4f.svg)](#install)
 
-[Quick start](#quick-start) · [Commands](#command-reference) · [MCP](#mcp) · [Cloud](#optional-cloud) · [Security](SECURITY.md)
+[Install](#install) · [Quick start](#quick-start) · [Commands](#command-reference) · [MCP](#mcp) · [Cloud](#optional-cloud) · [Security](SECURITY.md)
 
 </div>
 
@@ -19,18 +19,6 @@
 Noesora gives your terminal, your MCP clients, and your coding agents one shared memory. Notes, handoffs, and imported session history live in a single user-global store on your machine. Search returns source-cited matches with byte spans and SHA-256 digests, or an explicit refusal when there is no evidence. Nothing is generated. Every answer points back to a source.
 
 The CLI, the MCP server, and the terminal browser all read the same store. Your current working directory never selects a vault or a database. Cloud is optional: turn it on to keep the same memory connected across your laptop, the cloud, and your phone.
-
-## Highlights
-
-| | |
-|---|---|
-| **Cited local search** | Text search works out of the box. Optional semantic search runs offline once the pinned local model is installed. |
-| **Source or refusal** | Every hit carries its source, span, and digest. No evidence means a clear refusal, not a guess. |
-| **Session intake** | Explicit JSONL adapters for OMP, Claude Code, and Codex. Imports preserve the original files. |
-| **MCP for any agent** | A local stdio MCP server, with a read-only managed mode for scoped access. |
-| **Read-only SQL** | One `SELECT` or `WITH` statement, row-capped, for scriptable inspection. |
-| **Terminal browser** | Browse sessions and run live cited search without leaving the terminal. |
-| **Optional Cloud** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
 
 ## Install
 
@@ -45,6 +33,18 @@ The setup guide installs the CLI, the agent skill, and the MCP server, then asks
 Prebuilt CLI binaries are in beta for macOS on Apple Silicon. On other platforms, use remote MCP. To build from source instead, see [Development](#development).
 
 For per-tool MCP configuration snippets and the full command surface, see [`docs/agent-guide.md`](docs/agent-guide.md).
+
+## Highlights
+
+| | |
+|---|---|
+| **Cited local search** | Text search works out of the box. Optional semantic search runs offline once the pinned local model is installed. |
+| **Source or refusal** | Every hit carries its source, span, and digest. No evidence means a clear refusal, not a guess. |
+| **Session intake** | Explicit JSONL adapters for OMP, Claude Code, and Codex. Imports preserve the original files. |
+| **MCP for any agent** | A local stdio MCP server, with a read-only managed mode for scoped access. |
+| **Read-only SQL** | One `SELECT` or `WITH` statement, row-capped, for scriptable inspection. |
+| **Terminal browser** | Browse sessions and run live cited search without leaving the terminal. |
+| **Optional Cloud** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
 
 ## Quick start
 
