@@ -142,6 +142,8 @@ noesora cloud autosync enable|status|disable   # macOS LaunchAgent, syncs every 
 noesora cloud logout
 ```
 
+Connecting opens the Clerk verification page, where users can sign in or create an account with Google, GitHub, or Apple; sign-up is available on the free plan (100 MB).
+
 Cloud read surfaces:
 
 - `noesora cloud mcp` — read-only stdio MCP over the personal Cloud KB: `kb_search`, `kb_list_documents`, `kb_get_document`, plus the two-step `connect` / `connect_status` device sign-in so an agent can connect the user without a terminal.
