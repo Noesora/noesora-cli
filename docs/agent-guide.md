@@ -217,6 +217,11 @@ This prints a verification link and user code, waits for browser approval,
 stores access and refresh tokens in the OS keyring, and runs an initial
 one-way sync. Tokens are never written to files or environment variables.
 
+The link opens the Clerk verification page, where users can sign in or create
+an account with Google, GitHub, or Apple. Sign-up is available on the free plan
+(100 MB). If the page asks for the code manually, it must be entered without
+the hyphen; the complete link fills it in.
+
 ```bash
 noesora cloud status
 noesora cloud sync [--full]
@@ -251,8 +256,12 @@ The bridge serves Cloud memory/tooling (`kb_search`, `memory_search`,
 1. Call `connect`. It returns `status: "authorization_required"` with
    `verification_uri`, `verification_uri_complete`, `user_code`, `interval`,
    and `expires_in`.
-2. Show the user the verification link and code exactly as returned; never
-   invent a code or claim authorization happened.
+2. Show the user the verification link and code exactly as returned; the link
+   opens the Clerk verification page, where users can sign in or create an
+   account with Google, GitHub, or Apple (sign-up is available on the free
+   plan, 100 MB). If the page asks for the code manually, it must be entered
+   without the hyphen. Never invent a code, and never claim authorization
+   happened before `connect_status` reports `connected`.
 3. After the user authorizes, call `connect_status` (optionally
    `{"wait_seconds": 30}`, maximum `600`; default `0` checks once). Pending
    returns `authorization_pending` with `retry_after_seconds`; success returns

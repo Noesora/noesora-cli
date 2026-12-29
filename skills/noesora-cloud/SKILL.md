@@ -8,7 +8,7 @@ Noesora Cloud is optional and unlocks when you run `noesora cloud connect`. Loca
 
 ## Check the account
 
-Run `noesora app status` (add `--json` for scripts). If Cloud is not connected, tell the user to run `noesora cloud connect` and open the printed verification link. Never guess credentials or account state.
+Run `noesora app status` (add `--json` for scripts). If Cloud is not connected, offer to connect it: in a terminal have the user run `noesora cloud connect`, or in MCP call `connect` then `connect_status`. The verification link opens the Clerk page where the user can sign in or create an account with Google, GitHub, or Apple; sign-up is available on the free plan (100 MB). If the page asks for the user code manually, tell them to enter it with no hyphen. Show the returned link and code exactly as given, never invent a code or claim authorization before `connect_status` reports `connected`, and keep tokens in the OS keyring. Never guess credentials or account state.
 
 ## CLI commands
 
@@ -74,7 +74,7 @@ It exposes `kb_search`, `kb_list_documents`, `kb_get_document`, `kb_create_docum
 
 `noesora cloud mcp` starts even when Cloud is not connected, so an agent can sign the user in without a terminal:
 
-1. Call `connect`. It returns `status: "authorization_required"` with `verification_uri`, `verification_uri_complete`, `user_code`, `interval`, and `expires_in`. Show the user the link and the user code exactly as returned and ask them to open the link and authorize. Never invent a code and never claim authorization happened before `connect_status` says so.
+1. Call `connect`. It returns `status: "authorization_required"` with `verification_uri`, `verification_uri_complete`, `user_code`, `interval`, and `expires_in`. Show the user the link and the user code exactly as returned and ask them to open the link and authorize. Never invent a code and never claim authorization happened before `connect_status` says so. The link opens the Clerk page where the user can sign in or create an account with Google, GitHub, or Apple; sign-up is available on the free plan (100 MB). If asked for the user code manually, it must be entered with no hyphen.
 2. Call `connect_status` — optionally with `{"wait_seconds": 30}` (maximum 600; the default `0` checks once) — after the user says they authorized, or poll it periodically. While the user has not finished it returns `status: "authorization_pending"` with `retry_after_seconds`. On success it returns `status: "connected"`, stores the token in the OS keyring, and enables `kb_search`, `kb_list_documents`, and `kb_get_document` against the shared Cloud KB.
 
 `OAUTH_ACCESS_DENIED` or `OAUTH_DEVICE_EXPIRED` ends that grant; call `connect` again for a fresh link. `CLOUD_ALREADY_CONNECTED` means the store is already signed in. The device code never leaves the CLI process and never appears in tool output. In a terminal, `noesora cloud connect` remains the same one-shot flow, and `noesora cloud sync` still pushes local records.

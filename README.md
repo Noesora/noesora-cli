@@ -28,7 +28,7 @@ Paste this into your coding agent:
 curl -fsSL https://noesora.xyz/setup.md
 ```
 
-The setup guide installs the CLI, the agent skill, and the MCP server, then asks whether you want to connect optional Cloud (there is a free plan).
+The setup guide installs the CLI, the agent skill, and the MCP server, then offers to connect Noesora Cloud (free plan, 100 MB). You can sign in or create an account with Google, GitHub, or Apple.
 
 Prebuilt CLI binaries are in beta for macOS on Apple Silicon. On other platforms, use remote MCP. To build from source instead, see [Development](#development).
 
