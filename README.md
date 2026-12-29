@@ -232,6 +232,5 @@ Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not post ex
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-<div align="center">
-<sub>Noesora is a project of Ironvale Technologies LLC.</sub>
-</div>
+`scripts/package-release.sh` is a packaging helper for future releases, not wired into an automated release, writing `<asset>.tar.gz` containing the binary, `LICENSE`, and `NOTICE`.
+
