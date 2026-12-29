@@ -8,17 +8,17 @@ retrieval contract (cited evidence or `no_evidence`) see
 
 ## Install
 
-Noesora is in beta. Anyone can download the v0.1.0 CLI for macOS on Apple Silicon without an invite. There is no npm package and no `curl | sh`
-installer. Install the prebuilt release binary or build from source; the full
-instructions live in the [README Install section](../README.md#install).
+Use the setup guide:
 
-Release download:
+```bash
+curl -fsSL https://noesora.xyz/setup.md
+```
 
-- Download `noesora-aarch64-apple-darwin` and `SHA256SUMS` from the
-  [GitHub releases page](https://github.com/Noesora/noesora-cli/releases), verify
-  the checksum with `shasum -a 256 -c SHA256SUMS`, and put the binary on `PATH`.
+The guide installs the prebuilt CLI on macOS on Apple Silicon, installs the
+skill, wires MCP, and asks the user before connecting Noesora Cloud. On other
+platforms, use the remote Cloud MCP server at `https://mcp.noesora.xyz/v1`.
 
-Source build:
+Source build (requires the private sibling engine):
 
 ```bash
 git clone https://github.com/Noesora/noesora-cli.git

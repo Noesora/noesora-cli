@@ -17,7 +17,7 @@ The contract is strict: **search returns source-cited evidence or an explicit re
    noesora --version
    ```
 
-   If it is missing, the user must install it. Noesora is in beta. Anyone can download the v0.1.0 CLI for macOS on Apple Silicon without an invite; see the [README install section](../../README.md#install). Building from source requires access to the private engine. Do not invent an install command.
+   If it is missing, fetch `curl -fsSL https://noesora.xyz/setup.md` and follow it; it installs the CLI, adds the skill, and wires MCP. Do not invent an install command.
 
 2. Initialize and verify the store:
 

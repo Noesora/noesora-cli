@@ -34,36 +34,15 @@ The CLI, the MCP server, and the terminal browser all read the same store. Your 
 
 ## Install
 
-Noesora is in beta. Anyone can download the v0.1.0 CLI for macOS on Apple Silicon without an invite from [GitHub Releases](https://github.com/Noesora/noesora-cli/releases). There are no prebuilt binaries for Intel Macs, Linux or Windows. There is no npm package and no `curl | sh` installer.
-
-### macOS (Apple Silicon)
-
-Download the `v0.1.0` binary and its `SHA256SUMS` file from the [v0.1.0 release](https://github.com/Noesora/noesora-cli/releases/tag/v0.1.0), verify the checksum, then put it on your `PATH`:
+Paste this into your coding agent:
 
 ```bash
-curl -fLO https://github.com/Noesora/noesora-cli/releases/download/v0.1.0/noesora-aarch64-apple-darwin
-curl -fLO https://github.com/Noesora/noesora-cli/releases/download/v0.1.0/SHA256SUMS
-shasum -a 256 -c SHA256SUMS
-chmod +x noesora-aarch64-apple-darwin
-mkdir -p ~/.local/bin
-mv noesora-aarch64-apple-darwin ~/.local/bin/noesora
+curl -fsSL https://noesora.xyz/setup.md
 ```
 
-Make sure `~/.local/bin` is on your `PATH`, then check `noesora --version`.
+The setup guide installs the CLI, the agent skill, and the MCP server, then asks whether you want to connect optional Cloud (there is a free plan).
 
-### Linux and other platforms
-
-Build from source:
-
-```bash
-git clone https://github.com/Noesora/noesora-cli.git
-cd noesora-cli
-cargo build --release --locked
-```
-
-The binary is `target/release/noesora`. To put it on your `PATH`, run `cargo install --path .` instead.
-
-Source builds require access to the private sibling engine, `../noesora-engine`, pinned to the exact commit in [`.github/engine-revision`](.github/engine-revision). See [Development](#development).
+Prebuilt CLI binaries are in beta for macOS on Apple Silicon. On other platforms, use remote MCP. To build from source instead, see [Development](#development).
 
 For per-tool MCP configuration snippets and the full command surface, see [`docs/agent-guide.md`](docs/agent-guide.md).
 
