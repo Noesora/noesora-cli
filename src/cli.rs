@@ -14,7 +14,7 @@ use crate::{config, mcp, memory_policy::MemoryPolicy};
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Optional Cloud: run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOptional Cloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nOptional Cloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nOnly Cloud, app, brain, and feedback commands use the network. Local commands and local MCP stay offline."
+    after_help = "Optional Cloud: run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOptional Cloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nOptional Cloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nOptional Team Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, app, brain, feedback, and team commands use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -200,6 +200,11 @@ enum Command {
     Feedback {
         #[command(subcommand)]
         action: crate::cloud::FeedbackCommand,
+    },
+    /// Read Team Central: organization status and cited organization search.
+    Team {
+        #[command(subcommand)]
+        action: crate::cloud::TeamCommand,
     },
 }
 
@@ -396,6 +401,7 @@ pub fn run() -> ExitCode {
         Command::App { action } => crate::cloud::run_app(action, json),
         Command::Brain { action } => crate::cloud::run_brain(action, json),
         Command::Feedback { action } => crate::cloud::run_feedback(action, json),
+        Command::Team { action } => crate::cloud::run_team(action, json),
         command => match config::open_store() {
             Ok(store) => {
                 if json {
@@ -1005,6 +1011,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
         | Command::App { .. }
         | Command::Brain { .. }
         | Command::Feedback { .. }
+        | Command::Team { .. }
         | Command::Mcp { .. }
         | Command::Tui => {
             unreachable!("handled before opening the store")
