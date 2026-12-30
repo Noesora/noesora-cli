@@ -25,6 +25,7 @@ pub(crate) mod mcp;
 pub(crate) mod pacing;
 pub(crate) mod sync;
 pub(crate) mod sync_lock;
+pub(crate) mod team;
 
 pub(crate) const DEFAULT_API_ORIGIN: &str = "https://api.noesora.xyz";
 pub(crate) const DEFAULT_APP_ORIGIN: &str = "https://app.noesora.xyz";
@@ -98,6 +99,23 @@ pub(crate) enum BrainCommand {
     Node {
         /// Brain node ID from `noesora brain graph`, such as session:s1 or passage:p1.
         node_id: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TeamCommand {
+    /// Show the connected Cloud account and its accessible organizations.
+    Status,
+    /// Search Team Central for cited evidence in one organization.
+    Search {
+        /// Search query text.
+        query: String,
+        /// Organization ID to search; required when the account belongs to more than one organization.
+        #[arg(long, value_name = "ORG_ID")]
+        org: Option<String>,
+        /// hybrid (default), text, or semantic.
+        #[arg(long, default_value = "hybrid")]
+        mode: String,
     },
 }
 
@@ -325,6 +343,28 @@ pub(crate) fn run_brain(command: BrainCommand, json_output: bool) -> ExitCode {
             project,
         ),
         BrainCommand::Node { node_id } => brain::node(&store, &node_id),
+    };
+    match result {
+        Ok(output) => emit_output(json_output, output),
+        Err(err) => emit_error(json_output, err),
+    }
+}
+
+pub(crate) fn run_team(command: TeamCommand, json_output: bool) -> ExitCode {
+    let store = match crate::config::open_store() {
+        Ok(store) => store,
+        Err(err) => {
+            return emit_error(
+                json_output,
+                CloudError::new("CLOUD_LOCAL_STORE", err.to_string()),
+            )
+        }
+    };
+    let result = match command {
+        TeamCommand::Status => team::status(&store),
+        TeamCommand::Search { query, org, mode } => {
+            team::search(&store, &query, org.as_deref(), &mode)
+        }
     };
     match result {
         Ok(output) => emit_output(json_output, output),

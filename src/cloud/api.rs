@@ -49,6 +49,52 @@ pub(crate) struct BrainGraphQuery {
     pub(crate) semantic: Option<bool>,
 }
 
+/// One organization the authenticated user can act in.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OrganizationListItemV1 {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) region: String,
+    pub(crate) steward: bool,
+    pub(crate) can_manage: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OrganizationListPageV1 {
+    pub(crate) organizations: Vec<OrganizationListItemV1>,
+    pub(crate) next_offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TeamSearchHitV1 {
+    pub(crate) doc_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) org_id: Option<String>,
+    pub(crate) title: String,
+    pub(crate) scope: String,
+    pub(crate) trust_tier: String,
+    pub(crate) locator: String,
+    pub(crate) span_start: u64,
+    pub(crate) span_end: u64,
+    pub(crate) doc_sha256: String,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TeamSearchResponseV1 {
+    pub(crate) schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) org_id: Option<String>,
+    pub(crate) mode: String,
+    pub(crate) hits: Vec<TeamSearchHitV1>,
+    pub(crate) refused: bool,
+    pub(crate) reason: Option<String>,
+}
+
 #[derive(Serialize)]
 struct DocumentWrite<'a> {
     schema: &'static str,
@@ -156,6 +202,43 @@ impl CloudApi {
 
     pub(crate) fn get_billing_overview(&self, token: &str) -> Result<Value, CloudError> {
         self.get_json("/v1/me/billing", Some(token))
+    }
+
+    pub(crate) fn list_organizations(
+        &self,
+        token: &str,
+        offset: Option<u64>,
+    ) -> Result<OrganizationListPageV1, CloudError> {
+        let mut url = self.endpoint("/v1/me/organizations")?;
+        if let Some(offset) = offset {
+            url.query_pairs_mut()
+                .append_pair("offset", &offset.to_string());
+        }
+        let value = self.get_json_url(url, Some(token))?;
+        parse_organization_list(&value)
+    }
+
+    pub(crate) fn team_search(
+        &self,
+        token: &str,
+        org_id: &str,
+        search_query: &str,
+        mode: &str,
+    ) -> Result<Value, CloudError> {
+        validate_team_search(org_id, search_query, mode)?;
+        let mut url = self.endpoint("/v1/orgs/")?;
+        url.path_segments_mut()
+            .map_err(|_| CloudError::new("CLOUD_INTEGRITY", "Cloud endpoint is invalid."))?
+            .pop_if_empty()
+            .push(org_id)
+            .push("kb")
+            .push("search");
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("q", search_query);
+            query.append_pair("mode", mode);
+        }
+        self.get_json_url(url, Some(token))
     }
 
     pub(crate) fn search(
@@ -498,6 +581,182 @@ pub(crate) fn endpoint_is_secure(value: &str) -> bool {
 
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
+}
+
+pub(crate) fn parse_organization_list(value: &Value) -> Result<OrganizationListPageV1, CloudError> {
+    let object = value.as_object().ok_or_else(organization_list_integrity)?;
+    if object.len() != 2
+        || !object.contains_key("organizations")
+        || !object.contains_key("next_offset")
+    {
+        return Err(organization_list_integrity());
+    }
+    let raw = object
+        .get("organizations")
+        .and_then(Value::as_array)
+        .ok_or_else(organization_list_integrity)?;
+    let mut organizations = Vec::with_capacity(raw.len());
+    for item in raw {
+        let organization: OrganizationListItemV1 =
+            serde_json::from_value(item.clone()).map_err(|_| organization_list_integrity())?;
+        if !organization_matches_contract(&organization) {
+            return Err(organization_list_integrity());
+        }
+        organizations.push(organization);
+    }
+    let next_offset = match object.get("next_offset") {
+        Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .filter(|offset| *offset <= 9_007_199_254_740_991)
+                .ok_or_else(organization_list_integrity)?,
+        ),
+        None => return Err(organization_list_integrity()),
+    };
+    Ok(OrganizationListPageV1 {
+        organizations,
+        next_offset,
+    })
+}
+
+fn organization_list_integrity() -> CloudError {
+    CloudError::new(
+        "CLOUD_INTEGRITY",
+        "Cloud organization list did not match its contract.",
+    )
+}
+
+fn organization_matches_contract(organization: &OrganizationListItemV1) -> bool {
+    const STATUSES: [&str; 5] = [
+        "invited",
+        "provisioning",
+        "ready",
+        "failed",
+        "restore_quarantined",
+    ];
+    let valid_text = |value: &str| !value.trim().is_empty() && !value.contains('\0');
+    valid_text(&organization.id)
+        && valid_text(&organization.name)
+        && valid_text(&organization.region)
+        && STATUSES.contains(&organization.status.as_str())
+}
+
+pub(crate) fn parse_team_search_response(
+    value: &Value,
+    expected_org_id: &str,
+    expected_mode: &str,
+) -> Result<TeamSearchResponseV1, CloudError> {
+    let integrity = || {
+        CloudError::new(
+            "CLOUD_INTEGRITY",
+            "Team Central search response did not match its contract.",
+        )
+    };
+    let object = value.as_object().ok_or_else(integrity)?;
+    if ["schema", "mode", "hits", "refused", "reason"]
+        .iter()
+        .any(|key| !object.contains_key(*key))
+    {
+        return Err(integrity());
+    }
+    let response: TeamSearchResponseV1 =
+        serde_json::from_value(value.clone()).map_err(|_| integrity())?;
+    if !matches!(
+        response.schema.as_str(),
+        "noesora.cloud-kb.search/v1" | "noesora.team-kb.search/v1"
+    ) {
+        return Err(integrity());
+    }
+    if let Some(org_id) = response.org_id.as_deref() {
+        if org_id != expected_org_id {
+            return Err(integrity());
+        }
+    }
+    if response.mode != expected_mode {
+        return Err(integrity());
+    }
+    if response.refused {
+        if !response.hits.is_empty() || response.reason.as_deref() != Some("no_evidence") {
+            return Err(integrity());
+        }
+    } else if response.hits.is_empty() || response.reason.is_some() {
+        return Err(integrity());
+    }
+    for hit in &response.hits {
+        if !team_search_hit_matches_contract(hit, expected_org_id) {
+            return Err(integrity());
+        }
+    }
+    Ok(response)
+}
+
+fn team_search_hit_matches_contract(hit: &TeamSearchHitV1, expected_org_id: &str) -> bool {
+    let locator_ok = !hit.locator.trim().is_empty()
+        && !hit.locator.contains('\0')
+        && !hit.locator.contains("..")
+        && !hit.locator.starts_with('/');
+    let title_ok = !hit.title.trim().is_empty()
+        && hit.title.encode_utf16().count() <= 200
+        && !hit.title.contains('\0');
+    let text_ok = !hit.text.is_empty() && !hit.text.contains('\0');
+    let org_ok = hit
+        .org_id
+        .as_deref()
+        .is_none_or(|org_id| org_id == expected_org_id);
+    let identity_ok = matches!(
+        (hit.scope.as_str(), hit.trust_tier.as_str()),
+        ("personal", "personal-unattested") | ("central", "central-attested")
+    );
+    is_doc_id(&hit.doc_id)
+        && org_ok
+        && title_ok
+        && identity_ok
+        && locator_ok
+        && hit.span_end > hit.span_start
+        && is_sha256_digest(&hit.doc_sha256)
+        && text_ok
+}
+
+fn is_sha256_digest(value: &str) -> bool {
+    let Some(hex) = value.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(crate) fn validate_organization_id(org_id: &str) -> Result<(), CloudError> {
+    if org_id.is_empty() || org_id.contains('\0') {
+        return Err(CloudError::new(
+            "INVALID_ARGUMENT",
+            "Team Central organization ID must be non-empty and contain no NUL.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_team_search(
+    org_id: &str,
+    search_query: &str,
+    mode: &str,
+) -> Result<(), CloudError> {
+    validate_organization_id(org_id)?;
+    if search_query.is_empty() {
+        return Err(CloudError::new(
+            "INVALID_ARGUMENT",
+            "Team Central search query must be non-empty.",
+        ));
+    }
+    if !matches!(mode, "hybrid" | "text" | "semantic") {
+        return Err(CloudError::new(
+            "INVALID_ARGUMENT",
+            "Team Central search mode must be hybrid, text, or semantic.",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

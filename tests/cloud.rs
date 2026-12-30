@@ -133,7 +133,7 @@ fn help_discovers_optional_cloud_and_its_subcommands() {
     assert!(text.contains("cloud"), "{text}");
     assert!(text.contains("noesora cloud connect"), "{text}");
     assert!(
-        text.contains("Only Cloud, app, brain, and feedback commands use the network"),
+        text.contains("Only Cloud, app, brain, feedback, and team commands use the network"),
         "{text}"
     );
     assert!(text.contains("noesora brain --help"), "{text}");
@@ -154,6 +154,59 @@ fn help_discovers_optional_cloud_and_its_subcommands() {
     );
     assert!(connect_help.status.success());
     assert!(String::from_utf8_lossy(&connect_help.stdout).contains("--api-origin"));
+}
+
+#[test]
+fn team_commands_are_discoverable_and_require_login() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    init(&home, &cwd);
+
+    let top_help = output(&mut bin(&home, &cwd).arg("--help"), "top-level help");
+    assert!(top_help.status.success());
+    let text = String::from_utf8(top_help.stdout).expect("UTF-8 help");
+    assert!(text.contains("team"), "{text}");
+    assert!(text.contains("noesora team --help"), "{text}");
+
+    let team_help = output(&mut bin(&home, &cwd).args(["team", "--help"]), "team help");
+    assert!(team_help.status.success());
+    let text = String::from_utf8(team_help.stdout).expect("UTF-8 team help");
+    for command in ["status", "search"] {
+        assert!(text.contains(command), "missing {command}: {text}");
+    }
+
+    let search_help = output(
+        &mut bin(&home, &cwd).args(["team", "search", "--help"]),
+        "team search help",
+    );
+    assert!(search_help.status.success());
+    let text = String::from_utf8(search_help.stdout).expect("UTF-8 team search help");
+    for flag in ["--org", "--mode"] {
+        assert!(text.contains(flag), "missing {flag}: {text}");
+    }
+
+    for args in [
+        vec!["team", "status", "--json"],
+        vec!["team", "search", "needle", "--json"],
+    ] {
+        let (out, value) = json_output(&mut bin(&home, &cwd).args(&args), "team login required");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        assert_eq!(value["ok"], false, "{args:?}");
+        assert_eq!(value["code"], "CLOUD_LOGIN_REQUIRED", "{args:?}");
+    }
+
+    for args in [
+        vec!["team", "search", "", "--json"],
+        vec!["team", "search", "needle", "--mode", "bogus", "--json"],
+    ] {
+        let (out, value) = json_output(&mut bin(&home, &cwd).args(&args), "team invalid argument");
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        assert!(out.stderr.is_empty(), "{args:?}: {out:?}");
+        assert_eq!(value["ok"], false, "{args:?}");
+        assert_eq!(value["code"], "INVALID_ARGUMENT", "{args:?}");
+    }
 }
 
 #[test]
