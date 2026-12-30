@@ -177,17 +177,19 @@ noesora cloud autosync enable | status | disable
 
 ## Terminal browser
 
-`noesora tui` opens the global session browser and live cited search.
+`noesora tui` opens the global session browser. It browses raw sessions and canonical records, and runs live cited search.
 
 | Key | Action |
 |---|---|
 | Up / Down | Move through sessions or scroll details |
-| Enter | Open a session or run a search |
+| Enter | Open a session, open a record beside the session, or run a search |
 | Tab | Change focus |
 | PageUp / PageDown | Page sessions or transcripts |
 | Left / Right | Select messages in a transcript |
 | `x` | Expand or collapse a tool message |
 | `/` then `m` | Search; switch text and semantic |
+| `R` | Open Records from Sessions or Search; return to Sessions |
+| `f` | Edit the exact project filter on Records |
 | `r` | Refresh the session list |
 | `q` / Esc / Ctrl-C | Quit (in search input, `q` is query text) |
 
