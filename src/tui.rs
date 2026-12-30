@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::search_fallback::{search_with_text_fallback, SearchOutcome};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use noesora_engine::{
-    embedding, ContentScope, SearchFilters, SearchMode, SearchResponse, SessionSummary, Store,
-    StoreStatus, TranscriptPage,
+    embedding, ContentScope, RecordSummary, SearchFilters, SearchMode, SearchResponse,
+    SessionSummary, Store, StoreStatus, TranscriptPage,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -30,6 +30,7 @@ const TRANSCRIPT_HISTORY_ROWS: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Sessions,
+    Records,
     Search,
 }
 
@@ -56,6 +57,9 @@ enum Action {
     ScrollDetail(isize),
     ToggleTool,
     ToggleSearchMode,
+    ShowRecords,
+    OpenRecord,
+    ApplyRecordFilter,
     Refresh,
 }
 
@@ -63,6 +67,8 @@ struct Navigation {
     screen: Screen,
     focus: Focus,
     query: String,
+    records_project: String,
+    records_project_draft: Option<String>,
 }
 
 impl Default for Navigation {
@@ -71,6 +77,8 @@ impl Default for Navigation {
             screen: Screen::Sessions,
             focus: Focus::List,
             query: String::new(),
+            records_project: String::new(),
+            records_project_draft: None,
         }
     }
 }
@@ -104,6 +112,41 @@ impl Navigation {
             };
         }
 
+        if self.screen == Screen::Records && self.focus == Focus::Input {
+            return match code {
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    self.records_project_draft
+                        .get_or_insert_with(String::new)
+                        .push(ch);
+                    Action::None
+                }
+                KeyCode::Backspace => {
+                    if let Some(draft) = self.records_project_draft.as_mut() {
+                        draft.pop();
+                    }
+                    Action::None
+                }
+                KeyCode::Enter => {
+                    if let Some(draft) = self.records_project_draft.take() {
+                        self.records_project = draft.trim().to_string();
+                    }
+                    self.focus = Focus::List;
+                    Action::ApplyRecordFilter
+                }
+                KeyCode::Esc => {
+                    self.records_project_draft = None;
+                    self.focus = Focus::List;
+                    Action::None
+                }
+                KeyCode::Tab => {
+                    self.records_project_draft = None;
+                    self.focus = Focus::List;
+                    Action::None
+                }
+                _ => Action::None,
+            };
+        }
+
         match code {
             KeyCode::Char('q') => Action::Quit,
             KeyCode::Char('/') => {
@@ -112,7 +155,22 @@ impl Navigation {
                 self.query.clear();
                 Action::SearchStarted
             }
+            KeyCode::Char('R') if self.screen != Screen::Records => {
+                self.screen = Screen::Records;
+                self.focus = Focus::List;
+                Action::ShowRecords
+            }
+            KeyCode::Char('R') if self.screen == Screen::Records => {
+                self.screen = Screen::Sessions;
+                self.focus = Focus::List;
+                Action::BackToSessions
+            }
             KeyCode::Esc if self.screen == Screen::Search => {
+                self.screen = Screen::Sessions;
+                self.focus = Focus::List;
+                Action::BackToSessions
+            }
+            KeyCode::Esc if self.screen == Screen::Records && self.focus == Focus::List => {
                 self.screen = Screen::Sessions;
                 self.focus = Focus::List;
                 Action::BackToSessions
@@ -126,6 +184,9 @@ impl Navigation {
                 self.focus = match (self.screen, self.focus) {
                     (Screen::Sessions, Focus::List) => Focus::Detail,
                     (Screen::Sessions, _) => Focus::List,
+                    (Screen::Records, Focus::List) => Focus::Detail,
+                    (Screen::Records, Focus::Detail) => Focus::List,
+                    (Screen::Records, Focus::Input) => Focus::List,
                     (Screen::Search, Focus::Input) => Focus::List,
                     (Screen::Search, Focus::List) => Focus::Detail,
                     (Screen::Search, Focus::Detail) => Focus::Input,
@@ -138,6 +199,11 @@ impl Navigation {
                     Action::OpenSession
                 }
                 (Screen::Sessions, Focus::Detail) => Action::PageTranscript(1),
+                (Screen::Records, Focus::List) => {
+                    self.focus = Focus::Detail;
+                    Action::OpenRecord
+                }
+                (Screen::Records, Focus::Detail) => Action::None,
                 (Screen::Search, Focus::List) => {
                     self.focus = Focus::Detail;
                     Action::None
@@ -145,16 +211,16 @@ impl Navigation {
                 _ => Action::None,
             },
             KeyCode::Up => match (self.screen, self.focus) {
-                (Screen::Sessions, Focus::List) | (Screen::Search, Focus::List) => {
-                    Action::MoveSelection(-1)
-                }
+                (Screen::Sessions, Focus::List)
+                | (Screen::Records, Focus::List)
+                | (Screen::Search, Focus::List) => Action::MoveSelection(-1),
                 (_, Focus::Detail) => Action::ScrollDetail(-1),
                 _ => Action::None,
             },
             KeyCode::Down => match (self.screen, self.focus) {
-                (Screen::Sessions, Focus::List) | (Screen::Search, Focus::List) => {
-                    Action::MoveSelection(1)
-                }
+                (Screen::Sessions, Focus::List)
+                | (Screen::Records, Focus::List)
+                | (Screen::Search, Focus::List) => Action::MoveSelection(1),
                 (_, Focus::Detail) => Action::ScrollDetail(1),
                 _ => Action::None,
             },
@@ -167,6 +233,8 @@ impl Navigation {
             KeyCode::PageUp => match (self.screen, self.focus) {
                 (Screen::Sessions, Focus::List) => Action::PageSessions(-1),
                 (Screen::Sessions, Focus::Detail) => Action::PageTranscript(-1),
+                (Screen::Records, Focus::List) => Action::MoveSelection(-10),
+                (Screen::Records, Focus::Detail) => Action::ScrollDetail(-10),
                 (Screen::Search, Focus::Detail) => Action::ScrollDetail(-10),
                 (Screen::Search, Focus::List) => Action::MoveSelection(-10),
                 _ => Action::None,
@@ -174,6 +242,8 @@ impl Navigation {
             KeyCode::PageDown => match (self.screen, self.focus) {
                 (Screen::Sessions, Focus::List) => Action::PageSessions(1),
                 (Screen::Sessions, Focus::Detail) => Action::PageTranscript(1),
+                (Screen::Records, Focus::List) => Action::MoveSelection(10),
+                (Screen::Records, Focus::Detail) => Action::ScrollDetail(10),
                 (Screen::Search, Focus::Detail) => Action::ScrollDetail(10),
                 (Screen::Search, Focus::List) => Action::MoveSelection(10),
                 _ => Action::None,
@@ -184,7 +254,15 @@ impl Navigation {
                 Action::ToggleTool
             }
             KeyCode::Char('m') if self.screen == Screen::Search => Action::ToggleSearchMode,
-            KeyCode::Char('r') if self.screen == Screen::Sessions && self.focus == Focus::List => {
+            KeyCode::Char('f') if self.screen == Screen::Records && self.focus != Focus::Input => {
+                self.records_project_draft = Some(self.records_project.clone());
+                self.focus = Focus::Input;
+                Action::None
+            }
+            KeyCode::Char('r')
+                if (self.screen == Screen::Sessions || self.screen == Screen::Records)
+                    && self.focus == Focus::List =>
+            {
                 Action::Refresh
             }
             _ => Action::None,
@@ -211,6 +289,8 @@ enum Pending {
     Startup,
     Sessions,
     Transcript,
+    Records,
+    RecordDetail,
     Search,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,6 +355,13 @@ enum WorkerPayload {
     Transcript {
         id: String,
         result: Result<TranscriptPage, String>,
+    },
+    Records {
+        result: Result<Vec<RecordSummary>, String>,
+    },
+    RecordDetail {
+        id: String,
+        result: Result<String, String>,
     },
     Search(Result<SearchOutcome, String>),
 }
@@ -421,6 +508,13 @@ struct App {
     sessions_offset: usize,
     has_more_sessions: bool,
     selected_session: usize,
+    records: Vec<RecordSummary>,
+    selected_record: usize,
+    record_error: Option<String>,
+    record_request: Option<String>,
+    record_body: Option<String>,
+    record_detail_error: Option<String>,
+    record_scroll: usize,
     select_after_page: usize,
     transcript: Option<TranscriptPage>,
     transcript_request: Option<String>,
@@ -455,6 +549,13 @@ impl App {
             sessions_offset: 0,
             has_more_sessions: false,
             selected_session: 0,
+            records: Vec::new(),
+            selected_record: 0,
+            record_error: None,
+            record_request: None,
+            record_body: None,
+            record_detail_error: None,
+            record_scroll: 0,
             select_after_page: 0,
             transcript: None,
             transcript_request: None,
@@ -557,6 +658,42 @@ impl App {
         });
     }
 
+    fn request_records(&mut self) {
+        self.pending = Pending::Records;
+        self.records.clear();
+        self.selected_record = 0;
+        self.record_error = None;
+        self.record_request = None;
+        self.record_body = None;
+        self.record_detail_error = None;
+        self.record_scroll = 0;
+        let project = {
+            let trimmed = self.navigation.records_project.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        };
+        self.launch(move |store| WorkerPayload::Records {
+            result: store
+                .list_records(project.as_deref())
+                .map_err(|err| err.to_string()),
+        });
+    }
+
+    fn request_record_detail(&mut self, id: String, path: std::path::PathBuf) {
+        self.pending = Pending::RecordDetail;
+        self.record_request = Some(id.clone());
+        self.record_body = None;
+        self.record_detail_error = None;
+        self.record_scroll = 0;
+        self.launch(move |_store| WorkerPayload::RecordDetail {
+            id,
+            result: read_record_body(&path),
+        });
+    }
+
     fn launch<F>(&mut self, work: F)
     where
         F: FnOnce(Store) -> WorkerPayload + Send + 'static,
@@ -601,6 +738,11 @@ impl App {
                 self.transcript_error = Some(message);
             }
             Pending::Search => self.search_error = Some(message),
+            Pending::Records => self.record_error = Some(message),
+            Pending::RecordDetail => {
+                self.record_request = None;
+                self.record_detail_error = Some(message);
+            }
         }
         self.pending = Pending::None;
     }
@@ -652,6 +794,33 @@ impl App {
                         Err(err) => {
                             self.transcript = None;
                             self.transcript_error = Some(err);
+                        }
+                    }
+                }
+                WorkerPayload::Records { result } => {
+                    self.apply_records(result);
+                }
+                WorkerPayload::RecordDetail { id, result } => {
+                    if self.record_request.as_deref() != Some(id.as_str())
+                        || self
+                            .records
+                            .get(self.selected_record)
+                            .is_none_or(|record| record.id.as_str() != id.as_str())
+                    {
+                        self.record_request = None;
+                        self.record_body = None;
+                        self.record_detail_error = None;
+                        continue;
+                    }
+                    self.record_request = None;
+                    match result {
+                        Ok(body) => {
+                            self.record_detail_error = None;
+                            self.record_body = Some(body);
+                        }
+                        Err(err) => {
+                            self.record_body = None;
+                            self.record_detail_error = Some(err);
                         }
                     }
                 }
@@ -736,6 +905,27 @@ impl App {
         }
     }
 
+    fn apply_records(&mut self, records: Result<Vec<RecordSummary>, String>) {
+        match records {
+            Ok(records) => {
+                self.records = records;
+                self.selected_record = self
+                    .selected_record
+                    .min(self.records.len().saturating_sub(1));
+                self.record_error = None;
+            }
+            Err(err) => {
+                self.records.clear();
+                self.selected_record = 0;
+                self.record_request = None;
+                self.record_body = None;
+                self.record_detail_error = None;
+                self.record_scroll = 0;
+                self.record_error = Some(err);
+            }
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode) -> bool {
         let action = self.navigation.handle_key(code);
         match action {
@@ -748,6 +938,10 @@ impl App {
                 self.search_hint = None;
                 self.evidence_scroll = 0;
             }
+            Action::ShowRecords => {
+                self.invalidate();
+                self.request_records();
+            }
             Action::QueryChanged => {
                 self.invalidate();
                 self.search_results = None;
@@ -755,6 +949,7 @@ impl App {
                 self.search_hint = None;
             }
             Action::RunSearch => self.request_search(),
+            Action::ApplyRecordFilter => self.request_records(),
             Action::BackToSessions => {
                 self.invalidate();
                 self.search_results = None;
@@ -770,6 +965,13 @@ impl App {
                     let id = session.id.clone();
                     self.expanded_tools.clear();
                     self.request_transcript(id, 0);
+                }
+            }
+            Action::OpenRecord => {
+                if let Some(record) = self.records.get(self.selected_record) {
+                    let id = record.id.clone();
+                    let path = record.path.clone();
+                    self.request_record_detail(id, path);
                 }
             }
             Action::MoveSelection(delta) => self.move_selection(delta),
@@ -793,7 +995,13 @@ impl App {
                     self.request_search();
                 }
             }
-            Action::Refresh => self.request_startup(),
+            Action::Refresh => {
+                if self.navigation.screen == Screen::Records {
+                    self.request_records();
+                } else {
+                    self.request_startup();
+                }
+            }
         }
         true
     }
@@ -810,6 +1018,7 @@ impl App {
         self.generation.next();
         self.pending = Pending::None;
         self.transcript_request = None;
+        self.record_request = None;
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -845,6 +1054,19 @@ impl App {
                     }
                     self.transcript_error = None;
                 }
+            }
+        } else if self.navigation.screen == Screen::Records {
+            if matches!(self.pending, Pending::Records) || self.records.is_empty() {
+                return;
+            }
+            let next = self.selected_record as isize + delta;
+            let clamped = next.clamp(0, self.records.len() as isize - 1) as usize;
+            if clamped != self.selected_record {
+                self.selected_record = clamped;
+                self.invalidate();
+                self.record_body = None;
+                self.record_detail_error = None;
+                self.record_scroll = 0;
             }
         } else if let Some(response) = &self.search_results {
             if !response.hits.is_empty() {
@@ -899,6 +1121,13 @@ impl App {
                     self.transcript_scroll,
                 );
             }
+        } else if self.navigation.screen == Screen::Records {
+            let amount = delta.unsigned_abs();
+            self.record_scroll = if delta < 0 {
+                self.record_scroll.saturating_sub(amount)
+            } else {
+                self.record_scroll.saturating_add(amount)
+            };
         } else {
             let amount = delta.unsigned_abs();
             self.evidence_scroll = if delta < 0 {
@@ -996,7 +1225,7 @@ fn run_app(
 
 fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let header_height = if app.navigation.screen == Screen::Search {
+    let header_height = if matches!(app.navigation.screen, Screen::Search | Screen::Records) {
         4
     } else {
         3
@@ -1027,6 +1256,10 @@ fn draw(frame: &mut Frame, app: &App) {
             Screen::Search => {
                 draw_search_list(frame, app, panes[0]);
                 draw_search_evidence(frame, app, panes[1]);
+            }
+            Screen::Records => {
+                draw_record_list(frame, app, panes[0]);
+                draw_record_detail(frame, app, panes[1]);
             }
         }
     }
@@ -1078,6 +1311,33 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(query),
+        ]));
+    } else if app.navigation.screen == Screen::Records {
+        let focus = if app.navigation.focus == Focus::Input {
+            "●"
+        } else {
+            " "
+        };
+        let records_label = format!("{focus} Project filter: ");
+        let records_label = bounded_header_text(&records_label, area.width).into_owned();
+        let label_width = Span::raw(records_label.as_str())
+            .width()
+            .min(usize::from(area.width)) as u16;
+        let value_width = area.width.saturating_sub(label_width);
+        let records_value = match app.navigation.records_project_draft.as_deref() {
+            Some(draft) => draft.to_owned(),
+            None if app.navigation.records_project.is_empty() => "all".to_owned(),
+            None => app.navigation.records_project.clone(),
+        };
+        let records_value = bounded_header_text(&records_value, value_width).into_owned();
+        lines.push(Line::from(vec![
+            Span::styled(
+                records_label,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(records_value),
         ]));
     }
     frame.render_widget(
@@ -1158,9 +1418,13 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     let focus = match (app.navigation.screen, app.navigation.focus) {
         (Screen::Sessions, Focus::List) => "focus: sessions",
         (Screen::Sessions, Focus::Detail) => "focus: transcript",
-        (_, Focus::Input) => "focus: query",
+        (Screen::Sessions, Focus::Input) => "focus: sessions",
+        (Screen::Search, Focus::Input) => "focus: query",
+        (Screen::Records, Focus::Input) => "focus: project filter",
         (Screen::Search, Focus::List) => "focus: results",
         (Screen::Search, Focus::Detail) => "focus: evidence",
+        (Screen::Records, Focus::List) => "focus: records",
+        (Screen::Records, Focus::Detail) => "focus: record",
     };
     let busy = match app.pending {
         Pending::None => "",
@@ -1168,19 +1432,30 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Pending::Sessions => " · loading sessions",
         Pending::Transcript => " · loading transcript",
         Pending::Search => " · searching locally",
+        Pending::Records => " · loading records",
+        Pending::RecordDetail => " · loading record",
     };
     let hint = match app.navigation.screen {
         Screen::Sessions if app.navigation.focus == Focus::Detail => {
             "Tab list/transcript · ↑/↓ scroll · ←/→ message · x expand tool · PgUp/PgDn transcript page · Esc back · q quit"
         }
-        Screen::Sessions => "↑/↓ select · Enter open · Tab focus · / search · PgUp/PgDn sessions · r refresh · q quit",
+        Screen::Sessions => "↑/↓ select · Enter open · Tab focus · / search · PgUp/PgDn sessions · r refresh · R records · q quit",
         Screen::Search if app.navigation.focus == Focus::Input => {
             "Type query (q is text) · Enter search · Tab results (m mode) · Esc back"
         }
         Screen::Search if app.navigation.focus == Focus::List => {
-            "↑/↓ select · Enter evidence · Tab focus · / edit query · m text/semantic · Esc back"
+            "↑/↓ select · Enter evidence · Tab focus · / edit query · m text/semantic · R records · Esc back"
         }
         Screen::Search => "↑/↓ scroll evidence · Tab query/results/evidence · / edit query · Esc back",
+        Screen::Records if app.navigation.focus == Focus::Input => {
+            "Type project (empty for all) · Enter apply · Esc cancel"
+        }
+        Screen::Records if app.navigation.focus == Focus::Detail => {
+            "↑/↓ scroll · Tab list · Esc back · q quit"
+        }
+        Screen::Records => {
+            "↑/↓ select · Enter open · Tab focus · f filter project · R sessions · / search · r refresh · q quit"
+        }
     };
     let text = format!(
         "{focus}{busy}
@@ -1203,6 +1478,19 @@ fn draw_narrow(frame: &mut Frame, app: &App, area: Rect) {
             frame.render_widget(
                 Paragraph::new(
                     "Type your query above and press Enter to search the global archive.",
+                )
+                .block(block)
+                .wrap(Wrap { trim: false }),
+                area,
+            );
+        }
+        (Screen::Records, Focus::List) => draw_record_list(frame, app, area),
+        (Screen::Records, Focus::Detail) => draw_record_detail(frame, app, area),
+        (Screen::Records, Focus::Input) => {
+            let block = focused_block("Project filter", true);
+            frame.render_widget(
+                Paragraph::new(
+                    "Type a project name above and press Enter to filter the records. Esc cancels the edit.",
                 )
                 .block(block)
                 .wrap(Wrap { trim: false }),
@@ -1294,6 +1582,144 @@ fn session_item(session: &SessionSummary) -> ListItem<'static> {
             project, client, session.messages, updated
         )),
     ]))
+}
+
+fn record_item(record: &RecordSummary) -> ListItem<'static> {
+    let updated = clean(
+        record
+            .updated_at
+            .as_deref()
+            .unwrap_or(record.created_at.as_str()),
+    );
+    ListItem::new(Text::from(vec![
+        Line::styled(
+            clean(&record.title),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from(format!(
+            "{} · {} · {} · rev {} · {}",
+            clean(&record.project),
+            clean(&record.kind),
+            clean(&record.status),
+            record.revision,
+            updated
+        )),
+    ]))
+}
+
+fn draw_record_list(frame: &mut Frame, app: &App, area: Rect) {
+    let project = app.navigation.records_project.trim();
+    let scope = if project.is_empty() {
+        "all projects".to_owned()
+    } else {
+        format!("project {}", clean(project))
+    };
+    let title = format!("Records · {scope} · {}", app.records.len());
+    let block = focused_block(&title, app.navigation.focus == Focus::List);
+    if let Some(err) = &app.record_error {
+        frame.render_widget(
+            Paragraph::new(clean(err))
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    if app.records.is_empty() && matches!(app.pending, Pending::Records) {
+        frame.render_widget(Paragraph::new("Loading records…").block(block), area);
+        return;
+    }
+    if app.records.is_empty() {
+        let message = if project.is_empty() {
+            "No records stored. Notes and handoffs appear here after they are saved.".to_owned()
+        } else {
+            format!("No records for project {}.", clean(project))
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let items = app.records.iter().map(record_item).collect::<Vec<_>>();
+    let list = List::new(items).block(block).highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default();
+    state.select(Some(app.selected_record.min(app.records.len() - 1)));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_record_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let block = focused_block("Record detail", app.navigation.focus == Focus::Detail);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(record) = app.records.get(app.selected_record) else {
+        let message = app
+            .record_error
+            .as_ref()
+            .map(|err| clean(err))
+            .unwrap_or_else(|| {
+                "Select a record in the list and press Enter to open its markdown body.".to_owned()
+            });
+        frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), inner);
+        return;
+    };
+    let updated = clean(
+        record
+            .updated_at
+            .as_deref()
+            .unwrap_or(record.created_at.as_str()),
+    );
+    let metadata = format!(
+        "{} · project {} · kind {} · status {} · rev {}\nUpdated {} · path {}",
+        clean(&record.title),
+        clean(&record.project),
+        clean(&record.kind),
+        clean(&record.status),
+        record.revision,
+        updated,
+        clean(&record.path.display().to_string()),
+    );
+    if let Some(err) = &app.record_detail_error {
+        let message = format!("{metadata}\n\nCould not read record body: {}", clean(err));
+        frame.render_widget(
+            Paragraph::new(clean(&message)).wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    }
+    let Some(body) = &app.record_body else {
+        let message = if matches!(app.pending, Pending::RecordDetail) {
+            format!("{metadata}\n\nLoading record body…")
+        } else {
+            format!("{metadata}\n\nPress Enter on the record list to open its markdown body.")
+        };
+        frame.render_widget(
+            Paragraph::new(clean(&message)).wrap(Wrap { trim: false }),
+            inner,
+        );
+        return;
+    };
+    let body = if body.trim().is_empty() {
+        "(empty record body)"
+    } else {
+        body.as_str()
+    };
+    let content = format!("{metadata}\n\n{body}");
+    frame.render_widget(
+        Paragraph::new(clean(&content))
+            .scroll((app.record_scroll.min(u16::MAX as usize) as u16, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn transcript_page_range(page: &TranscriptPage) -> Option<(usize, usize)> {
@@ -2290,6 +2716,29 @@ fn clean(text: &str) -> String {
     clean_view(text).into_owned()
 }
 
+fn read_record_body(path: &std::path::Path) -> Result<String, String> {
+    let raw = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+    Ok(strip_frontmatter(&raw).trim().to_owned())
+}
+
+fn strip_frontmatter(text: &str) -> &str {
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
+        return text;
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let fence = line.trim_end_matches(|ch| ch == '\r' || ch == '\n');
+        if fence == "---" || fence == "..." {
+            return &rest[offset + line.len()..];
+        }
+        offset += line.len();
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2367,6 +2816,13 @@ mod tests {
             sessions_offset: 0,
             has_more_sessions: false,
             selected_session: 0,
+            records: Vec::new(),
+            selected_record: 0,
+            record_error: None,
+            record_request: None,
+            record_body: None,
+            record_detail_error: None,
+            record_scroll: 0,
             select_after_page: 0,
             transcript: Some(page),
             transcript_request: None,
