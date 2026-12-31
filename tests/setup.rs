@@ -289,6 +289,7 @@ fn setup_is_listed_in_help() {
     assert_success(&help, "root help");
     let help_text = String::from_utf8(help.stdout).expect("UTF-8 help");
     assert!(help_text.contains("setup"), "{help_text}");
+    assert!(help_text.contains("context"), "{help_text}");
 
     let setup_help = output(
         &mut setup_command(&store_home, &user_home, &cwd, &empty_bin).args(["setup", "--help"]),
@@ -297,6 +298,7 @@ fn setup_is_listed_in_help() {
     assert_success(&setup_help, "setup help");
     let setup_help_text = String::from_utf8(setup_help.stdout).expect("UTF-8 setup help");
     assert!(setup_help_text.contains("--project"), "{setup_help_text}");
+    assert!(setup_help_text.contains("--no-agents"), "{setup_help_text}");
     assert!(setup_help_text.contains("AGENTS.md"), "{setup_help_text}");
 }
 
@@ -507,4 +509,360 @@ fn projects_command_handles_empty_and_populated_stores() {
         text.contains("/projects/harbor · 0 records · 1 sessions · no root record"),
         "{text}"
     );
+}
+
+fn snapshot_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+            .expect("read snapshot dir")
+            .map(|entry| entry.expect("snapshot entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("snapshot relative path")
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((relative, fs::read(&path).expect("read snapshot file")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(root, root, &mut out);
+    }
+    out
+}
+
+#[test]
+fn setup_no_agents_skips_agents_md_and_reports_skipped() {
+    let fixture = Fixture::new();
+    let store_home = fixture.dir("noesora-home");
+    let user_home = fixture.dir("user-home");
+    let empty_bin = fixture.dir("empty-bin");
+    let project = fixture.dir("workspace/harbor");
+    let existing = "# Existing guidance\n\n<!-- noesora:start -->\nbroken marker stays\n";
+    fs::write(project.join("AGENTS.md"), existing).expect("write AGENTS.md");
+
+    let (out, report) = json_output(
+        &mut setup_command(&store_home, &user_home, &project, &empty_bin).args([
+            "--json",
+            "setup",
+            "--no-agents",
+        ]),
+        "setup no-agents json",
+    );
+    assert_success(&out, "setup no-agents json");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["command"], "setup");
+    assert_eq!(report["project"], "harbor");
+    assert_eq!(report["agents_md"]["status"], "skipped");
+    assert_eq!(
+        report["agents_md"]["path"],
+        project.join("AGENTS.md").display().to_string()
+    );
+    assert_eq!(report["record"]["revision"], 1);
+    assert_eq!(report["record"]["updated"], true);
+    assert_eq!(report["record"]["project"], "harbor");
+    assert!(
+        report["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("--no-agents")),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("AGENTS.md")).unwrap(),
+        existing
+    );
+
+    // A project without AGENTS.md must not get one created under --no-agents.
+    let fresh = fixture.dir("workspace/atlas");
+    let (fresh_out, fresh_report) = json_output(
+        &mut setup_command(&store_home, &user_home, &fresh, &empty_bin).args([
+            "--json",
+            "setup",
+            "--no-agents",
+        ]),
+        "setup no-agents fresh",
+    );
+    assert_success(&fresh_out, "setup no-agents fresh");
+    assert_eq!(fresh_report["agents_md"]["status"], "skipped");
+    assert!(!fresh.join("AGENTS.md").exists());
+
+    let (listed, records) = json_output(
+        &mut setup_command(&store_home, &user_home, &project, &empty_bin).args([
+            "--json",
+            "records",
+            "--project",
+            "harbor",
+        ]),
+        "records after no-agents setup",
+    );
+    assert_success(&listed, "records after no-agents setup");
+    let records = records["records"].as_array().expect("records array");
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["title"], "Project harbor");
+
+    // Repeat --no-agents is idempotent on both record and AGENTS.md.
+    let (repeat, again) = json_output(
+        &mut setup_command(&store_home, &user_home, &project, &empty_bin).args([
+            "--json",
+            "setup",
+            "--no-agents",
+        ]),
+        "setup no-agents repeat",
+    );
+    assert_success(&repeat, "setup no-agents repeat");
+    assert_eq!(again["record"]["revision"], 1);
+    assert_eq!(again["record"]["updated"], false);
+    assert_eq!(again["agents_md"]["status"], "skipped");
+    assert_eq!(
+        fs::read_to_string(project.join("AGENTS.md")).unwrap(),
+        existing
+    );
+
+    let text = output(
+        &mut setup_command(&store_home, &user_home, &project, &empty_bin)
+            .args(["setup", "--no-agents"]),
+        "setup no-agents text",
+    );
+    assert_success(&text, "setup no-agents text");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 setup output");
+    assert!(stdout.contains("[4/5] AGENTS.md:"), "{stdout}");
+    assert!(stdout.contains("(skipped)"), "{stdout}");
+    assert!(stdout.contains("Project-open protocol"), "{stdout}");
+    assert!(stdout.contains("noesora context"), "{stdout}");
+    assert!(stdout.contains("noesora cloud connect"), "{stdout}");
+    assert!(stdout.contains("noesora cloud autosync enable"), "{stdout}");
+    assert!(stdout.contains("https://mcp.noesora.xyz/v1"), "{stdout}");
+}
+
+#[test]
+fn context_reports_uninitialized_project_and_shared_records_read_only() {
+    let fixture = Fixture::new();
+    let store_home = fixture.dir("noesora-home");
+    let user_home = fixture.dir("user-home");
+    let empty_bin = fixture.dir("empty-bin");
+    let project = fixture.dir("workspace/harbor");
+
+    let remember = output(
+        &mut setup_command(&store_home, &user_home, &project, &empty_bin).args([
+            "remember",
+            "--json",
+            "--title",
+            "Auth provider",
+            "--project",
+            "shared",
+            "Use the existing auth provider.",
+        ]),
+        "remember shared",
+    );
+    assert_success(&remember, "remember shared");
+
+    let before = snapshot_tree(&store_home);
+
+    let (out, ctx) = json_output(
+        &mut setup_command(&store_home, &user_home, &project, &empty_bin)
+            .args(["--json", "context"]),
+        "context uninitialized json",
+    );
+    assert_success(&out, "context uninitialized json");
+    assert_eq!(ctx["ok"], true);
+    assert_eq!(ctx["command"], "context");
+    assert_eq!(ctx["project"], "harbor");
+    assert_eq!(ctx["project_root"], project.display().to_string());
+    assert_eq!(ctx["initialized"], false);
+    assert!(ctx["root_record"].is_null(), "{ctx}");
+    assert_eq!(
+        ctx["project_records"]
+            .as_array()
+            .expect("project records")
+            .len(),
+        0,
+        "{ctx}"
+    );
+    let shared = ctx["shared_records"].as_array().expect("shared records");
+    assert_eq!(shared.len(), 1, "{ctx}");
+    assert_eq!(shared[0]["title"], "Auth provider");
+    assert_eq!(shared[0]["project"], "shared");
+    assert!(
+        ctx["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("noesora setup")),
+        "{ctx}"
+    );
+
+    let text = output(
+        &mut setup_command(&store_home, &user_home, &project, &empty_bin).args(["context"]),
+        "context uninitialized text",
+    );
+    assert_success(&text, "context uninitialized text");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 context output");
+    assert!(stdout.contains("Project: harbor"), "{stdout}");
+    assert!(stdout.contains("Root record: missing"), "{stdout}");
+    assert!(stdout.contains("noesora setup"), "{stdout}");
+    assert!(stdout.contains("Auth provider"), "{stdout}");
+
+    let after = snapshot_tree(&store_home);
+    assert_eq!(before, after, "context must not mutate the store");
+    assert!(!project.join("AGENTS.md").exists());
+}
+
+#[test]
+fn context_lists_initialized_project_and_shared_records() {
+    let fixture = Fixture::new();
+    let store_home = fixture.dir("noesora-home");
+    let user_home = fixture.dir("user-home");
+    let empty_bin = fixture.dir("empty-bin");
+    let repo = fixture.dir("workspace/harbor");
+    fs::create_dir_all(repo.join(".git")).expect("fake .git");
+    let nested = fixture.dir("workspace/harbor/src");
+
+    let setup = output(
+        &mut setup_command(&store_home, &user_home, &repo, &empty_bin)
+            .args(["setup", "--no-agents"]),
+        "setup harbor",
+    );
+    assert_success(&setup, "setup harbor");
+
+    for (title, project) in [
+        ("Retry policy", "harbor"),
+        ("Status", "harbor"),
+        ("Auth provider", "shared"),
+        ("Cloud provider", "shared"),
+        ("Unrelated decision", "other"),
+    ] {
+        let out = output(
+            &mut setup_command(&store_home, &user_home, &repo, &empty_bin).args([
+                "remember",
+                "--json",
+                "--title",
+                title,
+                "--project",
+                project,
+                "Decision body.",
+            ]),
+            title,
+        );
+        assert_success(&out, title);
+    }
+
+    let before = snapshot_tree(&store_home);
+    let (out, ctx) = json_output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin)
+            .args(["--json", "context"]),
+        "context initialized json",
+    );
+    assert_success(&out, "context initialized json");
+    assert_eq!(ctx["ok"], true);
+    assert_eq!(ctx["command"], "context");
+    assert_eq!(ctx["project"], "harbor");
+    assert_eq!(ctx["project_root"], repo.display().to_string());
+    assert_eq!(ctx["initialized"], true);
+    assert_eq!(ctx["root_record"]["title"], "Project harbor");
+    assert_eq!(ctx["root_record"]["project"], "harbor");
+    assert_eq!(ctx["root_record"]["kind"], "note");
+
+    let project_records = ctx["project_records"].as_array().expect("project records");
+    assert!(
+        project_records
+            .iter()
+            .all(|record| record["project"] == "harbor"),
+        "{ctx}"
+    );
+    let titles: Vec<&str> = project_records
+        .iter()
+        .map(|record| record["title"].as_str().expect("record title"))
+        .collect();
+    assert!(titles.contains(&"Project harbor"), "{titles:?}");
+    assert!(titles.contains(&"Retry policy"), "{titles:?}");
+    assert!(titles.contains(&"Status"), "{titles:?}");
+    assert!(!titles.contains(&"Auth provider"), "{titles:?}");
+    assert!(!titles.contains(&"Unrelated decision"), "{titles:?}");
+    let activity = |record: &Value| {
+        record["updated_at"]
+            .as_str()
+            .or_else(|| record["created_at"].as_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    for pair in project_records.windows(2) {
+        assert!(activity(&pair[0]) >= activity(&pair[1]), "{ctx}");
+    }
+
+    let shared_records = ctx["shared_records"].as_array().expect("shared records");
+    assert_eq!(shared_records.len(), 2, "{ctx}");
+    assert!(
+        shared_records
+            .iter()
+            .all(|record| record["project"] == "shared"),
+        "{ctx}"
+    );
+    let shared_titles: Vec<&str> = shared_records
+        .iter()
+        .map(|record| record["title"].as_str().expect("shared title"))
+        .collect();
+    assert!(
+        shared_titles.contains(&"Auth provider"),
+        "{shared_titles:?}"
+    );
+    assert!(
+        shared_titles.contains(&"Cloud provider"),
+        "{shared_titles:?}"
+    );
+    assert!(
+        !shared_titles.contains(&"Unrelated decision"),
+        "{shared_titles:?}"
+    );
+    assert!(
+        ctx["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("shared")),
+        "{ctx}"
+    );
+
+    let after = snapshot_tree(&store_home);
+    assert_eq!(before, after, "context must not mutate the store");
+
+    let (custom_out, custom) = json_output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin).args([
+            "context",
+            "--project",
+            "ghosts",
+            "--json",
+        ]),
+        "context explicit project",
+    );
+    assert_success(&custom_out, "context explicit project");
+    assert_eq!(custom["project"], "ghosts");
+    assert_eq!(custom["initialized"], false);
+    assert_eq!(
+        custom["project_records"]
+            .as_array()
+            .expect("ghosts records")
+            .len(),
+        0,
+        "{custom}"
+    );
+
+    let text = output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin).args(["context"]),
+        "context text",
+    );
+    assert_success(&text, "context text");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 context output");
+    assert!(stdout.contains("Project: harbor"), "{stdout}");
+    assert!(stdout.contains("Root record: present"), "{stdout}");
+    assert!(stdout.contains("Retry policy"), "{stdout}");
+    assert!(
+        stdout.contains("Shared records (project `shared`"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Auth provider"), "{stdout}");
+    assert!(stdout.contains("Hint:"), "{stdout}");
+    assert!(!stdout.contains("Unrelated decision"), "{stdout}");
 }

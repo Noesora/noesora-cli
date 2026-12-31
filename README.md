@@ -53,6 +53,7 @@ The store lives at `~/.noesora/store`. Set `NOESORA_HOME` to relocate it; the st
 ```bash
 noesora init
 noesora setup
+noesora context
 noesora projects
 noesora status
 noesora note --title "Retry billing" Keep credits on the workspace.
@@ -61,9 +62,9 @@ noesora query 'SELECT count(*) AS total FROM records'
 noesora tui
 ```
 
-Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name.
+Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name; pass `--no-agents` to skip reading or modifying AGENTS.md while still creating or updating the project record (`agents_md.status = "skipped"`). Run `noesora context [--project <P>]` at session start to open project memory: it reports the project root-record status and lists up to 10 recent project records plus up to 10 shared cross-project records under project `shared`.
 
-The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent, and optionally `noesora cloud connect` to keep the same memory connected across devices.
+The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. Cloud is optional: ask the user before running `noesora cloud connect`, show the printed verification URI and user code, then run `noesora cloud autosync enable` to keep the same memory connected across devices.
 
 In a source checkout, replace `noesora` with `cargo run --`.
 
@@ -85,7 +86,8 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 | Command | Purpose |
 |---|---|
 | `noesora init` | Initialize the user-global store, auto-discover known tool session roots, and enable background autosync (`--no-autosync` opts out). |
-| `noesora setup [--project <P>]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. |
+| `noesora setup [--project <P>] [--no-agents]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. `--no-agents` skips reading/modifying AGENTS.md while still creating the project record (`agents_md.status = "skipped"`). |
+| `noesora context [--project <P>] [--json]` | Read-only project-open view: root-record status, up to 10 recent project records, and up to 10 shared cross-project records under project `shared`. |
 | `noesora projects [--json]` | List projects with record/session counts, root-record status, and last activity. |
 | `noesora status` | Show store and index status. |
 | `noesora note --title <T> <BODY>` | Write a durable approved note, upserted by project and title. |
@@ -100,6 +102,10 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 | `noesora mcp [--managed --project <P> \| --managed --all-projects]` | Serve the local MCP server. |
 | `noesora tui` | Open the terminal browser. |
 | `noesora cloud ...` / `noesora app ...` | Optional Cloud and Cloud app commands. |
+
+### Shared knowledge
+
+Cross-project conventions (for example Auth provider, Cloud provider, Git host) live under the canonical project tag `shared`; project-specific decisions stay under the project tag. Agents search across projects by default, check `shared` records before choosing shared technology, and when a reusable choice exists ask the user whether to reuse it for the new project and record the answer. `noesora context` lists recent `shared` records alongside the current project's records.
 
 ### Search and citations
 
@@ -181,7 +187,7 @@ noesora cloud logout
 noesora cloud autosync enable | status | disable
 ```
 
-`noesora cloud mcp` is a read-only stdio MCP server (`kb_search`, `kb_list_documents`, `kb_get_document`). `noesora app` controls the personal Cloud app (`open`, `status`, `list`, `get`, `search`, `create`, `billing`, `mcp`). OAuth access and refresh tokens stay in the OS keyring. They are never written to files, environment variables, or logs.
+`noesora cloud mcp` is a read-only stdio MCP server (`kb_search`, `kb_list_documents`, `kb_get_document`). `noesora app` controls the personal Cloud app (`open`, `status`, `list`, `get`, `search`, `create`, `billing`, `mcp`). OAuth access and refresh tokens stay in the OS keyring. They are never written to files, environment variables, or logs. Before running `noesora cloud connect`, ask the user; then show the printed verification URI and user code, and run `noesora cloud autosync enable`. Other agents can use the remote Cloud MCP endpoint `https://mcp.noesora.xyz/v1`, which serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) and the `connect`/`connect_status` device grant; local record writes stay on `noesora mcp`.
 
 ## Terminal browser
 
