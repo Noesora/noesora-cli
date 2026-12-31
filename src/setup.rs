@@ -16,6 +16,8 @@ pub(crate) const BLOCK_START: &str = "<!-- noesora:start -->";
 pub(crate) const BLOCK_END: &str = "<!-- noesora:end -->";
 
 const CLOUD_MCP_URL: &str = "https://mcp.noesora.xyz/v1";
+pub(crate) const SHARED_PROJECT: &str = "shared";
+const CONTEXT_RECORD_LIMIT: usize = 10;
 
 struct ToolSpec {
     id: &'static str,
@@ -200,6 +202,125 @@ pub(crate) fn format_projects(projects: &[ProjectSummary]) -> String {
         .join("\n")
 }
 
+/// Project memory context for an agent session, read-only.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ContextReport {
+    pub project: String,
+    pub project_root: PathBuf,
+    pub initialized: bool,
+    pub root_record: Option<RecordSummary>,
+    pub project_records: Vec<RecordSummary>,
+    pub shared_records: Vec<RecordSummary>,
+    pub hint: String,
+}
+
+pub(crate) fn context_in(
+    store: &Store,
+    cwd: &Path,
+    project_arg: Option<&str>,
+) -> Result<ContextReport, String> {
+    let root = find_git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let project = match project_arg {
+        Some(raw) => validate_project_name(raw)?,
+        None => derive_project_name(&root)?,
+    };
+    let records = store
+        .list_records(None)
+        .map_err(|error| error.to_string())?;
+    let root_title = format!("Project {project}");
+    let root_record = records
+        .iter()
+        .find(|record| {
+            record.project == project && record.kind == "note" && record.title == root_title
+        })
+        .cloned();
+    let project_records: Vec<RecordSummary> = records
+        .iter()
+        .filter(|record| record.project == project)
+        .take(CONTEXT_RECORD_LIMIT)
+        .cloned()
+        .collect();
+    let shared_records: Vec<RecordSummary> = if project == SHARED_PROJECT {
+        Vec::new()
+    } else {
+        records
+            .iter()
+            .filter(|record| record.project == SHARED_PROJECT)
+            .take(CONTEXT_RECORD_LIMIT)
+            .cloned()
+            .collect()
+    };
+    let initialized = root_record.is_some();
+    let hint = if initialized {
+        format!(
+            "Project memory is ready. Read recent project records and shared decisions before coding; write durable decisions with `noesora remember --project {project}` (or MCP `remember`), and cross-project conventions under project `{SHARED_PROJECT}`."
+        )
+    } else {
+        format!(
+            "Project `{project}` is not initialized yet. Run `noesora setup` in {} to create its root record (use `--no-agents` to skip editing AGENTS.md).",
+            root.display()
+        )
+    };
+    Ok(ContextReport {
+        project,
+        project_root: root,
+        initialized,
+        root_record,
+        project_records,
+        shared_records,
+        hint,
+    })
+}
+
+pub(crate) fn run_context(store: &Store, project: Option<&str>) -> Result<ContextReport, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("could not determine current directory: {error}"))?;
+    context_in(store, &cwd, project)
+}
+
+pub(crate) fn format_context(report: &ContextReport) -> String {
+    let root_line = match &report.root_record {
+        Some(record) => format!(
+            "present ({}, {} · rev {})",
+            record.title, record.status, record.revision
+        ),
+        None => "missing — run `noesora setup`".to_owned(),
+    };
+    let output = format!(
+        "Project: {}\n\
+Project root: {}\n\
+Root record: {root_line}\n\
+Project records (recent, up to {CONTEXT_RECORD_LIMIT}):\n\
+{}\n\
+Shared records (project `{SHARED_PROJECT}`, recent, up to {CONTEXT_RECORD_LIMIT}):\n\
+{}\n\
+Hint: {}",
+        report.project,
+        report.project_root.display(),
+        format_context_records(&report.project_records),
+        format_context_records(&report.shared_records),
+        report.hint,
+    );
+    output
+}
+
+fn format_context_records(records: &[RecordSummary]) -> String {
+    if records.is_empty() {
+        return "  (none)".to_owned();
+    }
+    records
+        .iter()
+        .map(|record| {
+            let stamp = record.updated_at.as_deref().unwrap_or(&record.created_at);
+            format!(
+                "  - {} [{} · {} · rev {}] {} · {}",
+                record.title, record.kind, record.status, record.revision, record.id, stamp
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Pure tool detection over an explicit home directory and `PATH`, so tests
 /// never read or mutate the real user environment.
 pub(crate) fn detect_tools(home: &Path, path_env: Option<&OsStr>) -> Vec<DetectedTool> {
@@ -313,10 +434,12 @@ pub(crate) fn render_agents_block(project: &str) -> String {
 \n\
 This project is tracked as `{project}` in Noesora.\n\
 \n\
-- Before guessing, use the Noesora MCP tools: `search` and `query` for cited evidence, and `record_get`, `session_list`, and `session_read` to inspect records and session history.\n\
-- Save durable decisions and facts with `remember`; record session handoffs with `handoff`.\n\
-- Keep the project name `{project}` on every Noesora record so memory stays attached to this project.\n\
-- Use the local `noesora` MCP server (`noesora mcp`), or the Noesora Cloud MCP server at `{CLOUD_MCP_URL}` for Cloud-connected work.\n\
+- On session start, before coding, open project memory: run `noesora context --project {project}` (or MCP `search`) and check shared decisions under project `{SHARED_PROJECT}`.\n\
+- If this project has no root record yet, run `noesora setup` (add `--no-agents` to skip editing AGENTS.md).\n\
+- Keep the canonical project tag `{project}` on every Noesora record; use project `{SHARED_PROJECT}` for reusable cross-project conventions.\n\
+- Before guessing, use the Noesora MCP tools: `search` and `query` for cited evidence, and `record_get`, `session_list`, and `session_read` to inspect records and session history. Search across projects by default, and check project `{SHARED_PROJECT}` before choosing shared technology.\n\
+- Save durable decisions and facts with `remember`; record session handoffs with `handoff`. When a reusable shared choice exists, ask the user whether to reuse it and record the answer.\n\
+- Use the local `noesora` MCP server (`noesora mcp`) for writes; the Noesora Cloud MCP server at `{CLOUD_MCP_URL}` serves Cloud memory search and proposal tools.\n\
 {BLOCK_END}"
     )
 }
@@ -411,6 +534,7 @@ fn project_record_body(
     root: &Path,
     agents_path: &Path,
     tools: &[DetectedTool],
+    no_agents: bool,
 ) -> String {
     let tools_line = if tools.is_empty() {
         "none detected".to_owned()
@@ -421,29 +545,41 @@ fn project_record_body(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let agents_line = if no_agents {
+        format!("{} (not modified; `--no-agents`)", agents_path.display())
+    } else {
+        format!("{} (managed `{BLOCK_START}` block)", agents_path.display())
+    };
     format!(
         "# Project {project}\n\
 \n\
 Noesora memory root for `{project}`.\n\
 \n\
 - Project root: {}\n\
-- Agent guide: {} (managed `{BLOCK_START}` block)\n\
+- Agent guide: {agents_line}\n\
 - Detected coding tools: {tools_line}\n\
 \n\
 ## Agent guidance\n\
 \n\
+- On session start, open project memory before coding: run `noesora context --project {project}` (or MCP `search`), and check shared decisions under project `{SHARED_PROJECT}`.\n\
+- If the project has no root record, run `noesora setup` (add `--no-agents` to skip editing AGENTS.md).\n\
+- Use the canonical project tag `{project}` on every record; store reusable cross-project conventions under project `{SHARED_PROJECT}` and record the user's reuse decision.\n\
 - Before guessing, use the Noesora MCP tools: `search`, `query`, `record_get`, `session_list`, and `session_read`.\n\
 - Save durable decisions with `remember` and session handoffs with `handoff`, always using project `{project}`.\n\
-- Use the local `noesora` MCP server (`noesora mcp`) or the Noesora Cloud MCP server at `{CLOUD_MCP_URL}`.",
+- Use the local `noesora` MCP server (`noesora mcp`) for writes; the Noesora Cloud MCP server at `{CLOUD_MCP_URL}` serves Cloud memory search and proposal tools.",
         root.display(),
-        agents_path.display(),
     )
 }
 
-fn setup_hint(tools: &[DetectedTool]) -> String {
+fn setup_hint(tools: &[DetectedTool], no_agents: bool) -> String {
+    let agents_note = if no_agents {
+        "AGENTS.md was left untouched (`--no-agents`)."
+    } else {
+        "AGENTS.md now guides coding agents to use Noesora."
+    };
     if tools.is_empty() {
         return format!(
-            "No coding tools detected. AGENTS.md now guides coding agents to use Noesora. Configure the `noesora` MCP server (`noesora mcp`) or the Cloud MCP server ({CLOUD_MCP_URL}) when you install a tool."
+            "No coding tools detected. {agents_note} Open memory at session start with `noesora context`. Configure the `noesora` MCP server (`noesora mcp`) or the Cloud MCP server ({CLOUD_MCP_URL}) when you install a tool."
         );
     }
     let names = tools
@@ -452,7 +588,7 @@ fn setup_hint(tools: &[DetectedTool]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "Detected {names}. AGENTS.md now guides coding agents to use Noesora. Configure the `noesora` MCP server (`noesora mcp`) or the Cloud MCP server ({CLOUD_MCP_URL}) for each detected tool; see docs/agent-guide.md. Tool MCP config files were not modified."
+        "Detected {names}. {agents_note} Open memory at session start with `noesora context`. Configure the `noesora` MCP server (`noesora mcp`) or the Cloud MCP server ({CLOUD_MCP_URL}) for each detected tool; see docs/agent-guide.md. Tool MCP config files were not modified."
     )
 }
 
@@ -463,6 +599,7 @@ pub(crate) fn setup_in(
     home: Option<&Path>,
     path_env: Option<&OsStr>,
     project_arg: Option<&str>,
+    no_agents: bool,
 ) -> Result<SetupReport, String> {
     let root = find_git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let project = match project_arg {
@@ -475,10 +612,15 @@ pub(crate) fn setup_in(
     };
     // Read and validate AGENTS.md before touching the store, then upsert the
     // project record before writing AGENTS.md. A store failure leaves
-    // AGENTS.md exactly as it was.
-    let prepared_agents = prepare_agents_block(&root, &project)?;
-    let agents_path = prepared_agents.path.clone();
-    let body = project_record_body(&project, &root, &agents_path, &tools);
+    // AGENTS.md exactly as it was. With --no-agents, AGENTS.md is neither read
+    // nor modified.
+    let agents_path = root.join("AGENTS.md");
+    let prepared_agents = if no_agents {
+        None
+    } else {
+        Some(prepare_agents_block(&root, &project)?)
+    };
+    let body = project_record_body(&project, &root, &agents_path, &tools, no_agents);
     let input = RecordInput {
         title: format!("Project {project}"),
         body,
@@ -491,14 +633,20 @@ pub(crate) fn setup_in(
     let record = store
         .upsert_record(&input)
         .map_err(|error| error.to_string())?;
-    write_prepared_agents(&prepared_agents)?;
+    if let Some(prepared) = &prepared_agents {
+        write_prepared_agents(prepared)?;
+    }
+    let agents_status = match &prepared_agents {
+        Some(prepared) => prepared.update.as_str(),
+        None => "skipped",
+    };
     Ok(SetupReport {
-        hint: setup_hint(&tools),
+        hint: setup_hint(&tools, no_agents),
         project,
         project_root: root,
         agents_md: AgentsFile {
             path: agents_path,
-            status: prepared_agents.update.as_str(),
+            status: agents_status,
         },
         record,
         tools,
@@ -506,12 +654,23 @@ pub(crate) fn setup_in(
     })
 }
 
-pub(crate) fn run_setup(store: &Store, project: Option<&str>) -> Result<SetupReport, String> {
+pub(crate) fn run_setup(
+    store: &Store,
+    project: Option<&str>,
+    no_agents: bool,
+) -> Result<SetupReport, String> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("could not determine current directory: {error}"))?;
     let home = crate::sources::discovery_home();
     let path_env: Option<OsString> = std::env::var_os("PATH");
-    setup_in(store, &cwd, home.as_deref(), path_env.as_deref(), project)
+    setup_in(
+        store,
+        &cwd,
+        home.as_deref(),
+        path_env.as_deref(),
+        project,
+        no_agents,
+    )
 }
 
 pub(crate) fn format_setup(report: &SetupReport) -> String {
@@ -532,15 +691,22 @@ pub(crate) fn format_setup(report: &SetupReport) -> String {
     } else {
         "created"
     };
+    let skipped = report.agents_md.status == "skipped";
+    let session_step = if skipped {
+        "  - Configure MCP for your coding tool, then start or reload your coding agent session; `--no-agents` left AGENTS.md untouched."
+    } else {
+        "  - Start or reload your coding agent session so it picks up AGENTS.md."
+    };
     format!(
         "[1/5] Coding tools: {tools}\n\
 [2/5] Store: ready at {}\n\
 [3/5] Project record: {} (revision {}, {record_state})\n\
 [4/5] AGENTS.md: {} ({})\n\
 [5/5] Next steps:\n\
-  - Start or reload your coding agent session so it picks up AGENTS.md.\n\
+{session_step}\n\
+  - Project-open protocol: at session start run `noesora context --project {}` (or MCP `search`) and check shared decisions under project `{SHARED_PROJECT}` before coding; if a project has no root record, run `noesora setup` (use `--no-agents` to skip AGENTS.md); keep the canonical project tag `{}` on every record.\n\
   - If MCP is not configured for your coding tool yet, add `noesora mcp` to its MCP config (see docs/agent-guide.md).\n\
-  - Optional Cloud: run `noesora cloud connect` to keep memory connected across devices.\n\
+  - Optional Cloud (ask the user before connecting): run `noesora cloud connect`, show the printed verification URI and user code, then run `noesora cloud autosync enable`. Remote Cloud MCP for other agents: {CLOUD_MCP_URL} (Cloud memory search and proposal tools, not local record writes).\n\
 \n\
 Project: {}\n\
 Project root: {}\n\
@@ -553,6 +719,8 @@ Hint: {}",
         report.record.revision,
         report.agents_md.path.display(),
         report.agents_md.status,
+        report.project,
+        report.project,
         report.project,
         report.project_root.display(),
         report.agents_md.path.display(),
@@ -729,7 +897,15 @@ mod tests {
         fs::write(repo.join("AGENTS.md"), "# Existing\n").unwrap();
 
         let store = Store::open(&store_home).unwrap();
-        let first = setup_in(&store, &nested, Some(&user_home), Some(&path_env), None).unwrap();
+        let first = setup_in(
+            &store,
+            &nested,
+            Some(&user_home),
+            Some(&path_env),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(first.project, "harbor-repo");
         assert_eq!(first.project_root, repo);
         assert_eq!(first.agents_md.path, repo.join("AGENTS.md"));
@@ -748,7 +924,15 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, "Project harbor-repo");
 
-        let second = setup_in(&store, &nested, Some(&user_home), Some(&path_env), None).unwrap();
+        let second = setup_in(
+            &store,
+            &nested,
+            Some(&user_home),
+            Some(&path_env),
+            None,
+            false,
+        )
+        .unwrap();
         assert_eq!(second.record.id, first.record.id);
         assert_eq!(second.record.revision, 1);
         assert!(!second.record.updated);
@@ -765,7 +949,7 @@ mod tests {
         fs::create_dir_all(&cwd).unwrap();
         let store = Store::open(temp.path().join("noesora")).unwrap();
 
-        let report = setup_in(&store, &cwd, None, None, Some("  atlas  ")).unwrap();
+        let report = setup_in(&store, &cwd, None, None, Some("  atlas  "), false).unwrap();
         assert_eq!(report.project, "atlas");
         assert!(report.tools.is_empty());
         assert_eq!(report.agents_md.status, "created");
@@ -775,7 +959,7 @@ mod tests {
 
         for bad in ["", "  ", "../escape", "a/b", "a\\b", ".", "..", "bad\0name"] {
             assert!(
-                setup_in(&store, &cwd, None, None, Some(bad)).is_err(),
+                setup_in(&store, &cwd, None, None, Some(bad), false).is_err(),
                 "{bad:?} must be rejected"
             );
         }
@@ -796,7 +980,7 @@ mod tests {
         fs::create_dir_all(&with_agents).unwrap();
         let existing = "# Existing\n\nKeep me.\n";
         fs::write(with_agents.join("AGENTS.md"), existing).unwrap();
-        assert!(setup_in(&store, &with_agents, None, None, None).is_err());
+        assert!(setup_in(&store, &with_agents, None, None, None, false).is_err());
         assert_eq!(
             fs::read_to_string(with_agents.join("AGENTS.md")).unwrap(),
             existing
@@ -804,7 +988,97 @@ mod tests {
 
         let without_agents = temp.path().join("without-agents");
         fs::create_dir_all(&without_agents).unwrap();
-        assert!(setup_in(&store, &without_agents, None, None, None).is_err());
+        assert!(setup_in(&store, &without_agents, None, None, None, false).is_err());
         assert!(!without_agents.join("AGENTS.md").exists());
+    }
+
+    #[test]
+    fn setup_no_agents_skips_agents_md_and_preserves_malformed_file() {
+        let temp = TempDir::new("no-agents");
+        let store = Store::open(temp.path().join("noesora")).unwrap();
+        let repo = temp.path().join("harbor-repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let nested = repo.join("src");
+        fs::create_dir_all(&nested).unwrap();
+        let malformed = "# Existing\n\nKeep me.\n\n<!-- noesora:start -->\nno end marker\n";
+        fs::write(repo.join("AGENTS.md"), malformed).unwrap();
+
+        // `--no-agents` neither reads nor rewrites AGENTS.md, so even a file
+        // with broken Noesora markers is left exactly as it was.
+        let report = setup_in(&store, &nested, None, None, None, true).unwrap();
+        assert_eq!(report.project, "harbor-repo");
+        assert_eq!(report.project_root, repo);
+        assert_eq!(report.agents_md.path, repo.join("AGENTS.md"));
+        assert_eq!(report.agents_md.status, "skipped");
+        assert!(report.hint.contains("--no-agents"));
+        assert_eq!(
+            fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
+            malformed
+        );
+        assert_eq!(report.record.revision, 1);
+        assert!(report.record.updated);
+        let records = store.list_records(Some("harbor-repo")).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title, "Project harbor-repo");
+    }
+
+    #[test]
+    fn context_in_is_bounded_reports_root_and_shared_records() {
+        let temp = TempDir::new("context");
+        let store = Store::open(temp.path().join("noesora")).unwrap();
+        let repo = temp.path().join("harbor-repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let nested = repo.join("src");
+        fs::create_dir_all(&nested).unwrap();
+
+        let before = context_in(&store, &nested, None).unwrap();
+        assert_eq!(before.project, "harbor-repo");
+        assert_eq!(before.project_root, repo);
+        assert!(!before.initialized);
+        assert!(before.root_record.is_none());
+        assert!(before.project_records.is_empty());
+        assert!(before.shared_records.is_empty());
+        assert!(before.hint.contains("not initialized"));
+
+        setup_in(&store, &nested, None, None, None, true).unwrap();
+        for index in 0..CONTEXT_RECORD_LIMIT + 3 {
+            for (project, label) in [("harbor-repo", "harbor"), (SHARED_PROJECT, "shared")] {
+                store
+                    .upsert_record(&RecordInput {
+                        title: format!("{label} note {index}"),
+                        body: format!("{label} note body {index}"),
+                        kind: "note".to_owned(),
+                        status: "open".to_owned(),
+                        project: project.to_owned(),
+                        files: Vec::new(),
+                    })
+                    .map_err(|error| error.to_string())
+                    .unwrap();
+            }
+        }
+
+        let after = context_in(&store, &nested, None).unwrap();
+        assert_eq!(after.project, "harbor-repo");
+        assert_eq!(after.project_root, repo);
+        assert!(after.initialized);
+        let root_record = after.root_record.expect("root record present");
+        assert_eq!(root_record.title, "Project harbor-repo");
+        assert_eq!(after.project_records.len(), CONTEXT_RECORD_LIMIT);
+        assert_eq!(after.shared_records.len(), CONTEXT_RECORD_LIMIT);
+        assert!(after
+            .project_records
+            .iter()
+            .all(|record| record.project == "harbor-repo"));
+        assert!(after
+            .shared_records
+            .iter()
+            .all(|record| record.project == SHARED_PROJECT));
+        assert!(after.hint.contains("Project memory is ready"));
+
+        // The shared project does not report itself twice as shared records.
+        let shared = context_in(&store, &nested, Some(SHARED_PROJECT)).unwrap();
+        assert_eq!(shared.project, SHARED_PROJECT);
+        assert!(shared.shared_records.is_empty());
+        assert_eq!(shared.project_records.len(), CONTEXT_RECORD_LIMIT);
     }
 }

@@ -37,21 +37,29 @@ noesora --version
 noesora init              # creates ~/.noesora/store, discovers tool roots, enables local autosync
 noesora init --no-autosync  # skip the background LaunchAgent
 noesora setup             # attach this project to memory and write AGENTS.md guidance
+noesora context           # read-only project memory: root status, recent project and shared records
 noesora projects          # list known projects with record/session counts and root-record status
 noesora status
 ```
 
-`noesora setup` detects Claude Code, Codex, OpenCode, OMP, and Cursor from home config directories and PATH, creates or updates the `Project <name>` note, and maintains the managed `<!-- noesora:start -->` block in AGENTS.md. It does not edit MCP config files.
+`noesora setup` detects Claude Code, Codex, OpenCode, OMP, and Cursor from home config directories and PATH, creates or updates the `Project <name>` note, and maintains the managed `<!-- noesora:start -->` block in AGENTS.md. Pass `--no-agents` to skip reading or modifying AGENTS.md entirely while still creating or updating the project record; JSON reports `agents_md.status = "skipped"` and text output prints `(skipped)`. It does not edit MCP config files.
 
-The onboarding sequence is `noesora init` -> `noesora setup` -> configure
-`noesora mcp` in your coding tool -> optional `noesora cloud connect`.
-`noesora projects` lists known projects with record/session counts and
-root-record status.
+The onboarding sequence is `noesora init` -> `noesora setup` (or `noesora setup --no-agents` to leave AGENTS.md untouched) -> configure `noesora mcp` in your coding tool -> open sessions with `noesora context`. `noesora projects` lists known projects with record/session counts and root-record status.
 
 Set `NOESORA_HOME` to relocate the store (`$NOESORA_HOME/store`). The working
 directory never selects a vault or database. Every command accepts the global
 `--json` flag; errors exit `2` with one JSON object `{"ok": false, "error": "..."}`
 on stdout in `--json` mode.
+
+## Project-open protocol and shared knowledge
+
+At the start of every coding session, before coding:
+
+1. Run `noesora context` (optionally `--project <P>` or `--json`) or the MCP `search` tool. `context` resolves the project from `--project` or the git/current directory, reports whether the `Project <name>` root record exists, and lists up to 10 recent project records plus up to 10 shared records from project `shared`. It is read-only.
+2. If the project has no root record, run `noesora setup` (use `--no-agents` to avoid reading or modifying AGENTS.md) to create the canonical project tag and root record.
+3. Read the project records and the shared decisions under project `shared` before choosing technology. Agents search across projects by default; check `shared` before picking shared technology.
+4. Store cross-project conventions (for example Auth provider, Cloud provider, Git host) under the canonical project tag `shared`. Project-specific decisions stay under the project's canonical tag.
+5. When a reusable shared choice exists, ask the user whether to reuse it for the new project and record the answer (for example with `noesora remember --project shared` or a project note). Never invent a new project tag or fork the canonical one.
 
 ## Local MCP server per tool
 
@@ -174,6 +182,9 @@ Copy this into the repo's agent instructions:
 
 ```markdown
 ## Noesora memory
+- On session start, before coding, run `noesora context --project <project>` (or MCP `search`) and check shared decisions under project `shared`.
+- If the project has no root record, run `noesora setup` (use `--no-agents` to skip editing AGENTS.md).
+- Store reusable cross-project conventions under project `shared`; when one exists, ask the user whether to reuse it and record the answer.
 - On handoff or before push, upsert canonical notes with `noesora remember --title "Status" --project <project> "<body>" --json` (or MCP `remember`) and write the handoff with `noesora handoff --title "Handoff" --project <project> --goal "..." --outcome "..." --next "..." --json` (or MCP `handoff`).
 - Reuse the same canonical titles (`Status`, `Handoff`, `Decisions`) for every update; never edit a title to rename it — renaming creates a new record.
 - Use one canonical project tag per repo; check existing tags with `noesora records ls --json` or `noesora query 'SELECT DISTINCT project FROM records'`.
@@ -238,6 +249,8 @@ noesora cloud autosync status|enable|disable   # macOS LaunchAgent, cloud sync e
 noesora cloud logout
 ```
 
+Agent handoff for Cloud: ask the user before starting OAuth. Run `noesora cloud connect`, show the printed verification URI and user code, wait for the user to approve, then run `noesora cloud autosync enable`. Give `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint for other agents. That endpoint serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant; it does not write approved local records. Local record writes stay on `noesora mcp`.
+
 ### Remote hosted MCP
 
 Endpoint: `https://mcp.noesora.xyz/v1` (streamable HTTP). Use this branded
@@ -298,7 +311,8 @@ noesora [--json] <command>
 noesora --version
 noesora init [--no-autosync]
 noesora status
-noesora setup [--project <P>]
+noesora setup [--project <P>] [--no-agents]
+noesora context [--project <P>]
 noesora projects [--json]
 noesora note --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...
 noesora remember --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...

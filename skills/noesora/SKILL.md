@@ -34,7 +34,9 @@ The contract is strict: **search returns source-cited evidence or an explicit re
    noesora setup
    ```
 
-   `setup` derives the canonical `project` name for the current directory, detects the coding tools installed here (OMP, Claude Code, Codex, Cursor) read-only, upserts the canonical project root record in the store, and writes a managed block into `AGENTS.md` recording that canonical project name. It never edits MCP config files. The block is managed: re-running `noesora setup` updates it in place instead of appending a second copy. Pass `noesora setup --project <P>` to override the detected project name. Commit the `AGENTS.md` block so every agent working in the repo uses the same project tag.
+   `setup` derives the canonical `project` name for the current directory, detects the coding tools installed here (OMP, Claude Code, Codex, OpenCode, Cursor) read-only, upserts the canonical project root record in the store, and writes a managed block into `AGENTS.md` recording that canonical project name. It never edits MCP config files. The block is managed, so the write is idempotent: re-running `noesora setup` updates the block in place instead of appending a second copy. Pass `noesora setup --project <P>` to override the detected project name. Commit the `AGENTS.md` block so every agent working in the repo uses the same project tag. Ask the user before writing `AGENTS.md`: recommend the idempotent managed block, and if they decline run `noesora setup --no-agents`, which still creates or updates the project root record and leaves `AGENTS.md` untouched.
+
+   Start each coding session with `noesora context [--project <P>]` (or MCP `search`) to open project memory: it reports whether the `Project <name>` root record exists, lists up to 10 recent project records, and lists up to 10 shared records under project `shared`. If the project is not initialized, run `noesora setup`.
 
 4. Prove the round trip in ten seconds:
 
@@ -84,7 +86,8 @@ Everything the owner MCP does is also available directly in a shell:
 
 ```bash
 noesora init [--no-autosync]    # discover tool session roots; enable local autosync on macOS
-noesora setup [--project P]     # canonical project for this dir; detect tools, wire MCP, write AGENTS.md block
+noesora setup [--project P] [--no-agents]  # canonical project; detect tools; write AGENTS.md unless --no-agents
+noesora context [--project P] [--json]     # read-only: root status, recent project and shared records
 noesora projects [--json]       # list the canonical project names already in use
 noesora search "where are credentials stored" [--mode text|semantic] \
   [--scope conversation|tools|all] [--project P] [--client C] [--limit 1-100]
@@ -115,11 +118,22 @@ noesora search "..." --mode semantic
 
 Text search and browsing keep working when the model is unavailable. When the model *is* installed, a text-mode query that returns zero hits falls back to semantic search automatically, and the response includes a `hint` explaining the fallback. A genuine no-match refusal is still `refused: true, reason: "no_evidence"` — the hint tells you what was tried, it is not evidence.
 
+## Project-open protocol and shared knowledge
+
+At session start, before coding:
+
+1. Run `noesora context` (or `noesora context --project <P> --json`) or MCP `search` to inspect project memory and shared decisions.
+2. If the project has no `Project <name>` root record, run `noesora setup` (use `--no-agents` to leave AGENTS.md untouched) and use the canonical project tag it writes.
+3. Check the shared records under project `shared` before choosing shared technology. Agents search across projects by default.
+4. Store reusable cross-project conventions (for example Auth provider, Cloud provider, Git host) under the canonical project tag `shared`; keep project-specific decisions under the project's canonical tag.
+5. When a reusable shared choice exists, ask the user whether to reuse it for the new project and record the answer. Never invent a project tag or fork the canonical one.
+
 ## Project and title conventions
 
 - **One canonical `project` tag per project.** Use the canonical project name that `noesora setup` wrote into the repo's `AGENTS.md` managed block — that is the tag every agent in this repo is told to use. If the block is missing, run `noesora setup` (or `noesora setup --project P`) rather than picking a name by hand. Check existing tags before choosing a new one: `noesora records ls --json` (read the `project` fields), `noesora projects --json`, or `noesora query 'SELECT DISTINCT project FROM records'`. Never invent case or typo variants — a typo silently forks the KB, because project + title is the record identity.
 - **Titles are the upsert key.** Reuse the same canonical title for every update to a record. Renaming a title creates a new record instead of updating the old one.
 - Keep a short fixed title list per project, for example `Decisions`, `Status`, and `Handoff`. Reuse those exact titles so upserts update in place and searches stay predictable.
+- **Shared cross-project tag: `shared`.** Cross-project conventions (Auth provider, Cloud provider, Git host, and similar reusable choices) live under project `shared`; project-specific decisions stay under the project tag. Search across projects by default and check `shared` records before choosing technology.
 
 ## Automation hooks
 
@@ -135,7 +149,7 @@ This is the loop that makes Noesora worth running:
 
 1. **Capture.** When a decision, constraint, or fix rationale emerges, write it immediately — `remember` for durable facts (`note` is the same write under the other name), `handoff` at session end. Include `files` and `project` metadata, using the canonical project name from the repo's `AGENTS.md` block (written by `noesora setup`); future search filters on them.
 2. **Sync.** Locally there is nothing to do: the store is the single source of truth and the search index is rebuildable (`noesora rebuild`). Import raw history from coding tools with `session import` / `source add` + `sync`. If Cloud is connected, `noesora cloud sync` pushes notes, handoffs, and brain nodes so other devices and agents see them (one-way, idempotent; never pulls or deletes).
-3. **Recall.** In any later session, in any project, start with `search`. Quote the citation (path + span + digest) in your answer. If the result is a refusal, say no evidence was found — do not paraphrase from memory and do not fabricate.
+3. **Recall.** Open the session with `noesora context` (or MCP `search`), then in any later session, in any project, start recall with `search`. Quote the citation (path + span + digest) in your answer. If the result is a refusal, say no evidence was found — do not paraphrase from memory and do not fabricate.
 
 The magic moment: agent A on project X writes `note "Use pg_advisory_lock for job dedup"`. Agent B on unrelated project Y later runs `search "job deduplication"` and gets that note back **cited**. Memory is user-global, never project-siloed.
 
@@ -151,6 +165,8 @@ noesora cloud sync       # one-way push: notes/handoffs as KB docs, sessions as 
 noesora cloud autosync enable|status|disable   # macOS LaunchAgent, syncs every 60s
 noesora cloud logout
 ```
+
+Before running `noesora cloud connect`, ask the user. Connecting creates the user's personal Noesora Cloud knowledge base. Then show the printed verification URI and user code exactly as printed, wait for the user to approve in the browser, and only then claim success and run `noesora cloud autosync enable`. Other agents can use `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint; it serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant, not local record writes. Local writes stay on `noesora mcp`.
 
 Right after `noesora cloud connect`, run `noesora cloud autosync enable` so the macOS LaunchAgent keeps pushing local changes to Cloud every 60s; without it, notes and handoffs only reach Cloud when you run `noesora cloud sync` by hand. Verify with `noesora cloud autosync status` (and turn it off again with `noesora cloud autosync disable` or `noesora cloud logout`).
 

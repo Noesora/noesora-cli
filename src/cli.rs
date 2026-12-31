@@ -46,10 +46,22 @@ enum Command {
     Status,
     /// Attach the current project to Noesora memory and write AGENTS.md guidance.
     #[command(
-        after_help = "Setup detects installed coding tools (Claude Code, Codex, OpenCode, OMP, Cursor), creates or updates the `Project <name>` note, and maintains a managed `<!-- noesora:start -->` block in AGENTS.md. It does not edit tool MCP config files."
+        after_help = "Setup detects installed coding tools (Claude Code, Codex, OpenCode, OMP, Cursor), creates or updates the `Project <name>` note, and maintains a managed `<!-- noesora:start -->` block in AGENTS.md. With --no-agents it still creates or updates the project record but never reads or modifies AGENTS.md. It does not edit tool MCP config files."
     )]
     Setup {
         /// Project to attach memory to; defaults to the git repository or current directory name.
+        #[arg(long)]
+        project: Option<String>,
+        /// Do not read or modify AGENTS.md; still create or update the project record.
+        #[arg(long)]
+        no_agents: bool,
+    },
+    /// Open read-only project memory: root-record status, recent project and shared records.
+    #[command(
+        after_help = "Read-only. Resolves the project from --project or the git/current directory, checks for the `Project <name>` root record, and lists up to 10 recent records for the project plus up to 10 shared cross-project records under project `shared`."
+    )]
+    Context {
+        /// Project to open; defaults to the git repository or current directory name.
         #[arg(long)]
         project: Option<String>,
     },
@@ -511,10 +523,20 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             }
             Err(err) => fail(json_output, err),
         },
-        Command::Setup { project } => match crate::setup::run_setup(&store, project.as_deref()) {
+        Command::Setup { project, no_agents } => {
+            match crate::setup::run_setup(&store, project.as_deref(), no_agents) {
+                Ok(report) => {
+                    let text = crate::setup::format_setup(&report);
+                    emit_command(json_output, "setup", report, text)
+                }
+                Err(err) => fail(json_output, err),
+            }
+        }
+        Command::Context { project } => match crate::setup::run_context(&store, project.as_deref())
+        {
             Ok(report) => {
-                let text = crate::setup::format_setup(&report);
-                emit_command(json_output, "setup", report, text)
+                let text = crate::setup::format_context(&report);
+                emit_command(json_output, "context", report, text)
             }
             Err(err) => fail(json_output, err),
         },
