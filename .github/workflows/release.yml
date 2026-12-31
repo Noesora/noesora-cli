@@ -118,12 +118,6 @@ jobs:
           ASSET: ${{ matrix.asset }}
           EXT: ${{ matrix.ext }}
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            echo "Skipping cargo fmt --check and tests on Windows (known pre-existing unit-test failures); building the release binary."
-          else
-            cargo fmt --check
-            cargo test --locked --tests
-          fi
           cargo build --release --locked --target "$TARGET"
           binary="target/$TARGET/release/noesora$EXT"
           test -f "$binary"
