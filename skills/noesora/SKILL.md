@@ -28,7 +28,15 @@ The contract is strict: **search returns source-cited evidence or an explicit re
 
    `init` also auto-discovers known tool session roots (OMP, Claude Code, Codex) and, on macOS, enables local background autosync so imported history stays fresh. Pass `noesora init --no-autosync` to opt out of the autosync LaunchAgent.
 
-3. Prove the round trip in ten seconds:
+3. Run `noesora setup` from the project root:
+
+   ```bash
+   noesora setup
+   ```
+
+   `setup` derives the canonical `project` name for the current directory, detects the coding tools installed here (OMP, Claude Code, Codex, Cursor) read-only, upserts the canonical project root record in the store, and writes a managed block into `AGENTS.md` recording that canonical project name. It never edits MCP config files. The block is managed: re-running `noesora setup` updates it in place instead of appending a second copy. Pass `noesora setup --project <P>` to override the detected project name. Commit the `AGENTS.md` block so every agent working in the repo uses the same project tag.
+
+4. Prove the round trip in ten seconds:
 
    ```bash
    noesora note --title "Retry billing" Keep credits on the workspace.
@@ -76,6 +84,8 @@ Everything the owner MCP does is also available directly in a shell:
 
 ```bash
 noesora init [--no-autosync]    # discover tool session roots; enable local autosync on macOS
+noesora setup [--project P]     # canonical project for this dir; detect tools, wire MCP, write AGENTS.md block
+noesora projects [--json]       # list the canonical project names already in use
 noesora search "where are credentials stored" [--mode text|semantic] \
   [--scope conversation|tools|all] [--project P] [--client C] [--limit 1-100]
 noesora note --title "T" [--status open|done|blocked] [--file path]... [--project P] BODY...
@@ -107,7 +117,7 @@ Text search and browsing keep working when the model is unavailable. When the mo
 
 ## Project and title conventions
 
-- **One canonical `project` tag per project.** Check existing tags before choosing one: `noesora records ls --json` (read the `project` fields) or `noesora query 'SELECT DISTINCT project FROM records'`. Never invent case or typo variants — a typo silently forks the KB, because project + title is the record identity.
+- **One canonical `project` tag per project.** Use the canonical project name that `noesora setup` wrote into the repo's `AGENTS.md` managed block — that is the tag every agent in this repo is told to use. If the block is missing, run `noesora setup` (or `noesora setup --project P`) rather than picking a name by hand. Check existing tags before choosing a new one: `noesora records ls --json` (read the `project` fields), `noesora projects --json`, or `noesora query 'SELECT DISTINCT project FROM records'`. Never invent case or typo variants — a typo silently forks the KB, because project + title is the record identity.
 - **Titles are the upsert key.** Reuse the same canonical title for every update to a record. Renaming a title creates a new record instead of updating the old one.
 - Keep a short fixed title list per project, for example `Decisions`, `Status`, and `Handoff`. Reuse those exact titles so upserts update in place and searches stay predictable.
 
@@ -123,7 +133,7 @@ Autosync (the macOS LaunchAgent) imports raw sessions only; curated records need
 
 This is the loop that makes Noesora worth running:
 
-1. **Capture.** When a decision, constraint, or fix rationale emerges, write it immediately — `note` for durable facts, `handoff` at session end. Include `files` and `project` metadata; future search filters on them.
+1. **Capture.** When a decision, constraint, or fix rationale emerges, write it immediately — `remember` for durable facts (`note` is the same write under the other name), `handoff` at session end. Include `files` and `project` metadata, using the canonical project name from the repo's `AGENTS.md` block (written by `noesora setup`); future search filters on them.
 2. **Sync.** Locally there is nothing to do: the store is the single source of truth and the search index is rebuildable (`noesora rebuild`). Import raw history from coding tools with `session import` / `source add` + `sync`. If Cloud is connected, `noesora cloud sync` pushes notes, handoffs, and brain nodes so other devices and agents see them (one-way, idempotent; never pulls or deletes).
 3. **Recall.** In any later session, in any project, start with `search`. Quote the citation (path + span + digest) in your answer. If the result is a refusal, say no evidence was found — do not paraphrase from memory and do not fabricate.
 
@@ -141,6 +151,8 @@ noesora cloud sync       # one-way push: notes/handoffs as KB docs, sessions as 
 noesora cloud autosync enable|status|disable   # macOS LaunchAgent, syncs every 60s
 noesora cloud logout
 ```
+
+Right after `noesora cloud connect`, run `noesora cloud autosync enable` so the macOS LaunchAgent keeps pushing local changes to Cloud every 60s; without it, notes and handoffs only reach Cloud when you run `noesora cloud sync` by hand. Verify with `noesora cloud autosync status` (and turn it off again with `noesora cloud autosync disable` or `noesora cloud logout`).
 
 Connecting opens the Clerk verification page, where users can sign in or create an account with Google, GitHub, or Apple; sign-up is available on the free plan (100 MB).
 
