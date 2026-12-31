@@ -52,6 +52,8 @@ The store lives at `~/.noesora/store`. Set `NOESORA_HOME` to relocate it; the st
 
 ```bash
 noesora init
+noesora setup
+noesora projects
 noesora status
 noesora note --title "Retry billing" Keep credits on the workspace.
 noesora search "credits" --mode text
@@ -60,6 +62,8 @@ noesora tui
 ```
 
 Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name.
+
+The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent, and optionally `noesora cloud connect` to keep the same memory connected across devices.
 
 In a source checkout, replace `noesora` with `cargo run --`.
 
@@ -82,6 +86,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 |---|---|
 | `noesora init` | Initialize the user-global store, auto-discover known tool session roots, and enable background autosync (`--no-autosync` opts out). |
 | `noesora setup [--project <P>]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. |
+| `noesora projects [--json]` | List projects with record/session counts, root-record status, and last activity. |
 | `noesora status` | Show store and index status. |
 | `noesora note --title <T> <BODY>` | Write a durable approved note, upserted by project and title. |
 | `noesora search <Q> [--mode text\|semantic] [--scope conversation\|tools\|all]` | Cited local search. |
@@ -180,7 +185,7 @@ noesora cloud autosync enable | status | disable
 
 ## Terminal browser
 
-`noesora tui` opens the global session browser. It browses raw sessions and canonical records, and runs live cited search.
+`noesora tui` opens the global session browser. It browses raw sessions, canonical records, and the Projects view, and runs live cited search.
 
 | Key | Action |
 |---|---|
@@ -192,6 +197,7 @@ noesora cloud autosync enable | status | disable
 | `x` | Expand or collapse a tool message |
 | `/` then `m` | Search; switch text and semantic |
 | `R` | Open Records from Sessions or Search; return to Sessions |
+| `P` | Open the Projects view; Enter on a project filters Records by it |
 | `f` | Edit the exact project filter on Records |
 | `r` | Refresh the session list |
 | `q` / Esc / Ctrl-C | Quit (in search input, `q` is query text) |
