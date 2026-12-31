@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use noesora_engine::{RecordInput, Store, UpsertedRecord};
+use noesora_engine::{RecordInput, RecordSummary, Store, UpsertedRecord};
 use serde::Serialize;
 
 pub(crate) const BLOCK_START: &str = "<!-- noesora:start -->";
@@ -100,6 +100,104 @@ pub(crate) struct SetupReport {
     pub record: UpsertedRecord,
     pub tools: Vec<DetectedTool>,
     pub hint: String,
+    #[serde(skip)]
+    pub store_root: PathBuf,
+}
+
+/// One distinct project present in the local store.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProjectSummary {
+    pub project: String,
+    pub records: usize,
+    pub sessions: usize,
+    pub has_root: bool,
+    pub last_activity: Option<String>,
+}
+
+/// List every distinct project with record/session counts, canonical root
+/// presence, and the newest known activity timestamp.
+pub(crate) fn list_projects(store: &Store) -> Result<Vec<ProjectSummary>, String> {
+    let project_ids = store.project_ids().map_err(|error| error.to_string())?;
+    let records = store
+        .list_records(None)
+        .map_err(|error| error.to_string())?;
+    let mut projects = Vec::with_capacity(project_ids.len());
+    for project in project_ids {
+        let project_records: Vec<&RecordSummary> = records
+            .iter()
+            .filter(|record| record.project == project)
+            .collect();
+        let root_title = format!("Project {project}");
+        let has_root = project_records
+            .iter()
+            .any(|record| record.kind == "note" && record.title == root_title);
+        let mut last_activity = project_records
+            .iter()
+            .map(|record| record.updated_at.as_deref().unwrap_or(&record.created_at))
+            .filter(|timestamp| !timestamp.is_empty())
+            .max()
+            .map(str::to_owned);
+        let (session_count, session_activity) = session_stats(store, &project)?;
+        if let Some(timestamp) = session_activity.filter(|timestamp| !timestamp.is_empty()) {
+            if last_activity
+                .as_deref()
+                .is_none_or(|current| timestamp.as_str() > current)
+            {
+                last_activity = Some(timestamp);
+            }
+        }
+        projects.push(ProjectSummary {
+            project,
+            records: project_records.len(),
+            sessions: session_count,
+            has_root,
+            last_activity,
+        });
+    }
+    Ok(projects)
+}
+
+fn session_stats(store: &Store, project: &str) -> Result<(usize, Option<String>), String> {
+    let escaped = project.replace('\'', "''");
+    let result = store
+        .query(&format!(
+            "SELECT COUNT(*) AS sessions, MAX(updated_at) AS last_activity FROM sessions WHERE project = '{escaped}'"
+        ))
+        .map_err(|error| error.to_string())?;
+    let row = result
+        .rows
+        .first()
+        .ok_or_else(|| "session statistics query returned no rows".to_owned())?;
+    let sessions = row
+        .first()
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| "session count was not a number".to_owned())?;
+    let activity = row.get(1).filter(|value| !value.is_empty()).cloned();
+    Ok((sessions, activity))
+}
+
+pub(crate) fn format_projects(projects: &[ProjectSummary]) -> String {
+    if projects.is_empty() {
+        return "No projects yet. Run `noesora setup` in a project to add it.".to_owned();
+    }
+    projects
+        .iter()
+        .map(|project| {
+            format!(
+                "{} · {} records · {} sessions · {} · last activity {}",
+                project.project,
+                project.records,
+                project.sessions,
+                if project.has_root {
+                    "root record present"
+                } else {
+                    "no root record"
+                },
+                project.last_activity.as_deref().unwrap_or("-"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Pure tool detection over an explicit home directory and `PATH`, so tests
@@ -276,7 +374,13 @@ pub(crate) fn apply_agents_block(
     Ok((appended, AgentsUpdate::Appended))
 }
 
-fn write_agents_block(root: &Path, project: &str) -> Result<(PathBuf, &'static str), String> {
+struct PreparedAgents {
+    path: PathBuf,
+    content: String,
+    update: AgentsUpdate,
+}
+
+fn prepare_agents_block(root: &Path, project: &str) -> Result<PreparedAgents, String> {
     let path = root.join("AGENTS.md");
     let existing =
         match fs::read(&path) {
@@ -287,11 +391,19 @@ fn write_agents_block(root: &Path, project: &str) -> Result<(PathBuf, &'static s
             Err(error) => return Err(format!("could not read {}: {error}", path.display())),
         };
     let (content, update) = apply_agents_block(existing.as_deref(), project)?;
-    if update != AgentsUpdate::Unchanged {
-        fs::write(&path, content.as_bytes())
-            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    Ok(PreparedAgents {
+        path,
+        content,
+        update,
+    })
+}
+
+fn write_prepared_agents(prepared: &PreparedAgents) -> Result<(), String> {
+    if prepared.update == AgentsUpdate::Unchanged {
+        return Ok(());
     }
-    Ok((path, update.as_str()))
+    fs::write(&prepared.path, prepared.content.as_bytes())
+        .map_err(|error| format!("could not write {}: {error}", prepared.path.display()))
 }
 
 fn project_record_body(
@@ -361,7 +473,11 @@ pub(crate) fn setup_in(
         Some(home) => detect_tools(home, path_env),
         None => Vec::new(),
     };
-    let (agents_path, agents_status) = write_agents_block(&root, &project)?;
+    // Read and validate AGENTS.md before touching the store, then upsert the
+    // project record before writing AGENTS.md. A store failure leaves
+    // AGENTS.md exactly as it was.
+    let prepared_agents = prepare_agents_block(&root, &project)?;
+    let agents_path = prepared_agents.path.clone();
     let body = project_record_body(&project, &root, &agents_path, &tools);
     let input = RecordInput {
         title: format!("Project {project}"),
@@ -375,16 +491,18 @@ pub(crate) fn setup_in(
     let record = store
         .upsert_record(&input)
         .map_err(|error| error.to_string())?;
+    write_prepared_agents(&prepared_agents)?;
     Ok(SetupReport {
         hint: setup_hint(&tools),
         project,
         project_root: root,
         agents_md: AgentsFile {
             path: agents_path,
-            status: agents_status,
+            status: prepared_agents.update.as_str(),
         },
         record,
         tools,
+        store_root: store.root().to_path_buf(),
     })
 }
 
@@ -415,12 +533,26 @@ pub(crate) fn format_setup(report: &SetupReport) -> String {
         "created"
     };
     format!(
-        "Project: {}\n\
+        "[1/5] Coding tools: {tools}\n\
+[2/5] Store: ready at {}\n\
+[3/5] Project record: {} (revision {}, {record_state})\n\
+[4/5] AGENTS.md: {} ({})\n\
+[5/5] Next steps:\n\
+  - Start or reload your coding agent session so it picks up AGENTS.md.\n\
+  - If MCP is not configured for your coding tool yet, add `noesora mcp` to its MCP config (see docs/agent-guide.md).\n\
+  - Optional Cloud: run `noesora cloud connect` to keep memory connected across devices.\n\
+\n\
+Project: {}\n\
 Project root: {}\n\
 Detected coding tools: {tools}\n\
 AGENTS.md: {} ({})\n\
 Project memory root: {} (revision {}, {record_state}) at {}\n\
 Hint: {}",
+        report.store_root.display(),
+        report.project,
+        report.record.revision,
+        report.agents_md.path.display(),
+        report.agents_md.status,
         report.project,
         report.project_root.display(),
         report.agents_md.path.display(),
@@ -647,5 +779,32 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn store_failure_leaves_agents_md_untouched() {
+        let temp = TempDir::new("store-failure");
+        let store = Store::open(temp.path().join("noesora")).unwrap();
+        let notes_dir = store.root().join("records").join("notes");
+        if notes_dir.is_dir() {
+            fs::remove_dir_all(&notes_dir).expect("remove notes dir");
+        }
+        fs::create_dir_all(notes_dir.parent().expect("notes parent")).unwrap();
+        fs::write(&notes_dir, b"not a directory").expect("write blocking file");
+
+        let with_agents = temp.path().join("with-agents");
+        fs::create_dir_all(&with_agents).unwrap();
+        let existing = "# Existing\n\nKeep me.\n";
+        fs::write(with_agents.join("AGENTS.md"), existing).unwrap();
+        assert!(setup_in(&store, &with_agents, None, None, None).is_err());
+        assert_eq!(
+            fs::read_to_string(with_agents.join("AGENTS.md")).unwrap(),
+            existing
+        );
+
+        let without_agents = temp.path().join("without-agents");
+        fs::create_dir_all(&without_agents).unwrap();
+        assert!(setup_in(&store, &without_agents, None, None, None).is_err());
+        assert!(!without_agents.join("AGENTS.md").exists());
     }
 }

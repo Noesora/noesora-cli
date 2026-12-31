@@ -8,6 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::search_fallback::{search_with_text_fallback, SearchOutcome};
+use crate::setup::{list_projects, ProjectSummary};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use noesora_engine::{
     embedding, ContentScope, RecordSummary, SearchFilters, SearchMode, SearchResponse,
@@ -32,6 +33,7 @@ enum Screen {
     Sessions,
     Records,
     Search,
+    Projects,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +62,8 @@ enum Action {
     ShowRecords,
     OpenRecord,
     ApplyRecordFilter,
+    ShowProjects,
+    SelectProject,
     Refresh,
 }
 
@@ -149,6 +153,16 @@ impl Navigation {
 
         match code {
             KeyCode::Char('q') => Action::Quit,
+            KeyCode::Char('P') if self.screen != Screen::Projects => {
+                self.screen = Screen::Projects;
+                self.focus = Focus::List;
+                Action::ShowProjects
+            }
+            KeyCode::Char('P') if self.screen == Screen::Projects => {
+                self.screen = Screen::Sessions;
+                self.focus = Focus::List;
+                Action::BackToSessions
+            }
             KeyCode::Char('/') => {
                 self.screen = Screen::Search;
                 self.focus = Focus::Input;
@@ -175,6 +189,11 @@ impl Navigation {
                 self.focus = Focus::List;
                 Action::BackToSessions
             }
+            KeyCode::Esc if self.screen == Screen::Projects && self.focus == Focus::List => {
+                self.screen = Screen::Sessions;
+                self.focus = Focus::List;
+                Action::BackToSessions
+            }
             KeyCode::Esc if self.focus == Focus::Detail => {
                 self.focus = Focus::List;
                 Action::None
@@ -190,6 +209,9 @@ impl Navigation {
                     (Screen::Search, Focus::Input) => Focus::List,
                     (Screen::Search, Focus::List) => Focus::Detail,
                     (Screen::Search, Focus::Detail) => Focus::Input,
+                    (Screen::Projects, Focus::List) => Focus::Detail,
+                    (Screen::Projects, Focus::Detail) => Focus::List,
+                    (Screen::Projects, Focus::Input) => Focus::List,
                 };
                 Action::None
             }
@@ -208,19 +230,24 @@ impl Navigation {
                     self.focus = Focus::Detail;
                     Action::None
                 }
+                (Screen::Projects, Focus::List) | (Screen::Projects, Focus::Detail) => {
+                    Action::SelectProject
+                }
                 _ => Action::None,
             },
             KeyCode::Up => match (self.screen, self.focus) {
                 (Screen::Sessions, Focus::List)
                 | (Screen::Records, Focus::List)
-                | (Screen::Search, Focus::List) => Action::MoveSelection(-1),
+                | (Screen::Search, Focus::List)
+                | (Screen::Projects, Focus::List) => Action::MoveSelection(-1),
                 (_, Focus::Detail) => Action::ScrollDetail(-1),
                 _ => Action::None,
             },
             KeyCode::Down => match (self.screen, self.focus) {
                 (Screen::Sessions, Focus::List)
                 | (Screen::Records, Focus::List)
-                | (Screen::Search, Focus::List) => Action::MoveSelection(1),
+                | (Screen::Search, Focus::List)
+                | (Screen::Projects, Focus::List) => Action::MoveSelection(1),
                 (_, Focus::Detail) => Action::ScrollDetail(1),
                 _ => Action::None,
             },
@@ -237,6 +264,8 @@ impl Navigation {
                 (Screen::Records, Focus::Detail) => Action::ScrollDetail(-10),
                 (Screen::Search, Focus::Detail) => Action::ScrollDetail(-10),
                 (Screen::Search, Focus::List) => Action::MoveSelection(-10),
+                (Screen::Projects, Focus::List) => Action::MoveSelection(-10),
+                (Screen::Projects, Focus::Detail) => Action::ScrollDetail(-10),
                 _ => Action::None,
             },
             KeyCode::PageDown => match (self.screen, self.focus) {
@@ -246,6 +275,8 @@ impl Navigation {
                 (Screen::Records, Focus::Detail) => Action::ScrollDetail(10),
                 (Screen::Search, Focus::Detail) => Action::ScrollDetail(10),
                 (Screen::Search, Focus::List) => Action::MoveSelection(10),
+                (Screen::Projects, Focus::List) => Action::MoveSelection(10),
+                (Screen::Projects, Focus::Detail) => Action::ScrollDetail(10),
                 _ => Action::None,
             },
             KeyCode::Char('x')
@@ -260,7 +291,9 @@ impl Navigation {
                 Action::None
             }
             KeyCode::Char('r')
-                if (self.screen == Screen::Sessions || self.screen == Screen::Records)
+                if (self.screen == Screen::Sessions
+                    || self.screen == Screen::Records
+                    || self.screen == Screen::Projects)
                     && self.focus == Focus::List =>
             {
                 Action::Refresh
@@ -290,6 +323,7 @@ enum Pending {
     Sessions,
     Transcript,
     Records,
+    Projects,
     RecordDetail,
     Search,
 }
@@ -347,6 +381,7 @@ enum WorkerPayload {
         sessions: Result<Vec<SessionSummary>, String>,
         status: Result<StoreStatus, String>,
         model: noesora_engine::ModelStatus,
+        projects: Result<Vec<ProjectSummary>, String>,
     },
     Sessions {
         offset: usize,
@@ -358,6 +393,9 @@ enum WorkerPayload {
     },
     Records {
         result: Result<Vec<RecordSummary>, String>,
+    },
+    Projects {
+        result: Result<Vec<ProjectSummary>, String>,
     },
     RecordDetail {
         id: String,
@@ -515,6 +553,10 @@ struct App {
     record_body: Option<String>,
     record_detail_error: Option<String>,
     record_scroll: usize,
+    projects: Option<Vec<ProjectSummary>>,
+    selected_project: usize,
+    project_error: Option<String>,
+    project_scroll: usize,
     select_after_page: usize,
     transcript: Option<TranscriptPage>,
     transcript_request: Option<String>,
@@ -556,6 +598,10 @@ impl App {
             record_body: None,
             record_detail_error: None,
             record_scroll: 0,
+            projects: None,
+            selected_project: 0,
+            project_error: None,
+            project_scroll: 0,
             select_after_page: 0,
             transcript: None,
             transcript_request: None,
@@ -594,10 +640,12 @@ impl App {
                 .map_err(|err| err.to_string());
             let status = store.status().map_err(|err| err.to_string());
             let model = embedding::model_status(&store.model_dir());
+            let projects = list_projects(&store);
             WorkerPayload::Startup {
                 sessions,
                 status,
                 model,
+                projects,
             }
         });
     }
@@ -655,6 +703,14 @@ impl App {
                 search_with_text_fallback(&store, &query, mode, &filters)
                     .map_err(|err| err.to_string()),
             )
+        });
+    }
+
+    fn request_projects(&mut self) {
+        self.pending = Pending::Projects;
+        self.project_error = None;
+        self.launch(|store| WorkerPayload::Projects {
+            result: list_projects(&store),
         });
     }
 
@@ -739,6 +795,7 @@ impl App {
             }
             Pending::Search => self.search_error = Some(message),
             Pending::Records => self.record_error = Some(message),
+            Pending::Projects => self.project_error = Some(message),
             Pending::RecordDetail => {
                 self.record_request = None;
                 self.record_detail_error = Some(message);
@@ -758,9 +815,11 @@ impl App {
                     sessions,
                     status,
                     model,
+                    projects,
                 } => {
                     self.startup.settle();
                     self.apply_readiness(status, model);
+                    self.apply_projects(projects);
                     self.apply_sessions(sessions, 0, 0);
                 }
                 WorkerPayload::Sessions { offset, sessions } => {
@@ -799,6 +858,9 @@ impl App {
                 }
                 WorkerPayload::Records { result } => {
                     self.apply_records(result);
+                }
+                WorkerPayload::Projects { result } => {
+                    self.apply_projects(result);
                 }
                 WorkerPayload::RecordDetail { id, result } => {
                     if self.record_request.as_deref() != Some(id.as_str())
@@ -926,6 +988,22 @@ impl App {
         }
     }
 
+    fn apply_projects(&mut self, projects: Result<Vec<ProjectSummary>, String>) {
+        match projects {
+            Ok(projects) => {
+                let selected = self.selected_project.min(projects.len().saturating_sub(1));
+                self.projects = Some(projects);
+                self.selected_project = selected;
+                self.project_error = None;
+            }
+            Err(err) => {
+                self.projects = None;
+                self.selected_project = 0;
+                self.project_error = Some(err);
+            }
+        }
+    }
+
     fn handle_key(&mut self, code: KeyCode) -> bool {
         let action = self.navigation.handle_key(code);
         match action {
@@ -942,6 +1020,10 @@ impl App {
                 self.invalidate();
                 self.request_records();
             }
+            Action::ShowProjects => {
+                self.invalidate();
+                self.request_projects();
+            }
             Action::QueryChanged => {
                 self.invalidate();
                 self.search_results = None;
@@ -950,6 +1032,22 @@ impl App {
             }
             Action::RunSearch => self.request_search(),
             Action::ApplyRecordFilter => self.request_records(),
+            Action::SelectProject => {
+                let selected = self.selected_project;
+                let name = self
+                    .projects
+                    .as_ref()
+                    .and_then(|projects| projects.get(selected))
+                    .map(|project| project.project.clone());
+                if let Some(name) = name {
+                    self.navigation.records_project = name;
+                    self.navigation.records_project_draft = None;
+                    self.navigation.screen = Screen::Records;
+                    self.navigation.focus = Focus::List;
+                    self.invalidate();
+                    self.request_records();
+                }
+            }
             Action::BackToSessions => {
                 self.invalidate();
                 self.search_results = None;
@@ -996,7 +1094,9 @@ impl App {
                 }
             }
             Action::Refresh => {
-                if self.navigation.screen == Screen::Records {
+                if self.navigation.screen == Screen::Projects {
+                    self.request_projects();
+                } else if self.navigation.screen == Screen::Records {
                     self.request_records();
                 } else {
                     self.request_startup();
@@ -1068,6 +1168,22 @@ impl App {
                 self.record_detail_error = None;
                 self.record_scroll = 0;
             }
+        } else if self.navigation.screen == Screen::Projects {
+            if matches!(self.pending, Pending::Projects) {
+                return;
+            }
+            let Some(projects) = self.projects.as_ref() else {
+                return;
+            };
+            if projects.is_empty() {
+                return;
+            }
+            let next = self.selected_project as isize + delta;
+            let clamped = next.clamp(0, projects.len() as isize - 1) as usize;
+            if clamped != self.selected_project {
+                self.selected_project = clamped;
+                self.project_scroll = 0;
+            }
         } else if let Some(response) = &self.search_results {
             if !response.hits.is_empty() {
                 self.selected_hit = (self.selected_hit as isize + delta)
@@ -1127,6 +1243,13 @@ impl App {
                 self.record_scroll.saturating_sub(amount)
             } else {
                 self.record_scroll.saturating_add(amount)
+            };
+        } else if self.navigation.screen == Screen::Projects {
+            let amount = delta.unsigned_abs();
+            self.project_scroll = if delta < 0 {
+                self.project_scroll.saturating_sub(amount)
+            } else {
+                self.project_scroll.saturating_add(amount)
             };
         } else {
             let amount = delta.unsigned_abs();
@@ -1261,6 +1384,10 @@ fn draw(frame: &mut Frame, app: &App) {
                 draw_record_list(frame, app, panes[0]);
                 draw_record_detail(frame, app, panes[1]);
             }
+            Screen::Projects => {
+                draw_project_list(frame, app, panes[0]);
+                draw_project_detail(frame, app, panes[1]);
+            }
         }
     }
 }
@@ -1277,7 +1404,10 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
         .map(|status| status.sessions.to_string())
         .unwrap_or_else(|| "…".to_owned());
     let metadata = format!("All projects · {sessions} sessions · {root}");
-    let readiness = readiness_text(&app.readiness);
+    let mut readiness = readiness_text(&app.readiness);
+    if app.projects.as_ref().is_some_and(Vec::is_empty) {
+        readiness.push_str(" · no projects yet — run `noesora setup` in your project");
+    }
     let title_style = Style::default()
         .fg(Color::Cyan)
         .add_modifier(Modifier::BOLD);
@@ -1425,6 +1555,9 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         (Screen::Search, Focus::Detail) => "focus: evidence",
         (Screen::Records, Focus::List) => "focus: records",
         (Screen::Records, Focus::Detail) => "focus: record",
+        (Screen::Projects, Focus::List) => "focus: projects",
+        (Screen::Projects, Focus::Detail) => "focus: project",
+        (Screen::Projects, Focus::Input) => "focus: projects",
     };
     let busy = match app.pending {
         Pending::None => "",
@@ -1434,17 +1567,18 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
         Pending::Search => " · searching locally",
         Pending::Records => " · loading records",
         Pending::RecordDetail => " · loading record",
+        Pending::Projects => " · loading projects",
     };
     let hint = match app.navigation.screen {
         Screen::Sessions if app.navigation.focus == Focus::Detail => {
             "Tab list/transcript · ↑/↓ scroll · ←/→ message · x expand tool · PgUp/PgDn transcript page · Esc back · q quit"
         }
-        Screen::Sessions => "↑/↓ select · Enter open · Tab focus · / search · PgUp/PgDn sessions · r refresh · R records · q quit",
+        Screen::Sessions => "↑/↓ select · Enter open · Tab focus · / search · PgUp/PgDn sessions · r refresh · R records · P projects · q quit",
         Screen::Search if app.navigation.focus == Focus::Input => {
             "Type query (q is text) · Enter search · Tab results (m mode) · Esc back"
         }
         Screen::Search if app.navigation.focus == Focus::List => {
-            "↑/↓ select · Enter evidence · Tab focus · / edit query · m text/semantic · R records · Esc back"
+            "↑/↓ select · Enter evidence · Tab focus · / edit query · m text/semantic · R records · P projects · Esc back"
         }
         Screen::Search => "↑/↓ scroll evidence · Tab query/results/evidence · / edit query · Esc back",
         Screen::Records if app.navigation.focus == Focus::Input => {
@@ -1454,7 +1588,13 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
             "↑/↓ scroll · Tab list · Esc back · q quit"
         }
         Screen::Records => {
-            "↑/↓ select · Enter open · Tab focus · f filter project · R sessions · / search · r refresh · q quit"
+            "↑/↓ select · Enter open · Tab focus · f filter project · R sessions · / search · P projects · r refresh · q quit"
+        }
+        Screen::Projects if app.navigation.focus == Focus::Detail => {
+            "↑/↓ scroll · Tab list · Enter filter records · P sessions · Esc back · q quit"
+        }
+        Screen::Projects => {
+            "↑/↓ select · Enter filter records · Tab detail · P sessions · r refresh · q quit"
         }
     };
     let text = format!(
@@ -1486,6 +1626,8 @@ fn draw_narrow(frame: &mut Frame, app: &App, area: Rect) {
         }
         (Screen::Records, Focus::List) => draw_record_list(frame, app, area),
         (Screen::Records, Focus::Detail) => draw_record_detail(frame, app, area),
+        (Screen::Projects, Focus::List) => draw_project_list(frame, app, area),
+        (Screen::Projects, Focus::Detail) => draw_project_detail(frame, app, area),
         (Screen::Records, Focus::Input) => {
             let block = focused_block("Project filter", true);
             frame.render_widget(
@@ -1717,6 +1859,113 @@ fn draw_record_detail(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(clean(&content))
             .scroll((app.record_scroll.min(u16::MAX as usize) as u16, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn project_item(project: &ProjectSummary) -> ListItem<'static> {
+    let updated = project
+        .last_activity
+        .as_deref()
+        .map(clean)
+        .unwrap_or_else(|| "-".to_owned());
+    ListItem::new(Text::from(vec![
+        Line::styled(
+            clean(&project.project),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from(format!(
+            "{} records · {} sessions · {} · {}",
+            project.records,
+            project.sessions,
+            if project.has_root {
+                "root record present"
+            } else {
+                "no root record"
+            },
+            updated
+        )),
+    ]))
+}
+
+fn draw_project_list(frame: &mut Frame, app: &App, area: Rect) {
+    let count = app.projects.as_ref().map_or(0, Vec::len);
+    let title = format!("Projects · {count}");
+    let block = focused_block(&title, app.navigation.focus == Focus::List);
+    if let Some(err) = &app.project_error {
+        frame.render_widget(
+            Paragraph::new(clean(err))
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let Some(projects) = app.projects.as_ref() else {
+        frame.render_widget(Paragraph::new("Loading projects…").block(block), area);
+        return;
+    };
+    if projects.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Run noesora setup in your project to add it.")
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let items = projects.iter().map(project_item).collect::<Vec<_>>();
+    let list = List::new(items).block(block).highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut state = ListState::default();
+    state.select(Some(app.selected_project.min(projects.len() - 1)));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_project_detail(frame: &mut Frame, app: &App, area: Rect) {
+    let block = focused_block("Project detail", app.navigation.focus == Focus::Detail);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let Some(project) = app
+        .projects
+        .as_ref()
+        .and_then(|projects| projects.get(app.selected_project))
+    else {
+        let message = app
+            .project_error
+            .as_ref()
+            .map(|err| clean(err))
+            .unwrap_or_else(|| "Select a project in the list to inspect its memory.".to_owned());
+        frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: false }), inner);
+        return;
+    };
+    let root_status = if project.has_root {
+        format!("present (Project {})", clean(&project.project))
+    } else {
+        "missing — run `noesora setup` in this project".to_owned()
+    };
+    let active = if app.navigation.records_project.trim() == project.project {
+        format!("Active record filter: {}", clean(&project.project))
+    } else {
+        "Record filter: not selected (press Enter to filter Records by this project)".to_owned()
+    };
+    let content = format!(
+        "{} · {} records · {} sessions\nRoot record: {root_status}\nLast activity: {}\n\n{active}",
+        clean(&project.project),
+        project.records,
+        project.sessions,
+        clean(project.last_activity.as_deref().unwrap_or("-")),
+    );
+    frame.render_widget(
+        Paragraph::new(clean(&content))
+            .scroll((app.project_scroll.min(u16::MAX as usize) as u16, 0))
             .wrap(Wrap { trim: false }),
         inner,
     );
@@ -2823,6 +3072,10 @@ mod tests {
             record_body: None,
             record_detail_error: None,
             record_scroll: 0,
+            projects: None,
+            selected_project: 0,
+            project_error: None,
+            project_scroll: 0,
             select_after_page: 0,
             transcript: Some(page),
             transcript_request: None,
@@ -3681,5 +3934,115 @@ mod tests {
         assert!(app.handle_key(KeyCode::Esc));
         assert!(app.search_results.is_none());
         assert!(app.search_hint.is_none());
+    }
+
+    fn test_project(
+        name: &str,
+        records: usize,
+        sessions: usize,
+        has_root: bool,
+        last_activity: Option<&str>,
+    ) -> ProjectSummary {
+        ProjectSummary {
+            project: name.to_owned(),
+            records,
+            sessions,
+            has_root,
+            last_activity: last_activity.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn projects_view_renders_list_empty_state_and_setup_guidance() {
+        let home = TestHome::new();
+        let mut app = test_app(home.store(), test_page(0, 0, Vec::new()));
+        app.navigation.screen = Screen::Projects;
+        app.projects = Some(vec![
+            test_project("harbor", 3, 2, true, Some("2026-12-01")),
+            test_project("atlas", 1, 0, false, None),
+        ]);
+
+        let visible = rendered_tui(&app, 200, 30);
+        assert!(visible.contains("Projects · 2"), "{visible}");
+        assert!(visible.contains("harbor"), "{visible}");
+        assert!(visible.contains("atlas"), "{visible}");
+        assert!(visible.contains("3 records · 2 sessions"), "{visible}");
+        assert!(visible.contains("1 records · 0 sessions"), "{visible}");
+        assert!(visible.contains("root record present"), "{visible}");
+        assert!(visible.contains("no root record"), "{visible}");
+        assert!(visible.contains("Project detail"), "{visible}");
+
+        app.projects = Some(Vec::new());
+        app.readiness = Readiness::Ready {
+            chunks: 0,
+            embedded: 0,
+        };
+        let empty = rendered_tui(&app, 120, 26);
+        assert!(
+            empty.contains("Run noesora setup in your project to add it."),
+            "{empty}"
+        );
+        assert!(
+            empty.contains("no projects yet — run `noesora setup` in your project"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn selecting_project_filters_records_view() {
+        let home = TestHome::new();
+        let mut app = test_app(home.store(), test_page(0, 0, Vec::new()));
+        let projects = vec![
+            test_project("atlas", 1, 0, false, None),
+            test_project("harbor", 3, 2, true, Some("2026-12-01")),
+        ];
+
+        assert!(app.handle_key(KeyCode::Char('P')));
+        assert_eq!(app.navigation.screen, Screen::Projects);
+        let message = app
+            .receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("projects worker responds");
+        app.sender.send(message).expect("queue projects result");
+        app.poll_workers();
+        assert!(matches!(app.pending, Pending::None));
+
+        app.projects = Some(projects);
+        app.selected_project = 1;
+        assert!(app.handle_key(KeyCode::Enter));
+        assert_eq!(app.navigation.screen, Screen::Records);
+        assert_eq!(app.navigation.records_project, "harbor");
+
+        let message = app
+            .receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("records worker responds");
+        app.sender.send(message).expect("queue records result");
+        app.poll_workers();
+
+        let visible = rendered_tui(&app, 120, 26);
+        assert!(visible.contains("Records · project harbor"), "{visible}");
+        assert!(visible.contains("harbor"), "{visible}");
+        assert!(visible.contains("Project filter:"), "{visible}");
+    }
+
+    #[test]
+    fn projects_key_toggles_projects_and_sessions() {
+        let mut navigation = Navigation::default();
+        assert_eq!(
+            navigation.handle_key(KeyCode::Char('P')),
+            Action::ShowProjects
+        );
+        assert_eq!(navigation.screen, Screen::Projects);
+        assert_eq!(navigation.focus, Focus::List);
+        navigation.handle_key(KeyCode::Tab);
+        assert_eq!(navigation.focus, Focus::Detail);
+        navigation.handle_key(KeyCode::Tab);
+        assert_eq!(navigation.focus, Focus::List);
+        assert_eq!(
+            navigation.handle_key(KeyCode::Char('P')),
+            Action::BackToSessions
+        );
+        assert_eq!(navigation.screen, Screen::Sessions);
     }
 }

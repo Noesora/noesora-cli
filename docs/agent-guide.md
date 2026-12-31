@@ -37,10 +37,16 @@ noesora --version
 noesora init              # creates ~/.noesora/store, discovers tool roots, enables local autosync
 noesora init --no-autosync  # skip the background LaunchAgent
 noesora setup             # attach this project to memory and write AGENTS.md guidance
+noesora projects          # list known projects with record/session counts and root-record status
 noesora status
 ```
 
 `noesora setup` detects Claude Code, Codex, OpenCode, OMP, and Cursor from home config directories and PATH, creates or updates the `Project <name>` note, and maintains the managed `<!-- noesora:start -->` block in AGENTS.md. It does not edit MCP config files.
+
+The onboarding sequence is `noesora init` -> `noesora setup` -> configure
+`noesora mcp` in your coding tool -> optional `noesora cloud connect`.
+`noesora projects` lists known projects with record/session counts and
+root-record status.
 
 Set `NOESORA_HOME` to relocate the store (`$NOESORA_HOME/store`). The working
 directory never selects a vault or database. Every command accepts the global
@@ -292,6 +298,8 @@ noesora [--json] <command>
 noesora --version
 noesora init [--no-autosync]
 noesora status
+noesora setup [--project <P>]
+noesora projects [--json]
 noesora note --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...
 noesora remember --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...
 noesora handoff --title <T> [--goal <S>] [--outcome <S>] [--file <PATH>]... [--dead-end <S>]... [--next <S>]... [--status done|open|blocked] [--project <P>]

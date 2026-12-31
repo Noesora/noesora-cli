@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -298,4 +298,213 @@ fn setup_is_listed_in_help() {
     let setup_help_text = String::from_utf8(setup_help.stdout).expect("UTF-8 setup help");
     assert!(setup_help_text.contains("--project"), "{setup_help_text}");
     assert!(setup_help_text.contains("AGENTS.md"), "{setup_help_text}");
+}
+
+fn write_omp_session(path: &Path, id: &str, cwd: &str) {
+    let timestamp = "2026-10-21T08:00:00.000Z";
+    let events = [
+        json!({
+            "type": "session",
+            "version": 3,
+            "id": id,
+            "timestamp": timestamp,
+            "cwd": cwd
+        }),
+        json!({
+            "type": "message",
+            "id": "user-1",
+            "timestamp": timestamp,
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "Where should access secrets live?"}]
+            }
+        }),
+        json!({
+            "type": "message",
+            "id": "assistant-1",
+            "timestamp": timestamp,
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Use the operating system credential store."}]
+            }
+        }),
+    ];
+    let bytes = events
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(path, bytes).expect("write OMP session fixture");
+}
+
+#[test]
+fn setup_prints_staged_sequence_with_next_steps() {
+    let fixture = Fixture::new();
+    let store_home = fixture.dir("noesora-home");
+    let user_home = fixture.dir("user-home");
+    let bin = fixture.dir("bin");
+    let project = fixture.dir("harbor");
+    fs::create_dir_all(user_home.join(".claude")).expect("claude config dir");
+    write_fake_binary(&bin, "codex");
+
+    let out = output(
+        &mut setup_command(&store_home, &user_home, &project, &bin).args(["setup"]),
+        "staged setup",
+    );
+    assert_success(&out, "staged setup");
+    let stdout = String::from_utf8(out.stdout).expect("UTF-8 setup output");
+    for line in [
+        "[1/5] Coding tools: Claude Code, Codex",
+        "[2/5] Store: ready at ",
+        "[3/5] Project record: harbor (revision 1, created)",
+        "[4/5] AGENTS.md: ",
+        "[5/5] Next steps:",
+        "Start or reload your coding agent session",
+        "noesora mcp",
+        "noesora cloud connect",
+        "Project: harbor",
+        "Hint:",
+    ] {
+        assert!(stdout.contains(line), "missing {line:?} in:\n{stdout}");
+    }
+
+    let repeat = output(
+        &mut setup_command(&store_home, &user_home, &project, &bin).args(["setup"]),
+        "repeat staged setup",
+    );
+    assert_success(&repeat, "repeat staged setup");
+    let repeat_stdout = String::from_utf8(repeat.stdout).expect("UTF-8 repeat output");
+    assert!(
+        repeat_stdout.contains("[3/5] Project record: harbor (revision 1, unchanged)"),
+        "{repeat_stdout}"
+    );
+    assert!(
+        repeat_stdout.contains("[4/5] AGENTS.md: "),
+        "{repeat_stdout}"
+    );
+}
+
+#[test]
+fn projects_command_handles_empty_and_populated_stores() {
+    let fixture = Fixture::new();
+    let store_home = fixture.dir("noesora-home");
+    let user_home = fixture.dir("user-home");
+    let empty_bin = fixture.dir("empty-bin");
+    let cwd = fixture.dir("workspace");
+
+    let empty_text = output(
+        &mut setup_command(&store_home, &user_home, &cwd, &empty_bin).args(["projects"]),
+        "projects empty text",
+    );
+    assert_success(&empty_text, "projects empty text");
+    let empty_text = String::from_utf8(empty_text.stdout).expect("UTF-8 projects output");
+    assert!(empty_text.contains("No projects yet"), "{empty_text}");
+    assert!(empty_text.contains("noesora setup"), "{empty_text}");
+
+    let (empty_json_run, empty_json) = json_output(
+        &mut setup_command(&store_home, &user_home, &cwd, &empty_bin).args(["--json", "projects"]),
+        "projects empty json",
+    );
+    assert_success(&empty_json_run, "projects empty json");
+    assert_eq!(empty_json["ok"], true);
+    assert_eq!(empty_json["command"], "projects");
+    assert_eq!(empty_json["projects"].as_array().unwrap().len(), 0);
+
+    let harbor = fixture.dir("workspace/harbor");
+    let (setup_run, _) = json_output(
+        &mut setup_command(&store_home, &user_home, &harbor, &empty_bin).args([
+            "--json",
+            "setup",
+            "--project",
+            "harbor",
+        ]),
+        "setup harbor",
+    );
+    assert_success(&setup_run, "setup harbor");
+
+    let note = output(
+        &mut setup_command(&store_home, &user_home, &cwd, &empty_bin).args([
+            "note",
+            "--title",
+            "Loose note",
+            "--project",
+            "ghosts",
+            "A note without a project root record.",
+        ]),
+        "note ghosts",
+    );
+    assert_success(&note, "note ghosts");
+
+    let session_file = fixture.dir("fixtures").join("session.jsonl");
+    write_omp_session(&session_file, "session-omp-projects", "/projects/harbor");
+    let import = output(
+        &mut setup_command(&store_home, &user_home, &cwd, &empty_bin)
+            .args(["session", "import", "--client", "omp"])
+            .arg(&session_file),
+        "session import",
+    );
+    assert_success(&import, "session import");
+
+    let (projects_run, payload) = json_output(
+        &mut setup_command(&store_home, &user_home, &cwd, &empty_bin).args(["projects", "--json"]),
+        "projects populated json",
+    );
+    assert_success(&projects_run, "projects populated json");
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["command"], "projects");
+    let projects = payload["projects"].as_array().expect("projects array");
+    assert_eq!(projects.len(), 3, "{payload}");
+
+    let find = |name: &str| {
+        projects
+            .iter()
+            .find(|project| project["project"] == name)
+            .unwrap_or_else(|| panic!("missing project {name}: {payload}"))
+    };
+
+    let harbor = find("harbor");
+    assert_eq!(harbor["records"], 1);
+    assert_eq!(harbor["sessions"], 0);
+    assert_eq!(harbor["has_root"], true);
+    assert!(
+        harbor["last_activity"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "{harbor}"
+    );
+
+    let ghosts = find("ghosts");
+    assert_eq!(ghosts["records"], 1);
+    assert_eq!(ghosts["sessions"], 0);
+    assert_eq!(ghosts["has_root"], false);
+
+    let sessions_only = find("/projects/harbor");
+    assert_eq!(sessions_only["records"], 0);
+    assert_eq!(sessions_only["sessions"], 1);
+    assert_eq!(sessions_only["has_root"], false);
+    assert!(
+        sessions_only["last_activity"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()),
+        "{sessions_only}"
+    );
+
+    let text = output(
+        &mut setup_command(&store_home, &user_home, &cwd, &empty_bin).args(["projects"]),
+        "projects populated text",
+    );
+    assert_success(&text, "projects populated text");
+    let text = String::from_utf8(text.stdout).expect("UTF-8 projects text");
+    assert!(
+        text.contains("harbor · 1 records · 0 sessions · root record present"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ghosts · 1 records · 0 sessions · no root record"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/projects/harbor · 0 records · 1 sessions · no root record"),
+        "{text}"
+    );
 }

@@ -167,6 +167,8 @@ enum Command {
         #[command(subcommand)]
         action: Option<RecordsCommand>,
     },
+    /// List projects with record and session counts.
+    Projects,
     /// Run one read-only, row-capped SQL query and print CSV.
     Query { sql: String },
     /// Serve shared engine tools over MCP stdio.
@@ -1008,6 +1010,13 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 Err(err) => fail(json_output, err),
             }
         }
+        Command::Projects => match crate::setup::list_projects(&store) {
+            Ok(projects) => {
+                let text = crate::setup::format_projects(&projects);
+                emit_command(json_output, "projects", json!({"projects": projects}), text)
+            }
+            Err(err) => fail(json_output, err),
+        },
         Command::Query { sql } => match store.query(&sql) {
             Ok(result) => {
                 let truncated = result.truncated;
