@@ -45,6 +45,8 @@ fn bin(home: &Path, cwd: &Path) -> Command {
     command
         .env("NOESORA_HOME", home)
         .env_remove("NOESORA_CLOUD_API_ORIGIN")
+        .env_remove("NOESORA_PROGRESS")
+        .env_remove("NOESORA_SPINNER")
         .env_remove("HOME")
         .env_remove("USERPROFILE")
         .current_dir(cwd);
@@ -135,6 +137,8 @@ fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     assert!(!text.contains("Optional Cloud"), "{text}");
     assert!(!text.contains("Optional personal"), "{text}");
     assert!(text.contains("noesora cloud connect"), "{text}");
+    assert!(text.contains("--progress"), "{text}");
+    assert!(text.contains("--verbose"), "{text}");
     assert!(text.contains("model install"), "{text}");
     assert!(
         text.contains("Everything stays local-only until you connect"),
@@ -164,6 +168,7 @@ fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     );
     assert!(connect_help.status.success());
     assert!(String::from_utf8_lossy(&connect_help.stdout).contains("--api-origin"));
+    assert!(String::from_utf8_lossy(&connect_help.stdout).contains("--progress"));
 }
 
 #[test]
@@ -532,6 +537,43 @@ fn invalid_cloud_origin_fails_as_json_without_network() {
     assert_eq!(value["ok"], false);
     assert_eq!(value["code"], "INVALID_CLOUD_ORIGIN");
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+}
+
+#[test]
+fn progress_always_keeps_json_stdout_clean_and_reports_connect_stage_without_urls() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    init(&home, &cwd);
+
+    let out = output(
+        &mut bin(&home, &cwd).args([
+            "--json",
+            "--progress",
+            "always",
+            "cloud",
+            "connect",
+            "--api-origin",
+            "http://example.invalid",
+        ]),
+        "cloud connect with progress always",
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).expect("stdout JSON");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["code"], "INVALID_CLOUD_ORIGIN");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("• auth:"),
+        "progress must not go to stdout: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("• auth:"), "missing auth stage: {stderr}");
+    assert!(
+        !stderr.contains("example.invalid"),
+        "progress leaked the origin URL: {stderr}"
+    );
 }
 
 #[test]

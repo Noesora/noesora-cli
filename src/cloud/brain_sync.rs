@@ -183,9 +183,15 @@ where
 
     let mut confirmed_nodes: BTreeMap<String, String> = BTreeMap::new();
     let mut confirmed_edges: BTreeSet<EdgeKey> = BTreeSet::new();
+    let node_chunks = node_batches(&nodes_to_send);
+    let node_batch_count = node_chunks.len();
+    let edge_batch_count = (edges_to_send.len() + MAX_EDGES - 1) / MAX_EDGES;
+    let total_batches = node_batch_count + edge_batch_count;
+    crate::progress::stage("brain", format!("syncing {total_batches} batch(es)"));
     let mut batch_number = 0usize;
-    for chunk in node_batches(&nodes_to_send) {
+    for chunk in node_chunks {
         batch_number += 1;
+        crate::progress::batch("brain", batch_number, total_batches);
         let body = BrainBatch {
             schema: BRAIN_SYNC_SCHEMA,
             nodes: chunk,
@@ -202,6 +208,7 @@ where
     }
     for chunk in edges_to_send.chunks(MAX_EDGES) {
         batch_number += 1;
+        crate::progress::batch("brain", batch_number, total_batches);
         let body = BrainBatch {
             schema: BRAIN_SYNC_SCHEMA,
             nodes: &[],
@@ -218,6 +225,16 @@ where
             }
         }
     }
+
+    crate::progress::finish(
+        "brain",
+        format!(
+            "{} nodes, {} edges, {} failed batch(es)",
+            summary.nodes_created + summary.nodes_updated + summary.nodes_unchanged,
+            summary.edges_created + summary.edges_updated + summary.edges_unchanged,
+            summary.failed_batches
+        ),
+    );
 
     let mut state = match ledger {
         Some(state) if !force_full && !reset => state,

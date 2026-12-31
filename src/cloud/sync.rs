@@ -22,6 +22,7 @@ use super::api::{CloudApi, PutOutcome};
 use super::auth::CloudAccountV1;
 use super::pacing::Pacer;
 use super::{auth, CloudError, CloudOutput};
+use crate::progress;
 
 const PAGE_SIZE: usize = 100;
 const MAX_TITLE_UTF16_UNITS: usize = 200;
@@ -121,28 +122,26 @@ enum SyncedRecord {
 
 pub(crate) fn sync(
     store: &Store,
-    json_output: bool,
+    _json_output: bool,
     force_full: bool,
 ) -> Result<CloudOutput, CloudError> {
     let Some(_guard) = super::sync_lock::acquire(store)? else {
         return Ok(skipped_sync_output());
     };
     let (account, token) = auth::authenticated_token(store)?;
-    sync_with_credentials(store, &account, &token, !json_output, force_full)
+    sync_with_credentials(store, &account, &token, force_full)
 }
 
 fn sync_with_credentials(
     store: &Store,
     account: &CloudAccountV1,
     token: &str,
-    show_progress: bool,
     force_full: bool,
 ) -> Result<CloudOutput, CloudError> {
     sync_with_credentials_and_brain(
         store,
         account,
         token,
-        show_progress,
         force_full,
         |store, api, token, account, force_full| {
             super::brain_sync::sync_brain(store, api, token, account, force_full)
@@ -154,7 +153,6 @@ fn sync_with_credentials_and_brain<B>(
     store: &Store,
     account: &CloudAccountV1,
     token: &str,
-    show_progress: bool,
     force_full: bool,
     run_brain: B,
 ) -> Result<CloudOutput, CloudError>
@@ -168,8 +166,7 @@ where
     ) -> Result<super::brain_sync::BrainSyncSummary, CloudError>,
 {
     let mut pacer = Pacer::new(super::pacing::configured_pause());
-    let mut summary =
-        sync_with_token_with(store, account, token, &mut pacer, show_progress, force_full)?;
+    let mut summary = sync_with_token_with(store, account, token, &mut pacer, force_full)?;
     let mut state_diagnostics = Vec::new();
     if let Some(error) = summary.state_error.clone() {
         state_diagnostics.push(error);
@@ -204,7 +201,7 @@ pub(crate) fn sync_with_token(
     token: &str,
 ) -> Result<SyncSummary, CloudError> {
     let mut pacer = Pacer::new(super::pacing::configured_pause());
-    sync_with_token_with(store, account, token, &mut pacer, true, false)
+    sync_with_token_with(store, account, token, &mut pacer, false)
 }
 
 /// Sync records to the Cloud KB, pacing between record PUT requests.
@@ -213,7 +210,6 @@ pub(crate) fn sync_with_token_with<S>(
     account: &CloudAccountV1,
     token: &str,
     pacer: &mut Pacer<S>,
-    show_progress: bool,
     force_full: bool,
 ) -> Result<SyncSummary, CloudError>
 where
@@ -250,9 +246,8 @@ where
         }
     }
     let total = records.len();
-    if show_progress {
-        eprintln!("cloud sync: syncing records... 0/{total}");
-    }
+    progress::stage("records", format!("syncing {total} record(s)"));
+    progress::batch("records", 0, total);
     for (index, record) in records.into_iter().enumerate() {
         let skipped = !force_full && ledger.get(&record.id) == Some(&record.hash);
         if skipped {
@@ -288,10 +283,15 @@ where
                 }
             }
         }
-        if show_progress {
-            eprintln!("cloud sync: syncing records... {}/{total}", index + 1);
-        }
+        progress::batch("records", index + 1, total);
     }
+    progress::finish(
+        "records",
+        format!(
+            "{} created, {} updated, {} unchanged, {} failed",
+            summary.created, summary.updated, summary.unchanged, summary.failed
+        ),
+    );
     if let Err(error) = write_sync_state(store, account, &summary, force_full) {
         summary.state_error = Some(state_write_diagnostic(&error));
     }
@@ -439,6 +439,7 @@ fn sync_record_refreshed(
             if refreshed.hash == record.hash {
                 return Err(error);
             }
+            progress::retry("records", "record changed mid-sync; refreshing once", None);
             sync_record(store, api, token, &refreshed, doc_id).map(|outcome| (outcome, refreshed))
         }
         result => result.map(|outcome| (outcome, record.clone())),
@@ -1476,7 +1477,6 @@ mod tests {
             "fixture-access-token",
             &mut pacer,
             false,
-            false,
         )
         .expect("incremental sync");
         assert_eq!(summary.created, 0);
@@ -1507,7 +1507,6 @@ mod tests {
             &account,
             "fixture-access-token",
             &mut pacer,
-            false,
             true,
         )
         .expect("full sync");
@@ -1856,8 +1855,29 @@ mod tests {
         let server = TestServer::start(vec![TestReply::status_json(201, json!({}))]);
         let api = CloudApi::new(&server.origin).expect("fixture API client");
         let doc_id = doc_id_for_record(&written.id);
+        let retry_buffer = crate::progress::test_support::configure(
+            crate::progress::ProgressMode::Always,
+            false,
+            false,
+            true,
+            false,
+        );
         let (outcome, synced) = sync_record_refreshed(&temp.store, &api, "token", &stale, &doc_id)
             .expect("refreshed row is synced on retry");
+        crate::progress::reset();
+        let retry_log = retry_buffer.text();
+        assert!(
+            retry_log.contains("! retry records:"),
+            "retry progress line missing: {retry_log}"
+        );
+        assert!(
+            retry_log.contains("refreshing"),
+            "retry progress message missing: {retry_log}"
+        );
+        assert!(
+            !retry_log.contains("token"),
+            "retry progress leaked the access token: {retry_log}"
+        );
         assert!(matches!(outcome, SyncedRecord::Created));
         assert_eq!(synced.id, written.id);
         assert_ne!(synced.hash, stale.hash);
@@ -2039,7 +2059,6 @@ mod tests {
             &account,
             "fixture-access-token",
             false,
-            false,
             |store, _api, _token, _account, _force_full| {
                 let state = load_sync_state(store).expect("state written before brain");
                 assert!(state.records.contains_key(&written.id));
@@ -2061,7 +2080,6 @@ mod tests {
             &account,
             "fixture-access-token",
             false,
-            false,
             |_store, _api, _token, _account, _force_full| {
                 Err(CloudError::new("BRAIN_FAILED", "brain failed"))
             },
@@ -2074,21 +2092,45 @@ mod tests {
         assert_eq!(sync_state_info(&temp.store).pending_records, Some(0));
     }
 
-    fn run_sync_child(show_progress: bool) {
+    fn run_sync_child() {
         let temp = TempStore::new();
         note(&temp.store, "Json sync note", "Json sync body", "note");
         let server = TestServer::start(vec![doc_response(), TestReply::json(json!({}))]);
         let account = test_account(&server.origin);
-        let output = sync_with_credentials(
-            &temp.store,
-            &account,
-            "fixture-access-token",
-            show_progress,
-            false,
-        )
-        .expect("sync succeeds");
+        let output = sync_with_credentials(&temp.store, &account, "fixture-access-token", false)
+            .expect("sync succeeds");
         assert_eq!(output.exit, ExitCode::SUCCESS, "{}", output.payload);
         assert_eq!(server.finish().len(), 2);
+    }
+
+    #[test]
+    fn cloud_sync_progress_reports_records_and_brain_batches_without_secrets() {
+        let temp = TempStore::new();
+        note(&temp.store, "Progress note", "Progress body", "note");
+        let server = TestServer::start(vec![doc_response(), TestReply::json(json!({}))]);
+        let account = test_account(&server.origin);
+        let progress_buffer = crate::progress::test_support::configure(
+            crate::progress::ProgressMode::Always,
+            true,
+            false,
+            true,
+            false,
+        );
+        let output = sync_with_credentials(&temp.store, &account, "fixture-access-token", false)
+            .expect("sync succeeds");
+        crate::progress::reset();
+        assert_eq!(output.exit, ExitCode::SUCCESS, "{}", output.payload);
+        let log = progress_buffer.text();
+        assert!(log.contains("• records:"), "records stage missing: {log}");
+        assert!(log.contains("1/1"), "records batch counter missing: {log}");
+        assert!(log.contains("✓ records:"), "records finish missing: {log}");
+        assert!(log.contains("• brain:"), "brain stage missing: {log}");
+        assert!(log.contains("✓ brain:"), "brain finish missing: {log}");
+        assert!(log.contains(" ["), "timing suffix missing: {log}");
+        assert!(
+            !log.contains("fixture-access-token"),
+            "progress leaked the access token: {log}"
+        );
     }
 
     #[test]
@@ -2096,11 +2138,22 @@ mod tests {
         let test_name = "cloud::sync::tests::json_sync_has_empty_stderr_on_success";
         match std::env::var("NOESORA_SYNC_STDERR_CHILD").as_deref() {
             Ok("quiet") => {
-                run_sync_child(false);
+                run_sync_child();
                 return;
             }
             Ok("progress") => {
-                run_sync_child(true);
+                crate::progress::configure_with_writer(
+                    crate::progress::ProgressConfig {
+                        mode: crate::progress::ProgressMode::Always,
+                        verbose: false,
+                        stderr_is_tty: false,
+                        spinner_allowed: true,
+                        quiet_by_default: false,
+                    },
+                    Box::new(std::io::stderr()),
+                );
+                run_sync_child();
+                crate::progress::reset();
                 return;
             }
             _ => {}
@@ -2131,8 +2184,13 @@ mod tests {
             String::from_utf8_lossy(&progress.stderr)
         );
         assert!(
-            String::from_utf8_lossy(&progress.stderr).contains("cloud sync: syncing records"),
+            String::from_utf8_lossy(&progress.stderr).contains("records"),
             "text sync progress missing: {}",
+            String::from_utf8_lossy(&progress.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&progress.stderr).contains("1/1"),
+            "text sync progress missing record counter: {}",
             String::from_utf8_lossy(&progress.stderr)
         );
     }

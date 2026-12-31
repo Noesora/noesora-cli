@@ -7,7 +7,25 @@ use noesora_engine::{Client, ContentScope, RecordInput, SearchFilters, SearchMod
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::progress::{self, ProgressMode};
 use crate::{config, mcp, memory_policy::MemoryPolicy};
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProgressArg {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<ProgressArg> for ProgressMode {
+    fn from(arg: ProgressArg) -> Self {
+        match arg {
+            ProgressArg::Auto => Self::Auto,
+            ProgressArg::Always => Self::Always,
+            ProgressArg::Never => Self::Never,
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -20,6 +38,12 @@ struct Cli {
     /// Machine-readable output.
     #[arg(long, global = true)]
     json: bool,
+    /// Show detailed progress and timing on stderr.
+    #[arg(long, global = true)]
+    verbose: bool,
+    /// Progress output on stderr: auto, always, or never (env NOESORA_PROGRESS).
+    #[arg(long, global = true, value_enum, value_name = "MODE")]
+    progress: Option<ProgressArg>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -397,6 +421,17 @@ pub fn run() -> ExitCode {
         Err(err) => return clap_error(err),
     };
     let json = cli.json;
+    let quiet_by_default = matches!(
+        &cli.command,
+        Some(Command::Autosync {
+            action: AutosyncCommand::Tick
+        })
+    );
+    let _progress_guard = progress::configure(
+        cli.progress.map(ProgressMode::from),
+        cli.verbose,
+        quiet_by_default,
+    );
     let Some(command) = cli.command else {
         let _ = Cli::command().print_help();
         return ExitCode::SUCCESS;
@@ -748,54 +783,69 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 Err(err) => fail(json_output, err),
             },
         },
-        Command::Sync => match store.sync() {
-            Ok(report) => {
-                let text = format_sync(&report);
-                let has_errors = !report.errors.is_empty();
-                let payload = if json_output {
-                    let imports = match serde_json::to_value(&report.imports) {
-                        Ok(imports) => imports,
-                        Err(err) => return fail(true, err),
-                    };
-                    let errors = match serde_json::to_value(&report.errors) {
-                        Ok(errors) => errors,
-                        Err(err) => return fail(true, err),
-                    };
-                    if has_errors {
-                        let error = format!(
-                            "{} configured source(s) failed to sync",
+        Command::Sync => {
+            progress::stage("sync", "importing enabled sources");
+            match store.sync() {
+                Ok(report) => {
+                    progress::finish(
+                        "sync",
+                        format!(
+                            "{} import(s), {} error(s)",
+                            report.imports.len(),
                             report.errors.len()
-                        );
-                        json!({
-                            "ok": false,
-                            "error": error,
-                            "imports": imports,
-                            "errors": errors,
-                        })
+                        ),
+                    );
+                    let text = format_sync(&report);
+                    let has_errors = !report.errors.is_empty();
+                    let payload = if json_output {
+                        let imports = match serde_json::to_value(&report.imports) {
+                            Ok(imports) => imports,
+                            Err(err) => return fail(true, err),
+                        };
+                        let errors = match serde_json::to_value(&report.errors) {
+                            Ok(errors) => errors,
+                            Err(err) => return fail(true, err),
+                        };
+                        if has_errors {
+                            let error = format!(
+                                "{} configured source(s) failed to sync",
+                                report.errors.len()
+                            );
+                            json!({
+                                "ok": false,
+                                "error": error,
+                                "imports": imports,
+                                "errors": errors,
+                            })
+                        } else {
+                            json!({"ok": true, "imports": imports, "errors": errors})
+                        }
                     } else {
-                        json!({"ok": true, "imports": imports, "errors": errors})
+                        Value::Null
+                    };
+                    emit(json_output, payload, text);
+                    if has_errors {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
                     }
-                } else {
-                    Value::Null
-                };
-                emit(json_output, payload, text);
-                if has_errors {
+                }
+                Err(err) if json_output => {
+                    progress::finish("sync", "failed");
+                    let error = err.to_string();
+                    emit(
+                        true,
+                        json!({"ok": false, "error": error, "imports": [], "errors": []}),
+                        String::new(),
+                    );
                     ExitCode::from(2)
-                } else {
-                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    progress::finish("sync", "failed");
+                    fail(false, err)
                 }
             }
-            Err(err) if json_output => {
-                let error = err.to_string();
-                emit(
-                    true,
-                    json!({"ok": false, "error": error, "imports": [], "errors": []}),
-                    String::new(),
-                );
-                ExitCode::from(2)
-            }
-            Err(err) => fail(false, err),
-        },
+        }
         Command::Model { action } => match action {
             ModelCommand::Install => {
                 match noesora_engine::embedding::install_model(&store.model_dir()) {
@@ -812,16 +862,26 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 emit_command(json_output, "model status", model, text)
             }
         },
-        Command::Index => match store.index_embeddings() {
-            Ok(report) => {
-                let text = format!(
-                    "Indexed {} passages; {} remain (model fingerprint {}).",
-                    report.indexed, report.remaining, report.fingerprint
-                );
-                emit_command(json_output, "index", report, text)
+        Command::Index => {
+            progress::stage("index", "building pending local embeddings");
+            match store.index_embeddings() {
+                Ok(report) => {
+                    progress::finish(
+                        "index",
+                        format!("{} indexed, {} remaining", report.indexed, report.remaining),
+                    );
+                    let text = format!(
+                        "Indexed {} passages; {} remain (model fingerprint {}).",
+                        report.indexed, report.remaining, report.fingerprint
+                    );
+                    emit_command(json_output, "index", report, text)
+                }
+                Err(err) => {
+                    progress::finish("index", "failed");
+                    fail(json_output, err)
+                }
             }
-            Err(err) => fail(json_output, err),
-        },
+        }
         Command::Rebuild => match store.rebuild() {
             Ok(status) => {
                 let text = format_store_status(&status);
