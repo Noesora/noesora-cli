@@ -10,7 +10,7 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2d4938.svg)](LICENSE)
 [![Status: beta](https://img.shields.io/badge/status-beta-625c4f.svg)](#install)
 
-[Install](#install) · [Quick start](#quick-start) · [Commands](#command-reference) · [MCP](#mcp) · [Cloud](#optional-cloud) · [Security](SECURITY.md)
+[Install](#install) · [Quick start](#quick-start) · [Commands](#command-reference) · [MCP](#mcp) · [Cloud](#cloud-sync-free-tier-100-mb) · [Security](SECURITY.md)
 
 </div>
 
@@ -18,7 +18,7 @@
 
 Noesora gives your terminal, your MCP clients, and your coding agents one shared memory. Notes, handoffs, and imported session history live in a single user-global store on your machine. Search returns source-cited matches with byte spans and SHA-256 digests, or an explicit refusal when there is no evidence. Nothing is generated. Every answer points back to a source.
 
-The CLI, the MCP server, and the terminal browser all read the same store. Your current working directory never selects a vault or a database. Cloud is optional: turn it on to keep the same memory connected across your laptop, the cloud, and your phone.
+The CLI, the MCP server, and the terminal browser all read the same store. Your current working directory never selects a vault or a database. Cloud sync is the default setup step on the free tier (100 MB), keeping the same memory connected across your laptop, the cloud, and your phone; local commands, search, and imports keep working offline.
 
 ## Install
 
@@ -28,7 +28,7 @@ Paste this into your coding agent:
 curl -fsSL https://noesora.xyz/setup.md
 ```
 
-The setup guide installs the CLI, the agent skill, and the MCP server, then offers to connect Noesora Cloud (free plan, 100 MB). You can sign in or create an account with Google, GitHub, or Apple.
+The setup guide installs the CLI, the agent skill, and the MCP server, then offers to connect Noesora Cloud (free tier, 100 MB) as the default setup step. You can sign in or create an account with Google, GitHub, or Apple.
 
 Prebuilt CLI binaries are in beta for macOS on Apple Silicon. On other platforms, use remote MCP. To build from source instead, see [Development](#development).
 
@@ -44,7 +44,7 @@ For per-tool MCP configuration snippets and the full command surface, see [`docs
 | **MCP for any agent** | A local stdio MCP server, with a read-only managed mode for scoped access. |
 | **Read-only SQL** | One `SELECT` or `WITH` statement, row-capped, for scriptable inspection. |
 | **Terminal browser** | Browse sessions and run live cited search without leaving the terminal. |
-| **Optional Cloud** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
+| **Cloud sync (free tier, 100 MB)** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
 
 ## Quick start
 
@@ -64,7 +64,7 @@ noesora tui
 
 Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name; pass `--no-agents` to skip reading or modifying AGENTS.md while still creating or updating the project record (`agents_md.status = "skipped"`). Run `noesora context [--project <P>]` at session start to open project memory: it reports the project root-record status and lists up to 10 recent project records plus up to 10 shared cross-project records under project `shared`.
 
-The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. Cloud is optional: ask the user before running `noesora cloud connect`, show the printed verification URI and user code, then run `noesora cloud autosync enable` to keep the same memory connected across devices.
+The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. After local setup, ask the user to connect Cloud sync on the free tier (100 MB): run `noesora cloud connect`, show the printed verification URI and user code so the user can approve the grant in a browser, then run `noesora cloud autosync enable` to keep the same memory connected across devices.
 
 In a source checkout, replace `noesora` with `cargo run --`.
 
@@ -76,7 +76,7 @@ Pass the global `--json` flag for machine-readable output. Success payloads incl
 your agents ──MCP──┐
 your terminal ─────┼──> one local store ──> cited search ──> source span + digest
 noesora tui ───────┘         │
-                             └──optional──> Cloud knowledge base (one-way sync)
+                             └──> Cloud knowledge base (one-way sync)
 ```
 
 Files are canonical. The search index is rebuildable. The engine does not call an LLM. Search retrieves and cites; it never invents an answer.
@@ -101,7 +101,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 | `noesora model status` / `model install` / `index` | Manage the local embedding model and pending vectors. |
 | `noesora mcp [--managed --project <P> \| --managed --all-projects]` | Serve the local MCP server. |
 | `noesora tui` | Open the terminal browser. |
-| `noesora cloud ...` / `noesora app ...` | Optional Cloud and Cloud app commands. |
+| `noesora cloud ...` / `noesora app ...` | Cloud sync and Cloud app commands. |
 
 ### Shared knowledge
 
@@ -167,11 +167,11 @@ noesora mcp --managed --all-projects
 
 Stdout carries MCP protocol frames only. Diagnostics go to stderr.
 
-## Optional Cloud
+## Cloud sync (free tier, 100 MB)
 
 Cloud signup at [app.noesora.xyz](https://app.noesora.xyz) is open, and no invite is needed.
 
-Everything is local-only until you connect. Local commands, local MCP, and session imports never leave your machine and make no network calls on their own; nothing is uploaded, including session history, until you run `noesora cloud connect` and then a Cloud command. Cloud is opt-in.
+Cloud sync is the default setup step on the free tier (100 MB). Nothing is uploaded, including session history, until you run `noesora cloud connect` and approve the grant in a browser; `noesora cloud connect` then runs the initial one-way sync. Local memory commands, local MCP, and session imports do not upload anything. `noesora model install` downloads the pinned embedding model from Hugging Face and sends no user data.
 
 ```bash
 noesora cloud connect      # OAuth device grant; tokens go to the OS keyring
@@ -181,13 +181,13 @@ noesora cloud sync --full  # force a full resend of every record, node, and edge
 noesora cloud logout
 ```
 
-`cloud sync` is idempotent. It sends local `note` and `handoff` records as Cloud KB documents, each carrying the record's local `project` tag, then sessions, messages, and passages as Brain nodes and structural edges. Local ledgers record what has already been sent, so repeat runs skip unchanged records, nodes, and edges. If another sync is already running, an overlapping sync skips its work and exits with status 0. `--full` forces a full resend. No local embedding vectors are uploaded. On macOS, optional autosync uses a per-user LaunchAgent that stores no credentials:
+`cloud sync` is idempotent. It sends local `note` and `handoff` records as Cloud KB documents, each carrying the record's local `project` tag, then sessions, messages, and passages as Brain nodes and structural edges. Local ledgers record what has already been sent, so repeat runs skip unchanged records, nodes, and edges. If another sync is already running, an overlapping sync skips its work and exits with status 0. `--full` forces a full resend. No local embedding vectors are uploaded. On macOS, Cloud autosync uses a per-user LaunchAgent that stores no credentials:
 
 ```bash
 noesora cloud autosync enable | status | disable
 ```
 
-`noesora cloud mcp` is a read-only stdio MCP server (`kb_search`, `kb_list_documents`, `kb_get_document`). `noesora app` controls the personal Cloud app (`open`, `status`, `list`, `get`, `search`, `create`, `billing`, `mcp`). OAuth access and refresh tokens stay in the OS keyring. They are never written to files, environment variables, or logs. Before running `noesora cloud connect`, ask the user; then show the printed verification URI and user code, and run `noesora cloud autosync enable`. Other agents can use the remote Cloud MCP endpoint `https://mcp.noesora.xyz/v1`, which serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) and the `connect`/`connect_status` device grant; local record writes stay on `noesora mcp`.
+`noesora cloud mcp` is a read-only stdio MCP server (`kb_search`, `kb_list_documents`, `kb_get_document`). `noesora app` controls the personal Cloud app (`open`, `status`, `list`, `get`, `search`, `create`, `billing`, `mcp`). OAuth access and refresh tokens stay in the OS keyring. They are never written to files, environment variables, or logs. Ask the user to connect, then run `noesora cloud connect`, show the printed verification URI and user code for browser approval, then run `noesora cloud autosync enable`. Other agents can use the remote Cloud MCP endpoint `https://mcp.noesora.xyz/v1`, which serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) and the `connect`/`connect_status` device grant; local record writes stay on `noesora mcp`.
 
 ## Terminal browser
 

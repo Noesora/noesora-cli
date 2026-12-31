@@ -1,7 +1,7 @@
-//! Optional personal Cloud KB commands and a read-only stdio MCP server.
+//! Personal Cloud KB commands and a read-only stdio MCP server.
 //!
-//! Only these commands use the network. Local CLI commands and the local MCP
-//! server keep their existing offline behavior.
+//! Cloud commands use the network. Local CLI commands and the local MCP server
+//! stay offline, except that `model install` downloads the local model.
 
 use std::io::{self, Write};
 use std::path::PathBuf;

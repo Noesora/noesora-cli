@@ -14,7 +14,7 @@ use crate::{config, mcp, memory_policy::MemoryPolicy};
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Optional Cloud: run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nOptional Cloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nOptional Cloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nOptional Cloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nOptional Team Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, app, brain, feedback, and team commands use the network. Local commands and local MCP stay offline."
+    after_help = "Cloud sync (free tier, 100 MB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, app, brain, feedback, and team commands and `model install` use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -204,7 +204,7 @@ enum Command {
     },
     /// Browse local memory in the terminal.
     Tui,
-    /// Optional personal Cloud KB: connect, status, sync, logout, or read-only MCP.
+    /// Cloud sync (free tier, 100 MB): connect, sync, status, logout, or read-only MCP.
     Cloud {
         #[command(subcommand)]
         action: crate::cloud::CloudCommand,

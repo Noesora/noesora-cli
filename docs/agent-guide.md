@@ -214,7 +214,7 @@ the upsert landed.
 
 ## Connecting Noesora Cloud
 
-Cloud is optional; local commands and local MCP stay offline without it.
+Cloud sync is the default setup path on the free tier (100 MB). Local commands and local MCP stay offline without it.
 
 In plain terms: connecting copies data off your machine. Nothing is sent to
 Noesora Cloud until you run `noesora cloud connect` (or an app-level connect)
@@ -238,7 +238,7 @@ stores access and refresh tokens in the OS keyring, and runs an initial
 one-way sync. Tokens are never written to files or environment variables.
 
 The link opens the Clerk verification page, where users can sign in or create
-an account with Google, GitHub, or Apple. Sign-up is available on the free plan
+an account with Google, GitHub, or Apple. Sign-up is available on the free tier
 (100 MB). If the page asks for the code manually, it must be entered without
 the hyphen; the complete link fills it in.
 
@@ -249,7 +249,7 @@ noesora cloud autosync status|enable|disable   # macOS LaunchAgent, cloud sync e
 noesora cloud logout
 ```
 
-Agent handoff for Cloud: ask the user before starting OAuth. Run `noesora cloud connect`, show the printed verification URI and user code, wait for the user to approve, then run `noesora cloud autosync enable`. Give `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint for other agents. That endpoint serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant; it does not write approved local records. Local record writes stay on `noesora mcp`.
+Agent handoff for Cloud: ask the user to connect Cloud sync (free tier, 100 MB), then run `noesora cloud connect`, show the printed verification URI and user code, and wait for the user to approve it in the browser, then run `noesora cloud autosync enable`. Give `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint for other agents. That endpoint serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant; it does not write approved local records. Local record writes stay on `noesora mcp`.
 
 ### Remote hosted MCP
 
@@ -281,7 +281,7 @@ The bridge serves Cloud memory/tooling (`kb_search`, `memory_search`,
 2. Show the user the verification link and code exactly as returned; the link
    opens the Clerk verification page, where users can sign in or create an
    account with Google, GitHub, or Apple (sign-up is available on the free
-   plan, 100 MB). If the page asks for the code manually, it must be entered
+   tier, 100 MB). If the page asks for the code manually, it must be entered
    without the hyphen. Never invent a code, and never claim authorization
    happened before `connect_status` reports `connected`.
 3. After the user authorizes, call `connect_status` (optionally
