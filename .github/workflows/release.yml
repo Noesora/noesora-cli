@@ -190,6 +190,7 @@ jobs:
           } > "$notes"
           gh release create "v$VERSION" \
             release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "v$VERSION" \
             --notes-file "$notes"
