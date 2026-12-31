@@ -71,6 +71,12 @@ In a source checkout, replace `noesora` with `cargo run --`.
 
 Pass the global `--json` flag for machine-readable output. Success payloads include `"ok": true`. Errors print `{"ok": false, "error": "..."}` to stdout and exit with code `2`. Text-mode errors go to stderr.
 
+### Progress output
+
+Long-running commands write progress to stderr only, so stdout stays clean for pipes and `--json` payloads. The default is `auto`: progress and spinners appear only when stderr is a terminal. In non-TTY runs and during `noesora cloud autosync`, progress is silent. `--verbose` and `--progress always` expose stage lines (`--verbose` adds elapsed timings); `--progress never` silences all progress output (errors still print). Control the same behavior with the `NOESORA_PROGRESS` environment variable (`auto`, `always`, or `never`), which the `--progress` flag overrides; set `NOESORA_SPINNER=0` to keep stage lines but disable spinner animation.
+
+Progress lines are redacted. They never include user codes, tokens, authorization headers, or URLs that carry a query string or userinfo.
+
 ## How it works
 
 ```
