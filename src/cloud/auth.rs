@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use super::api::{self, AuthMetadata, CloudApi};
 use super::local;
 use super::{CloudError, CloudOutput, API_ORIGIN_ENV, DEFAULT_API_ORIGIN};
+use crate::progress;
 
 const KEYRING_SERVICE: &str = "noesora-cli-cloud";
 pub(crate) const ACCOUNT_SCHEMA: &str = "noesora.cloud-account/v1";
@@ -215,8 +216,17 @@ where
     S: FnMut(Duration),
     N: FnMut() -> Instant,
 {
+    progress::stage("auth", "requesting device authorization");
     let session = begin_device_grant(store, origin, credentials)?;
+    progress::finish("auth", "device authorization ready");
     eprintln!("{}", crate::cli::clean_terminal(&session.instructions()));
+    progress::stage(
+        "device-wait",
+        format!(
+            "waiting for browser approval; polling every {}s",
+            session.device.interval
+        ),
+    );
     let token = poll_device_tokens(
         &session.oauth,
         &session.account.client_id,
@@ -224,19 +234,35 @@ where
         &mut sleep,
         &mut now,
     )?;
+    progress::finish("device-wait", "authorization approved");
     let account = session.account.clone();
     let api_origin = account.api_origin.clone();
     let stored = persist_connected(store, credentials, &account, token)?;
+    progress::stage("initial-sync", "starting initial one-way sync");
     let summary = match super::sync::sync_with_token(store, &account, &stored.access_token) {
-        Ok(summary) => summary,
+        Ok(summary) => {
+            progress::finish(
+                "initial-sync",
+                format!(
+                    "{} records: {} created, {} updated, {} unchanged, {} failed",
+                    summary.records,
+                    summary.created,
+                    summary.updated,
+                    summary.unchanged,
+                    summary.failed
+                ),
+            );
+            summary
+        }
         Err(error) => {
+            progress::finish("initial-sync", "failed");
             return Err(CloudError::new(
                 error.code,
                 format!(
                     "Cloud connected, but the initial sync could not start: {}",
                     error.message
                 ),
-            ))
+            ));
         }
     };
     let mut state_diagnostics = Vec::new();
@@ -402,6 +428,7 @@ where
             DeviceExchange::Pending => {}
             DeviceExchange::SlowDown => {
                 session.interval = session.interval.saturating_add(Duration::from_secs(5));
+                crate::progress::retry("device-wait", "slow_down", Some(session.interval));
             }
         }
         let current = now();
@@ -420,7 +447,15 @@ where
         if let Some(limit) = budget_deadline {
             wait = wait.min(limit.saturating_duration_since(current));
         }
-        sleep(wait.min(device_deadline.saturating_duration_since(current)));
+        let wait = wait.min(device_deadline.saturating_duration_since(current));
+        crate::progress::tick(
+            "device-wait",
+            format!(
+                "waiting for browser approval; next check in {}s",
+                wait.as_secs()
+            ),
+        );
+        sleep(wait);
     }
 }
 
@@ -1044,7 +1079,15 @@ where
         if current >= deadline {
             return Err(device_expired());
         }
-        sleep(interval.min(deadline.saturating_duration_since(current)));
+        let wait = interval.min(deadline.saturating_duration_since(current));
+        crate::progress::tick(
+            "device-wait",
+            format!(
+                "waiting for browser approval; next check in {}s",
+                wait.as_secs()
+            ),
+        );
+        sleep(wait);
         if now() >= deadline {
             return Err(device_expired());
         }
@@ -1053,6 +1096,7 @@ where
             DeviceExchange::Pending => {}
             DeviceExchange::SlowDown => {
                 interval = interval.saturating_add(Duration::from_secs(5));
+                crate::progress::retry("device-wait", "slow_down", Some(interval));
             }
         }
     }
@@ -1435,6 +1479,77 @@ mod tests {
             assert_eq!(form["device_code"], "private-device-code");
             assert_eq!(form["client_id"], "fixture-public-client");
         }
+    }
+
+    #[test]
+    fn connect_progress_reports_stages_and_slow_down_without_secrets() {
+        let temp = TempStore::new();
+        let server = TestServer::start_with(|origin| {
+            vec![
+                TestReply::json(auth_metadata(origin)),
+                TestReply::json(discovery_metadata(origin)),
+                TestReply::json(device_reply(origin, 5, 60)),
+                TestReply::status_json(400, json!({"error": "slow_down"})),
+                TestReply::json(token_reply()),
+            ]
+        });
+        let credentials = MemoryCredentialStore::default();
+        let elapsed = Cell::new(Duration::ZERO);
+        let started = Instant::now();
+        let mut sleep = |duration: Duration| {
+            elapsed.set(elapsed.get().saturating_add(duration));
+        };
+        let mut now = || started + elapsed.get();
+        let progress_buffer = crate::progress::test_support::configure(
+            crate::progress::ProgressMode::Always,
+            false,
+            false,
+            true,
+            false,
+        );
+        let output = connect_with(
+            &temp.store,
+            &server.origin,
+            &credentials,
+            &mut sleep,
+            &mut now,
+        )
+        .expect("connect with progress");
+        let log = progress_buffer.text();
+        crate::progress::reset();
+
+        assert_eq!(output.exit, ExitCode::SUCCESS);
+        assert_eq!(output.payload["ok"], true);
+        assert_eq!(output.payload["connected"], true);
+        for expected in [
+            "• auth:",
+            "device-wait",
+            "✓ device-wait",
+            "! retry device-wait: slow_down",
+            "10s",
+            "initial-sync",
+            "✓ initial-sync",
+            "records",
+        ] {
+            assert!(
+                log.contains(expected),
+                "progress log missing {expected:?}:\n{log}"
+            );
+        }
+        for secret in [
+            "private-device-code",
+            "fixture-access-token",
+            "fixture-refresh-token",
+            "ABCD-EFGH",
+            "user_code",
+            "://",
+        ] {
+            assert!(
+                !log.contains(secret),
+                "progress log leaked {secret:?}:\n{log}"
+            );
+        }
+        assert_eq!(server.finish().len(), 5);
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod cloud;
 mod config;
 mod mcp;
 mod memory_policy;
+mod progress;
 mod search_fallback;
 mod setup;
 mod sources;

@@ -35,7 +35,25 @@ pub(crate) struct TickReport {
 /// pending embeddings. A missing embedding model is reported softly so the
 /// background job keeps importing instead of flapping.
 pub(crate) fn tick(store: &Store) -> Result<TickReport, String> {
-    let sync = store.sync().map_err(|error| error.to_string())?;
+    crate::progress::stage("autosync", "running local autosync pass");
+    crate::progress::stage("sync", "importing enabled sources");
+    let sync = match store.sync() {
+        Ok(sync) => {
+            crate::progress::finish(
+                "sync",
+                format!(
+                    "{} import(s), {} error(s)",
+                    sync.imports.len(),
+                    sync.errors.len()
+                ),
+            );
+            sync
+        }
+        Err(error) => {
+            crate::progress::finish("sync", "failed");
+            return Err(error.to_string());
+        }
+    };
     let mut report = TickReport {
         imports: sync.imports,
         errors: sync.errors,
@@ -43,13 +61,29 @@ pub(crate) fn tick(store: &Store) -> Result<TickReport, String> {
         remaining: None,
         embedding_error: None,
     };
+    crate::progress::stage("index", "building pending embeddings");
     match store.index_embeddings() {
         Ok(index) => {
+            crate::progress::finish(
+                "index",
+                format!("{} indexed, {} remaining", index.indexed, index.remaining),
+            );
             report.indexed = Some(index.indexed);
             report.remaining = Some(index.remaining);
         }
-        Err(error) => report.embedding_error = Some(error.to_string()),
+        Err(error) => {
+            crate::progress::finish("index", "failed");
+            report.embedding_error = Some(error.to_string());
+        }
     }
+    crate::progress::finish(
+        "autosync",
+        format!(
+            "{} import(s), {} error(s)",
+            report.imports.len(),
+            report.errors.len()
+        ),
+    );
     Ok(report)
 }
 

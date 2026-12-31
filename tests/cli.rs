@@ -46,6 +46,8 @@ fn bin(home: &Path, cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_noesora"));
     command
         .env("NOESORA_HOME", home)
+        .env_remove("NOESORA_PROGRESS")
+        .env_remove("NOESORA_SPINNER")
         .env_remove("HOME")
         .env_remove("USERPROFILE")
         .current_dir(cwd);
@@ -2101,4 +2103,152 @@ fn records_without_subcommand_and_search_status_display() {
     assert_success(&session_text, "search session status text");
     let session_stdout = String::from_utf8(session_text.stdout).expect("UTF-8 session search");
     assert!(!session_stdout.contains("Status:"), "{session_stdout}");
+}
+
+#[test]
+fn progress_flags_env_and_non_tty_silence_preserve_stdout_contracts() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    let (init_out, _) = json_output(
+        &mut bin(&home, &cwd).args(["init", "--no-autosync", "--json"]),
+        "init for progress tests",
+    );
+    assert_success(&init_out, "init for progress tests");
+
+    let quiet = output(
+        &mut bin(&home, &cwd).args(["--json", "sync"]),
+        "default non-TTY sync",
+    );
+    assert_success(&quiet, "default non-TTY sync");
+    let quiet_json: Value = serde_json::from_slice(&quiet.stdout).expect("quiet JSON stdout");
+    assert_eq!(quiet_json["ok"], true);
+    assert!(
+        quiet.stderr.is_empty(),
+        "default non-TTY progress must be silent: {}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+
+    let always = output(
+        &mut bin(&home, &cwd).args(["--json", "--progress", "always", "sync"]),
+        "sync progress always",
+    );
+    assert_success(&always, "sync progress always");
+    let always_json: Value = serde_json::from_slice(&always.stdout).expect("always JSON stdout");
+    assert_eq!(always_json["ok"], true);
+    let always_stderr = String::from_utf8_lossy(&always.stderr);
+    assert!(always_stderr.contains("• sync:"), "{always_stderr}");
+    assert!(always_stderr.contains("✓ sync:"), "{always_stderr}");
+    assert!(
+        !always_stderr.contains('\r'),
+        "non-TTY fallback must use plain lines: {always_stderr:?}"
+    );
+    assert!(
+        !always_stderr.contains('\u{1b}'),
+        "non-TTY fallback must not emit ANSI: {always_stderr:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&always.stdout).contains("• sync:"),
+        "progress must never go to stdout"
+    );
+
+    let verbose = output(
+        &mut bin(&home, &cwd).args(["--json", "--verbose", "sync"]),
+        "sync verbose",
+    );
+    assert_success(&verbose, "sync verbose");
+    let verbose_stderr = String::from_utf8_lossy(&verbose.stderr);
+    assert!(verbose_stderr.contains("• sync:"), "{verbose_stderr}");
+    assert!(
+        verbose_stderr.contains("ms]") || verbose_stderr.contains("s]"),
+        "verbose timing suffix missing: {verbose_stderr}"
+    );
+
+    let from_env = output(
+        bin(&home, &cwd)
+            .env("NOESORA_PROGRESS", "always")
+            .args(["--json", "sync"]),
+        "sync progress env always",
+    );
+    assert_success(&from_env, "sync progress env always");
+    assert!(
+        String::from_utf8_lossy(&from_env.stderr).contains("• sync:"),
+        "NOESORA_PROGRESS=always missing stage: {}",
+        String::from_utf8_lossy(&from_env.stderr)
+    );
+    let from_env_json: Value = serde_json::from_slice(&from_env.stdout).expect("env JSON stdout");
+    assert_eq!(from_env_json["ok"], true);
+
+    let never = output(
+        bin(&home, &cwd).env("NOESORA_PROGRESS", "always").args([
+            "--json",
+            "--progress",
+            "never",
+            "--verbose",
+            "sync",
+        ]),
+        "sync progress never",
+    );
+    assert_success(&never, "sync progress never");
+    assert!(
+        never.stderr.is_empty(),
+        "--progress never must silence progress: {}",
+        String::from_utf8_lossy(&never.stderr)
+    );
+
+    let spinner_off = output(
+        bin(&home, &cwd).env("NOESORA_SPINNER", "0").args([
+            "--json",
+            "--progress",
+            "always",
+            "sync",
+        ]),
+        "sync spinner off",
+    );
+    assert_success(&spinner_off, "sync spinner off");
+    let spinner_stderr = String::from_utf8_lossy(&spinner_off.stderr);
+    assert!(spinner_stderr.contains("• sync:"), "{spinner_stderr}");
+    assert!(!spinner_stderr.contains('\r'), "{spinner_stderr:?}");
+    assert!(!spinner_stderr.contains('\u{1b}'), "{spinner_stderr:?}");
+}
+
+#[test]
+fn autosync_tick_is_silent_by_default_and_verbose_exposes_stages() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    let (init_out, _) = json_output(
+        &mut bin(&home, &cwd).args(["init", "--no-autosync", "--json"]),
+        "init for autosync progress",
+    );
+    assert_success(&init_out, "init for autosync progress");
+
+    let quiet = output(
+        &mut bin(&home, &cwd).args(["--json", "autosync", "tick"]),
+        "autosync tick quiet",
+    );
+    assert_success(&quiet, "autosync tick quiet");
+    let quiet_json: Value = serde_json::from_slice(&quiet.stdout).expect("autosync JSON stdout");
+    assert_eq!(quiet_json["ok"], true);
+    assert!(
+        quiet.stderr.is_empty(),
+        "autosync tick must stay silent by default: {}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+
+    let verbose = output(
+        &mut bin(&home, &cwd).args(["--json", "--verbose", "autosync", "tick"]),
+        "autosync tick verbose",
+    );
+    assert_success(&verbose, "autosync tick verbose");
+    let verbose_json: Value = serde_json::from_slice(&verbose.stdout).expect("verbose JSON stdout");
+    assert_eq!(verbose_json["ok"], true);
+    let stderr = String::from_utf8_lossy(&verbose.stderr);
+    assert!(stderr.contains("• sync:"), "{stderr}");
+    assert!(stderr.contains("• autosync:"), "{stderr}");
+    assert!(stderr.contains("• index:"), "{stderr}");
+    assert!(
+        !String::from_utf8_lossy(&verbose.stdout).contains("• index:"),
+        "progress must never go to stdout"
+    );
 }

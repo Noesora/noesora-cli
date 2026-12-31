@@ -50,7 +50,7 @@ The onboarding sequence is `noesora init` -> `noesora setup` (or `noesora setup 
 Set `NOESORA_HOME` to relocate the store (`$NOESORA_HOME/store`). The working
 directory never selects a vault or database. Every command accepts the global
 `--json` flag; errors exit `2` with one JSON object `{"ok": false, "error": "..."}`
-on stdout in `--json` mode.
+on stdout in `--json` mode. Global output controls also include `--verbose` and `--progress auto|always|never` (env `NOESORA_PROGRESS`); progress is stderr-only and `NOESORA_SPINNER=0` disables the TTY spinner.
 
 ## Project-open protocol and shared knowledge
 
@@ -303,12 +303,27 @@ read-only `billing_overview`, `feedback_submit`, and `feedback_list`.
 `consent_share_identity` and `consent_share_context`; omitting either consent
 field is a validation error. The agent must obtain explicit user consent
 before setting either consent field to true.
+
+## Progress output
+
+Progress output is written to stderr only; stdout carries command results,
+including `--json` payloads. Progress stages are `auth`, `device-wait`,
+`initial-sync`, `records`, `brain`, `sync`, `index`, and `autosync`. Retries are
+reported, including `slow_down` waits and refreshed records. The default
+`--progress auto` stays quiet on non-TTY streams and for `autosync`, and shows
+the TTY spinner on interactive terminals; `NOESORA_SPINNER=0` disables the TTY
+spinner. `--verbose` adds stage timings. `--progress always` emits plain
+progress lines even on non-TTY streams, and `--progress never` silences progress
+output entirely. Progress lines never include tokens, user codes, headers, or URLs
+containing a query string or userinfo. Agents should depend on
+stdout only and may pass `--progress never`.
+
 ## Real command list
 
 Local commands (offline):
 
 ```text
-noesora [--json] <command>
+noesora [--json] [--verbose] [--progress auto|always|never] <command>
 noesora --version
 noesora init [--no-autosync]
 noesora status
@@ -410,3 +425,8 @@ Notes:
   `span_end >= span_start`. `feedback list` returns your own tickets; anonymous
   submissions without identity consent do not appear. Feedback is rate limited
   to 10 per 10 minutes per user (`RATE_LIMITED`).
+- Global output controls: `--verbose` adds stage timings, and `--progress
+  auto|always|never` (env `NOESORA_PROGRESS`) controls stderr-only progress.
+  Progress defaults to `auto` (quiet on non-TTY streams and for `autosync`);
+  `NOESORA_SPINNER=0` disables the TTY spinner. Agents should depend on stdout
+  only and may pass `--progress never`.
