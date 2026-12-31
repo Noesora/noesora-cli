@@ -44,6 +44,15 @@ enum Command {
     },
     /// Show status for the user-global store.
     Status,
+    /// Attach the current project to Noesora memory and write AGENTS.md guidance.
+    #[command(
+        after_help = "Setup detects installed coding tools (Claude Code, Codex, OpenCode, OMP, Cursor), creates or updates the `Project <name>` note, and maintains a managed `<!-- noesora:start -->` block in AGENTS.md. It does not edit tool MCP config files."
+    )]
+    Setup {
+        /// Project to attach memory to; defaults to the git repository or current directory name.
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Manage imported raw session history.
     Session {
         #[command(subcommand)]
@@ -497,6 +506,13 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                     text.push_str(&crate::autosync::status_hint());
                 }
                 emit_command(json_output, "status", status, text)
+            }
+            Err(err) => fail(json_output, err),
+        },
+        Command::Setup { project } => match crate::setup::run_setup(&store, project.as_deref()) {
+            Ok(report) => {
+                let text = crate::setup::format_setup(&report);
+                emit_command(json_output, "setup", report, text)
             }
             Err(err) => fail(json_output, err),
         },
