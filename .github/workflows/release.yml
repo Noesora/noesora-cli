@@ -128,7 +128,7 @@ jobs:
           binary="target/$TARGET/release/noesora$EXT"
           test -f "$binary"
           "$binary" --version
-          out="$GITHUB_WORKSPACE/release-out"
+          out="$PWD/../release-out"
           rm -rf "$out"
           mkdir -p "$out"
           cp "$binary" "$out/$ASSET"
