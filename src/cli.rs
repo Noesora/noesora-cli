@@ -82,12 +82,15 @@ enum Command {
     },
     /// Open read-only project memory: root-record status, recent project and shared records.
     #[command(
-        after_help = "Read-only. Resolves the project from --project or the git/current directory, checks for the `Project <name>` root record, and lists up to 10 recent records for the project plus up to 10 shared cross-project records under project `shared`."
+        after_help = "Read-only. Resolves the project from --project or the git/current directory, checks for the `Project <name>` root record, and lists up to 10 recent records for the project plus up to 10 shared cross-project records under project `shared`. With --facts, shows the read-only project fact view: the `Project <name>` profile note, current facts with revisions and files, superseded correction-chain history, and cited path/SHA-256/passage-span provenance with explicit unresolved notes. It never writes records or extracts facts automatically."
     )]
     Context {
         /// Project to open; defaults to the git repository or current directory name.
         #[arg(long)]
         project: Option<String>,
+        /// Show the read-only project fact view: profile, current facts, superseded chains, and provenance.
+        #[arg(long)]
+        facts: bool,
     },
     /// Manage imported raw session history.
     Session {
@@ -567,14 +570,25 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 Err(err) => fail(json_output, err),
             }
         }
-        Command::Context { project } => match crate::setup::run_context(&store, project.as_deref())
-        {
-            Ok(report) => {
-                let text = crate::setup::format_context(&report);
-                emit_command(json_output, "context", report, text)
+        Command::Context { project, facts } => {
+            if facts {
+                match crate::setup::run_facts(&store, project.as_deref()) {
+                    Ok(report) => {
+                        let text = crate::setup::format_facts(&report);
+                        emit_command(json_output, "context", report, text)
+                    }
+                    Err(err) => fail(json_output, err),
+                }
+            } else {
+                match crate::setup::run_context(&store, project.as_deref()) {
+                    Ok(report) => {
+                        let text = crate::setup::format_context(&report);
+                        emit_command(json_output, "context", report, text)
+                    }
+                    Err(err) => fail(json_output, err),
+                }
             }
-            Err(err) => fail(json_output, err),
-        },
+        }
         Command::Session { action } => match action {
             SessionCommand::Import { client, path } => {
                 match store.import_session(client.into(), &path) {

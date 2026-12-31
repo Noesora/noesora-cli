@@ -36,7 +36,7 @@ The contract is strict: **search returns source-cited evidence or an explicit re
 
    `setup` derives the canonical `project` name for the current directory, detects the coding tools installed here (OMP, Claude Code, Codex, OpenCode, Cursor) read-only, upserts the canonical project root record in the store, and writes a managed block into `AGENTS.md` recording that canonical project name. It never edits MCP config files. The block is managed, so the write is idempotent: re-running `noesora setup` updates the block in place instead of appending a second copy. Pass `noesora setup --project <P>` to override the detected project name. Commit the `AGENTS.md` block so every agent working in the repo uses the same project tag. Ask the user before writing `AGENTS.md`: recommend the idempotent managed block, and if they decline run `noesora setup --no-agents`, which still creates or updates the project root record and leaves `AGENTS.md` untouched.
 
-   Start each coding session with `noesora context [--project <P>]` (or MCP `search`) to open project memory: it reports whether the `Project <name>` root record exists, lists up to 10 recent project records, and lists up to 10 shared records under project `shared`. If the project is not initialized, run `noesora setup`.
+   Start each coding session with `noesora context [--project <P>]` (or MCP `search`) to open project memory: it reports whether the `Project <name>` root record exists, lists up to 10 recent project records, and lists up to 10 shared records under project `shared`. If the project is not initialized, run `noesora setup`. Run `noesora context --facts` for the read-only project fact view: the `Project <name>` profile note, current facts, superseded correction-chain history, and cited path/SHA-256/indexed passage-span provenance (with explicit unresolved notes).
 
 4. Prove the round trip in ten seconds:
 
@@ -87,7 +87,7 @@ Everything the owner MCP does is also available directly in a shell:
 ```bash
 noesora init [--no-autosync]    # discover tool session roots; enable local autosync on macOS
 noesora setup [--project P] [--no-agents]  # canonical project; detect tools; write AGENTS.md unless --no-agents
-noesora context [--project P] [--json]     # read-only: root status, recent project and shared records
+noesora context [--project P] [--facts] [--json]  # read-only: root status, recent project/shared records; --facts adds profile, current facts, superseded chains, provenance
 noesora projects [--json]       # list the canonical project names already in use
 noesora search "where are credentials stored" [--mode text|semantic] \
   [--scope conversation|tools|all] [--project P] [--client C] [--limit 1-100]
@@ -122,7 +122,7 @@ Text search and browsing keep working when the model is unavailable. When the mo
 
 At session start, before coding:
 
-1. Run `noesora context` (or `noesora context --project <P> --json`) or MCP `search` to inspect project memory and shared decisions.
+1. Run `noesora context` (or `noesora context --project <P> --json`) or MCP `search` to inspect project memory and shared decisions. Use `noesora context --facts` for the cited project profile, current facts, superseded correction-chain history, and explicit provenance gaps.
 2. If the project has no `Project <name>` root record, run `noesora setup` (use `--no-agents` to leave AGENTS.md untouched) and use the canonical project tag it writes.
 3. Check the shared records under project `shared` before choosing shared technology. Agents search across projects by default.
 4. Store reusable cross-project conventions (for example Auth provider, Cloud provider, Git host) under the canonical project tag `shared`; keep project-specific decisions under the project's canonical tag.
@@ -149,7 +149,7 @@ This is the loop that makes Noesora worth running:
 
 1. **Capture.** When a decision, constraint, or fix rationale emerges, write it immediately — `remember` for durable facts (`note` is the same write under the other name), `handoff` at session end. Include `files` and `project` metadata, using the canonical project name from the repo's `AGENTS.md` block (written by `noesora setup`); future search filters on them.
 2. **Sync.** Locally there is nothing to do: the store is the single source of truth and the search index is rebuildable (`noesora rebuild`). Import raw history from coding tools with `session import` / `source add` + `sync`. If Cloud is connected, `noesora cloud sync` pushes notes, handoffs, and brain nodes so other devices and agents see them (one-way, idempotent; never pulls or deletes).
-3. **Recall.** Open the session with `noesora context` (or MCP `search`), then in any later session, in any project, start recall with `search`. Quote the citation (path + span + digest) in your answer. If the result is a refusal, say no evidence was found — do not paraphrase from memory and do not fabricate.
+3. **Recall.** Open the session with `noesora context` (or MCP `search`), then in any later session, in any project, start recall with `search`. Quote the citation (path + span + digest) in your answer. If the result is a refusal, say no evidence was found — do not paraphrase from memory and do not fabricate. Use `noesora context --facts` to inspect the cited project profile, current facts, superseded chains, and provenance without writing records.
 
 The magic moment: agent A on project X writes `note "Use pg_advisory_lock for job dedup"`. Agent B on unrelated project Y later runs `search "job deduplication"` and gets that note back **cited**. Memory is user-global, never project-siloed.
 
@@ -191,3 +191,4 @@ Never invent a user code, never claim authorization happened before `connect_sta
 - CLI `remember` / `handoff` and MCP `note` / `remember` / `handoff` all upsert in place by `project` + `title` — the same title overwrites the previous record rather than appending a second one. Use MCP `record_get` to read the current record (`status`, `revision`, `path`, body) before rewriting it.
 - `handoff` is an approved-record write on both surfaces, with the same sections and status rules everywhere; `record_get` is a read only and never creates or changes a record.
 - Cloud sync is one-way push and idempotent. Local edits update the existing Cloud doc in place (create-first; on 409 sync fetches the revision and sends a document-update with base_revision). Cloud KB has no delete from the CLI.
+- `noesora context --facts` is read-only and never extracts or rewrites records; it cites canonical paths, SHA-256 digests, and indexed passage spans, and marks unresolved supersedes parents or unavailable provenance explicitly.
