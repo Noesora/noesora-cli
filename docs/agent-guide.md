@@ -391,7 +391,8 @@ Notes:
   disabled roots. `sync` imports only enabled roots.
 - Cloud sync updates existing Cloud docs in place (create-first; on 409 it
   fetches the revision and sends a document-update with base_revision); there
-  is no delete from the CLI.
+  is no delete from the CLI. Each synced document carries the local record's
+  `project` tag when valid.
 - The `noesora brain` commands are read-only Cloud Brain inspection: `status`
   returns counts, edge count, last sync time, and vector index state; `graph`
   returns nodes and edges; `node` returns one node by ID. `--project` on
