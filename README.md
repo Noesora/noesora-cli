@@ -228,5 +228,5 @@ Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not post ex
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-`scripts/package-release.sh` is a packaging helper for future releases, not wired into an automated release, writing `<asset>.tar.gz` containing the binary, `LICENSE`, and `NOTICE`.
+Releases are automated by `.github/workflows/release.yml`, which runs on every push to `main`. If a GitHub release for the `Cargo.toml` version already exists, the run exits without publishing. Otherwise it checks out the pinned private engine using the `NOESORA_ENGINE_TOKEN` secret, runs the checks, packages the release assets, and publishes `v<version>`. Installation links point at `/releases/latest/download`.
 
