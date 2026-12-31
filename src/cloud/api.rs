@@ -100,6 +100,8 @@ struct DocumentWrite<'a> {
     schema: &'static str,
     title: &'a str,
     markdown: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -108,6 +110,8 @@ struct DocumentUpdate<'a> {
     title: &'a str,
     markdown: &'a str,
     base_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
 }
 
 impl CloudApi {
@@ -274,6 +278,7 @@ impl CloudApi {
         doc_id: &str,
         title: &str,
         markdown: &str,
+        project: Option<&str>,
     ) -> Result<PutOutcome, CloudError> {
         if !is_doc_id(doc_id) {
             return Err(invalid_document_id());
@@ -283,6 +288,7 @@ impl CloudApi {
             schema: DOCUMENT_WRITE_SCHEMA,
             title,
             markdown,
+            project,
         };
         let response = self.send(Method::PUT, url, Some(token), Some(&body))?;
         let (status, value) = read_json(status_and_body(response)?)?;
@@ -304,6 +310,7 @@ impl CloudApi {
         title: &str,
         markdown: &str,
         base_revision: u64,
+        project: Option<&str>,
     ) -> Result<Value, CloudError> {
         if !is_doc_id(doc_id) {
             return Err(invalid_document_id());
@@ -314,6 +321,7 @@ impl CloudApi {
             title,
             markdown,
             base_revision,
+            project,
         };
         let response = self.send(Method::PUT, url, Some(token), Some(&body))?;
         let (status, value) = read_json(status_and_body(response)?)?;

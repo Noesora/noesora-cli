@@ -127,7 +127,7 @@ pub(crate) fn create_document_with(
 ) -> Result<CreatedDocument, CloudError> {
     validate_create_fields(title, markdown)?;
     let doc_id = app_doc_id(title, markdown);
-    match api.put_document(token, &doc_id, title, markdown)? {
+    match api.put_document(token, &doc_id, title, markdown, None)? {
         PutOutcome::Created(document) => Ok(CreatedDocument {
             document,
             unchanged: false,
@@ -969,6 +969,7 @@ mod tests {
                     "markdown": markdown,
                 })
             );
+            assert!(!body.as_object().expect("PUT body").contains_key("project"));
         }
     }
 

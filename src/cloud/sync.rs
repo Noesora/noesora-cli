@@ -105,6 +105,7 @@ struct RecordRow {
     title: String,
     path: String,
     hash: String,
+    project: String,
 }
 
 /// Outcome of syncing one local record to the Cloud KB.
@@ -333,7 +334,7 @@ fn enumerate_records(store: &Store) -> Result<Vec<RecordRow>, CloudError> {
     let mut offset = 0usize;
     loop {
         let sql = format!(
-            "SELECT id, kind, title, path, hash FROM records \
+            "SELECT id, kind, title, path, hash, project FROM records \
              WHERE kind IN ('note', 'handoff') ORDER BY id LIMIT {PAGE_SIZE} OFFSET {offset}"
         );
         let page = store.query(&sql).map_err(|error| {
@@ -342,7 +343,7 @@ fn enumerate_records(store: &Store) -> Result<Vec<RecordRow>, CloudError> {
                 format!("Could not list local records: {error}"),
             )
         })?;
-        if page.columns != ["id", "kind", "title", "path", "hash"] {
+        if page.columns != ["id", "kind", "title", "path", "hash", "project"] {
             return Err(CloudError::new(
                 "CLOUD_LOCAL_STORE",
                 "Local record listing returned unexpected columns.",
@@ -350,24 +351,26 @@ fn enumerate_records(store: &Store) -> Result<Vec<RecordRow>, CloudError> {
         }
         let count = page.rows.len();
         for row in page.rows {
-            if row.len() != 5 {
+            if row.len() != 6 {
                 return Err(CloudError::new(
                     "CLOUD_LOCAL_STORE",
                     "Local record listing returned an unexpected row.",
                 ));
             }
-            let [id, kind, title, path, hash] = <[String; 5]>::try_from(row).map_err(|_| {
-                CloudError::new(
-                    "CLOUD_LOCAL_STORE",
-                    "Local record listing returned an unexpected row.",
-                )
-            })?;
+            let [id, kind, title, path, hash, project] =
+                <[String; 6]>::try_from(row).map_err(|_| {
+                    CloudError::new(
+                        "CLOUD_LOCAL_STORE",
+                        "Local record listing returned an unexpected row.",
+                    )
+                })?;
             records.push(RecordRow {
                 id,
                 kind,
                 title,
                 path,
                 hash,
+                project,
             });
         }
         if count < PAGE_SIZE {
@@ -376,6 +379,12 @@ fn enumerate_records(store: &Store) -> Result<Vec<RecordRow>, CloudError> {
         offset += count;
     }
     Ok(records)
+}
+
+fn cloud_project(project: &str) -> Option<&str> {
+    super::app::validate_project(Some(project))
+        .ok()
+        .map(|()| project)
 }
 
 fn sync_record(
@@ -399,12 +408,13 @@ fn sync_record(
         )
     })?;
     let cloud_title = sanitize_cloud_title(&record.title);
+    let project = cloud_project(&record.project);
     validate_document(&cloud_title, markdown)?;
-    match api.put_document(token, doc_id, &cloud_title, markdown)? {
+    match api.put_document(token, doc_id, &cloud_title, markdown, project)? {
         PutOutcome::Created(_) => Ok(SyncedRecord::Created),
         PutOutcome::Unchanged(_) => Ok(SyncedRecord::Unchanged),
         PutOutcome::Conflict(error) if error.code == "DOCUMENT_REVISION_MISMATCH" => {
-            update_existing_document(api, token, doc_id, &cloud_title, markdown)
+            update_existing_document(api, token, doc_id, &cloud_title, markdown, project)
         }
         PutOutcome::Conflict(error) => Err(error),
     }
@@ -448,6 +458,7 @@ fn update_existing_document(
     doc_id: &str,
     title: &str,
     markdown: &str,
+    project: Option<&str>,
 ) -> Result<SyncedRecord, CloudError> {
     let existing = api.get_document(token, doc_id)?;
     let base_revision = existing
@@ -459,7 +470,7 @@ fn update_existing_document(
                 "Existing Cloud KB document is missing its revision.",
             )
         })?;
-    api.update_document(token, doc_id, title, markdown, base_revision)?;
+    api.update_document(token, doc_id, title, markdown, base_revision, project)?;
     Ok(SyncedRecord::Updated)
 }
 
@@ -901,13 +912,23 @@ mod tests {
     use std::rc::Rc;
 
     fn note(store: &Store, title: &str, body: &str, kind: &str) -> noesora_engine::WrittenRecord {
+        note_with_project(store, title, body, kind, "local")
+    }
+
+    fn note_with_project(
+        store: &Store,
+        title: &str,
+        body: &str,
+        kind: &str,
+        project: &str,
+    ) -> noesora_engine::WrittenRecord {
         store
             .write_record(&RecordInput {
                 title: title.to_owned(),
                 body: body.to_owned(),
                 kind: kind.to_owned(),
                 status: "open".to_owned(),
-                project: "local".to_owned(),
+                project: project.to_owned(),
                 files: Vec::new(),
             })
             .expect("write fixture record")
@@ -1043,8 +1064,9 @@ mod tests {
                 .is_some_and(|value| value.starts_with("application/json")));
             let body: Value = serde_json::from_slice(&request.body).expect("PUT body JSON");
             let object = body.as_object().expect("PUT object");
-            assert_eq!(object.len(), 3);
+            assert_eq!(object.len(), 4);
             assert_eq!(body["schema"], "noesora.cloud-kb.document-write/v1");
+            assert_eq!(body["project"], "local");
             let (title, write) = by_id.get(&ids[index]).expect("write by id");
             assert_eq!(body["title"], title.as_str());
             let expected_markdown = fs::read_to_string(&write.path).expect("canonical markdown");
@@ -1061,8 +1083,9 @@ mod tests {
         let update_body: Value =
             serde_json::from_slice(&requests[4].body).expect("update body JSON");
         let update_object = update_body.as_object().expect("update object");
-        assert_eq!(update_object.len(), 4);
+        assert_eq!(update_object.len(), 5);
         assert_eq!(update_body["schema"], "noesora.cloud-kb.document-update/v1");
+        assert_eq!(update_body["project"], "local");
         let (title, write) = by_id.get(&ids[2]).expect("write by id");
         assert_eq!(update_body["title"], title.as_str());
         let expected_markdown = fs::read_to_string(&write.path).expect("canonical markdown");
@@ -1118,8 +1141,9 @@ mod tests {
 
         let write_body: Value = serde_json::from_slice(&requests[0].body).expect("write body JSON");
         let write_object = write_body.as_object().expect("write object");
-        assert_eq!(write_object.len(), 3);
+        assert_eq!(write_object.len(), 4);
         assert_eq!(write_body["schema"], "noesora.cloud-kb.document-write/v1");
+        assert_eq!(write_body["project"], "local");
         assert_eq!(write_body["title"], "Changed note");
         let expected_markdown = fs::read_to_string(&written.path).expect("canonical markdown");
         assert_eq!(write_body["markdown"], expected_markdown);
@@ -1129,8 +1153,9 @@ mod tests {
         let update_body: Value =
             serde_json::from_slice(&requests[2].body).expect("update body JSON");
         let update_object = update_body.as_object().expect("update object");
-        assert_eq!(update_object.len(), 4);
+        assert_eq!(update_object.len(), 5);
         assert_eq!(update_body["schema"], "noesora.cloud-kb.document-update/v1");
+        assert_eq!(update_body["project"], "local");
         assert_eq!(update_body["title"], write_body["title"]);
         assert_eq!(update_body["markdown"], write_body["markdown"]);
         assert_eq!(update_body["base_revision"], 7);
@@ -1228,11 +1253,146 @@ mod tests {
         );
         let write_body: Value = serde_json::from_slice(&requests[0].body).expect("write body JSON");
         let write_object = write_body.as_object().expect("write object");
-        assert_eq!(write_object.len(), 3);
+        assert_eq!(write_object.len(), 4);
         assert_eq!(write_body["schema"], "noesora.cloud-kb.document-write/v1");
+        assert_eq!(write_body["project"], "local");
         assert_eq!(write_body["title"], "Fresh note");
         let expected_markdown = fs::read_to_string(&written.path).expect("canonical markdown");
         assert_eq!(write_body["markdown"], expected_markdown);
+    }
+
+    #[test]
+    fn record_project_is_propagated_to_create_and_update_requests() {
+        let temp = TempStore::new();
+        let written =
+            note_with_project(&temp.store, "Harbor note", "Harbor body", "note", "harbor");
+        let original_markdown = fs::read_to_string(&written.path).expect("canonical markdown");
+        let rows = enumerate_records(&temp.store).expect("list records");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project, "harbor");
+
+        let server = TestServer::start(vec![
+            doc_response(),
+            conflict_response(),
+            existing_document_response(2),
+            update_document_response(3),
+        ]);
+        let account = test_account(&server.origin);
+        let first = sync_with_token(&temp.store, &account, "fixture-access-token")
+            .expect("first sync creates the document");
+        assert_eq!(first.created, 1);
+        assert_eq!(first.failed, 0);
+
+        let updated = temp
+            .store
+            .upsert_record(&RecordInput {
+                title: "Harbor note".to_owned(),
+                body: "Harbor body updated".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "harbor".to_owned(),
+                files: Vec::new(),
+            })
+            .expect("upsert fixture record");
+        assert_eq!(updated.id, written.id);
+
+        let second = sync_with_token(&temp.store, &account, "fixture-access-token")
+            .expect("second sync updates the document in place");
+        assert_eq!(second.created, 0);
+        assert_eq!(second.updated, 1);
+        assert_eq!(second.unchanged, 0);
+        assert_eq!(second.failed, 0);
+        assert!(second.errors.is_empty());
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 4);
+        let methods: Vec<&str> = requests
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect();
+        assert_eq!(methods, ["PUT", "PUT", "GET", "PUT"]);
+        let expected_path = format!("/v1/me/kb/documents/{}", doc_id_for_record(&written.id));
+        for request in &requests {
+            assert_eq!(request.path, expected_path);
+        }
+
+        let create_body: Value =
+            serde_json::from_slice(&requests[0].body).expect("create body JSON");
+        let create_object = create_body.as_object().expect("create object");
+        assert_eq!(create_object.len(), 4);
+        assert_eq!(create_body["schema"], "noesora.cloud-kb.document-write/v1");
+        assert_eq!(create_body["project"], "harbor");
+        assert_eq!(create_body["title"], "Harbor note");
+        assert_eq!(create_body["markdown"], original_markdown);
+
+        let write_body: Value = serde_json::from_slice(&requests[1].body).expect("write body JSON");
+        let write_object = write_body.as_object().expect("write object");
+        assert_eq!(write_object.len(), 4);
+        assert_eq!(write_body["schema"], "noesora.cloud-kb.document-write/v1");
+        assert_eq!(write_body["project"], "harbor");
+        assert_eq!(write_body["title"], "Harbor note");
+        let changed_markdown = fs::read_to_string(&updated.path).expect("changed markdown");
+        assert!(changed_markdown.contains("Harbor body updated"));
+        assert_eq!(write_body["markdown"], changed_markdown);
+
+        assert_eq!(requests[2].method, "GET");
+        assert!(requests[2].body.is_empty());
+
+        let update_body: Value =
+            serde_json::from_slice(&requests[3].body).expect("update body JSON");
+        let update_object = update_body.as_object().expect("update object");
+        assert_eq!(update_object.len(), 5);
+        assert_eq!(update_body["schema"], "noesora.cloud-kb.document-update/v1");
+        assert_eq!(update_body["project"], "harbor");
+        assert_eq!(update_body["base_revision"], 2);
+        assert_eq!(update_body["title"], write_body["title"]);
+        assert_eq!(update_body["markdown"], write_body["markdown"]);
+    }
+
+    #[test]
+    fn invalid_record_project_is_omitted_from_write_request() {
+        let temp = TempStore::new();
+        let written = note(
+            &temp.store,
+            "Blank project note",
+            "Blank project body",
+            "note",
+        );
+        let relative = written
+            .path
+            .strip_prefix(temp.store.root())
+            .expect("record path is under store root")
+            .to_string_lossy()
+            .into_owned();
+        let row = RecordRow {
+            id: written.id.clone(),
+            kind: "note".to_owned(),
+            title: "Blank project note".to_owned(),
+            path: relative,
+            hash: format!("{:x}", Sha256::digest(fs::read(&written.path).unwrap())),
+            project: "   ".to_owned(),
+        };
+        let server = TestServer::start(vec![doc_response()]);
+        let api = CloudApi::new(&server.origin).expect("fixture API client");
+        let doc_id = doc_id_for_record(&written.id);
+        let outcome = sync_record(&temp.store, &api, "token", &row, &doc_id)
+            .expect("record with invalid project syncs without a project");
+        assert!(matches!(outcome, SyncedRecord::Created));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).expect("write body JSON");
+        let object = body.as_object().expect("write object");
+        assert_eq!(object.len(), 3);
+        assert!(!object.contains_key("project"));
+
+        assert!(cloud_project("").is_none());
+        assert!(cloud_project("   ").is_none());
+        assert!(cloud_project("bad\0project").is_none());
+        let oversized = "p".repeat(super::super::app::MAX_PROJECT_BYTES + 1);
+        assert!(cloud_project(&oversized).is_none());
+        assert_eq!(cloud_project("local"), Some("local"));
+        assert_eq!(cloud_project("harbor"), Some("harbor"));
     }
 
     #[test]
@@ -1762,6 +1922,7 @@ mod tests {
             title: "Safe note".to_owned(),
             path: relative.clone(),
             hash: format!("{:x}", Sha256::digest(fs::read(&written.path).unwrap())),
+            project: "local".to_owned(),
         };
         let server = TestServer::start(vec![TestReply::status_json(201, json!({}))]);
         let api = CloudApi::new(&server.origin).expect("fixture API client");
