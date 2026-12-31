@@ -59,6 +59,8 @@ noesora query 'SELECT count(*) AS total FROM records'
 noesora tui
 ```
 
+Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name.
+
 In a source checkout, replace `noesora` with `cargo run --`.
 
 Pass the global `--json` flag for machine-readable output. Success payloads include `"ok": true`. Errors print `{"ok": false, "error": "..."}` to stdout and exit with code `2`. Text-mode errors go to stderr.
@@ -79,6 +81,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 | Command | Purpose |
 |---|---|
 | `noesora init` | Initialize the user-global store, auto-discover known tool session roots, and enable background autosync (`--no-autosync` opts out). |
+| `noesora setup [--project <P>]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. |
 | `noesora status` | Show store and index status. |
 | `noesora note --title <T> <BODY>` | Write a durable approved note, upserted by project and title. |
 | `noesora search <Q> [--mode text\|semantic] [--scope conversation\|tools\|all]` | Cited local search. |

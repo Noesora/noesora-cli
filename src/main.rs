@@ -5,6 +5,7 @@ mod config;
 mod mcp;
 mod memory_policy;
 mod search_fallback;
+mod setup;
 mod sources;
 mod tui;
 

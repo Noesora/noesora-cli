@@ -36,8 +36,11 @@ Verify the binary and store:
 noesora --version
 noesora init              # creates ~/.noesora/store, discovers tool roots, enables local autosync
 noesora init --no-autosync  # skip the background LaunchAgent
+noesora setup             # attach this project to memory and write AGENTS.md guidance
 noesora status
 ```
+
+`noesora setup` detects Claude Code, Codex, OpenCode, OMP, and Cursor from home config directories and PATH, creates or updates the `Project <name>` note, and maintains the managed `<!-- noesora:start -->` block in AGENTS.md. It does not edit MCP config files.
 
 Set `NOESORA_HOME` to relocate the store (`$NOESORA_HOME/store`). The working
 directory never selects a vault or database. Every command accepts the global
