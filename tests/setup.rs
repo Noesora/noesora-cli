@@ -636,6 +636,16 @@ fn setup_no_agents_skips_agents_md_and_reports_skipped() {
     assert!(stdout.contains("(skipped)"), "{stdout}");
     assert!(stdout.contains("Project-open protocol"), "{stdout}");
     assert!(stdout.contains("noesora context"), "{stdout}");
+    assert!(
+        stdout.contains("Cloud sync (free tier, 100 MB)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("ask the user to confirm connecting"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("for browser approval"), "{stdout}");
+    assert!(!stdout.contains("Optional Cloud"), "{stdout}");
     assert!(stdout.contains("noesora cloud connect"), "{stdout}");
     assert!(stdout.contains("noesora cloud autosync enable"), "{stdout}");
     assert!(stdout.contains("https://mcp.noesora.xyz/v1"), "{stdout}");

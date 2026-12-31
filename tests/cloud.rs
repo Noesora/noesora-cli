@@ -80,7 +80,7 @@ fn init(home: &Path, cwd: &Path) -> PathBuf {
 }
 
 #[test]
-fn status_text_has_an_opt_in_cloud_hint_and_json_does_not() {
+fn status_text_has_a_cloud_connect_hint_and_json_does_not() {
     let fixture = Fixture::new();
     let home = fixture.dir("home");
     let cwd = fixture.dir("cwd");
@@ -122,7 +122,7 @@ fn status_text_has_an_opt_in_cloud_hint_and_json_does_not() {
 }
 
 #[test]
-fn help_discovers_optional_cloud_and_its_subcommands() {
+fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     let fixture = Fixture::new();
     let home = fixture.dir("home");
     let cwd = fixture.dir("cwd");
@@ -131,9 +131,19 @@ fn help_discovers_optional_cloud_and_its_subcommands() {
     assert!(help.status.success());
     let text = String::from_utf8(help.stdout).expect("UTF-8 help");
     assert!(text.contains("cloud"), "{text}");
+    assert!(text.contains("Cloud sync (free tier, 100 MB)"), "{text}");
+    assert!(!text.contains("Optional Cloud"), "{text}");
+    assert!(!text.contains("Optional personal"), "{text}");
     assert!(text.contains("noesora cloud connect"), "{text}");
+    assert!(text.contains("model install"), "{text}");
     assert!(
-        text.contains("Only Cloud, app, brain, feedback, and team commands use the network"),
+        text.contains("Everything stays local-only until you connect"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "Only Cloud, app, brain, feedback, and team commands and `model install` use the network"
+        ),
         "{text}"
     );
     assert!(text.contains("noesora brain --help"), "{text}");
