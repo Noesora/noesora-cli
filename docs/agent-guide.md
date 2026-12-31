@@ -39,13 +39,14 @@ noesora init              # creates ~/.noesora/store, discovers tool roots, enab
 noesora init --no-autosync  # skip the background LaunchAgent
 noesora setup             # attach this project to memory and write AGENTS.md guidance
 noesora context           # read-only project memory: root status, recent project and shared records
+noesora context --facts     # read-only project fact view: profile, current facts, superseded chains, provenance
 noesora projects          # list known projects with record/session counts and root-record status
 noesora status
 ```
 
 `noesora setup` detects Claude Code, Codex, OpenCode, OMP, and Cursor from home config directories and PATH, creates or updates the `Project <name>` note, and maintains the managed `<!-- noesora:start -->` block in AGENTS.md. Pass `--no-agents` to skip reading or modifying AGENTS.md entirely while still creating or updating the project record; JSON reports `agents_md.status = "skipped"` and text output prints `(skipped)`. It does not edit MCP config files.
 
-The onboarding sequence is `noesora init` -> `noesora setup` (or `noesora setup --no-agents` to leave AGENTS.md untouched) -> configure `noesora mcp` in your coding tool -> open sessions with `noesora context`. `noesora projects` lists known projects with record/session counts and root-record status.
+The onboarding sequence is `noesora init` -> `noesora setup` (or `noesora setup --no-agents` to leave AGENTS.md untouched) -> configure `noesora mcp` in your coding tool -> open sessions with `noesora context`. `noesora projects` lists known projects with record/session counts and root-record status. Run `noesora context --facts` for the cited project fact view (profile note, current facts, superseded correction chains, and path/SHA-256/indexed passage-span provenance with explicit unresolved notes).
 
 Set `NOESORA_HOME` to relocate the store (`$NOESORA_HOME/store`). The working
 directory never selects a vault or database. Every command accepts the global
@@ -56,7 +57,7 @@ on stdout in `--json` mode.
 
 At the start of every coding session, before coding:
 
-1. Run `noesora context` (optionally `--project <P>` or `--json`) or the MCP `search` tool. `context` resolves the project from `--project` or the git/current directory, reports whether the `Project <name>` root record exists, and lists up to 10 recent project records plus up to 10 shared records from project `shared`. It is read-only.
+1. Run `noesora context` (optionally `--project <P>` or `--json`) or the MCP `search` tool. `context` resolves the project from `--project` or the git/current directory, reports whether the `Project <name>` root record exists, and lists up to 10 recent project records plus up to 10 shared records from project `shared`. It is read-only. With `--facts`, `context` instead returns the read-only project fact view: the `Project <name>` profile note, current facts with revisions and files, superseded correction-chain history, and cited path/SHA-256/indexed passage-span provenance; unresolved supersedes parents or unavailable passages are reported explicitly and nothing is written or extracted.
 2. If the project has no root record, run `noesora setup` (use `--no-agents` to avoid reading or modifying AGENTS.md) to create the canonical project tag and root record.
 3. Read the project records and the shared decisions under project `shared` before choosing technology. Agents search across projects by default; check `shared` before picking shared technology.
 4. Store cross-project conventions (for example Auth provider, Cloud provider, Git host) under the canonical project tag `shared`. Project-specific decisions stay under the project's canonical tag.
@@ -183,7 +184,7 @@ Copy this into the repo's agent instructions:
 
 ```markdown
 ## Noesora memory
-- On session start, before coding, run `noesora context --project <project>` (or MCP `search`) and check shared decisions under project `shared`.
+- On session start, before coding, run `noesora context --project <project>` (or MCP `search`) and check shared decisions under project `shared`. Use `noesora context --facts` when you need the cited project profile, current facts, superseded chain history, and provenance gaps.
 - If the project has no root record, run `noesora setup` (use `--no-agents` to skip editing AGENTS.md).
 - Store reusable cross-project conventions under project `shared`; when one exists, ask the user whether to reuse it and record the answer.
 - On handoff or before push, upsert canonical notes with `noesora remember --title "Status" --project <project> "<body>" --json` (or MCP `remember`) and write the handoff with `noesora handoff --title "Handoff" --project <project> --goal "..." --outcome "..." --next "..." --json` (or MCP `handoff`).
@@ -313,7 +314,7 @@ noesora --version
 noesora init [--no-autosync]
 noesora status
 noesora setup [--project <P>] [--no-agents]
-noesora context [--project <P>]
+noesora context [--project <P>] [--facts]
 noesora projects [--json]
 noesora note --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...
 noesora remember --title <T> [--status open|done|blocked] [--file <PATH>]... [--project <P>] [BODY]...

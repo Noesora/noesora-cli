@@ -4,7 +4,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use noesora_engine::{RecordInput, Store as EngineStore};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -875,4 +877,270 @@ fn context_lists_initialized_project_and_shared_records() {
     assert!(stdout.contains("Auth provider"), "{stdout}");
     assert!(stdout.contains("Hint:"), "{stdout}");
     assert!(!stdout.contains("Unrelated decision"), "{stdout}");
+}
+
+fn file_sha256(path: &Path) -> String {
+    let bytes = fs::read(path).expect("read canonical file for digest");
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+#[test]
+fn context_facts_reports_profile_chain_provenance_and_is_read_only() {
+    let fixture = Fixture::new();
+    let store_home = fixture.dir("noesora-home");
+    let user_home = fixture.dir("user-home");
+    let empty_bin = fixture.dir("empty-bin");
+    let repo = fixture.dir("workspace/harbor");
+    fs::create_dir_all(repo.join(".git")).expect("fake .git");
+    let nested = fixture.dir("workspace/harbor/src");
+
+    let setup = output(
+        &mut setup_command(&store_home, &user_home, &repo, &empty_bin)
+            .args(["setup", "--no-agents"]),
+        "setup harbor",
+    );
+    assert_success(&setup, "setup harbor");
+    for (body, label) in [
+        ("First retry body.", "remember first"),
+        ("Use exponential backoff for retries.", "remember update"),
+    ] {
+        let out = output(
+            &mut setup_command(&store_home, &user_home, &repo, &empty_bin).args([
+                "remember",
+                "--json",
+                "--title",
+                "Retry policy",
+                "--project",
+                "harbor",
+                body,
+            ]),
+            label,
+        );
+        assert_success(&out, label);
+    }
+
+    let engine = EngineStore::open(&store_home).expect("open engine store");
+    let listed = engine.list_records(Some("harbor")).expect("list records");
+    let parent = listed
+        .iter()
+        .find(|record| record.title == "Retry policy")
+        .expect("retry record listed");
+    let parent_id = parent.id.clone();
+    let parent_hash = file_sha256(&parent.path);
+    let corrected = engine
+        .correct_record(
+            &parent_id,
+            &parent_hash,
+            &RecordInput {
+                title: "Retry policy".to_owned(),
+                body: "Use exponential backoff with jitter and cap.".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "harbor".to_owned(),
+                files: vec!["src/retry.rs".to_owned()],
+            },
+        )
+        .expect("correct retry record");
+
+    let before = snapshot_tree(&store_home);
+    let (out, facts) = json_output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin)
+            .args(["--json", "context", "--facts"]),
+        "context facts json",
+    );
+    assert_success(&out, "context facts json");
+    assert_eq!(facts["ok"], true);
+    assert_eq!(facts["command"], "context");
+    assert_eq!(facts["project"], "harbor");
+    assert_eq!(facts["initialized"], true);
+    assert_eq!(facts["profile"]["title"], "Project harbor");
+    assert_eq!(facts["profile"]["current"], true);
+    assert_eq!(facts["profile"]["provenance_verified"], true);
+    assert_eq!(facts["profile"]["passages_available"], true);
+    let profile_sha = facts["profile"]["sha256"].as_str().expect("profile sha256");
+    assert!(profile_sha.starts_with("sha256:"), "{profile_sha}");
+    assert_eq!(profile_sha.len(), 71, "{profile_sha}");
+
+    let current = facts["facts"].as_array().expect("current facts");
+    assert_eq!(current.len(), 1, "{facts}");
+    let fact = &current[0];
+    assert_eq!(fact["id"], corrected.id.as_str());
+    assert_eq!(fact["title"], "Retry policy");
+    assert_eq!(fact["revision"], 3);
+    assert_eq!(fact["current"], true);
+    assert_eq!(fact["provenance_verified"], true);
+    assert_eq!(
+        fact["files"]
+            .as_array()
+            .expect("fact files")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>(),
+        vec!["src/retry.rs"]
+    );
+    let fact_path = PathBuf::from(fact["path"].as_str().expect("fact path"));
+    assert_eq!(
+        fact["sha256"].as_str().expect("fact sha256"),
+        file_sha256(&fact_path).as_str()
+    );
+    let supersedes = &fact["supersedes"];
+    assert_eq!(supersedes["id"], parent_id.as_str());
+    assert_eq!(supersedes["hash"], parent_hash.as_str());
+    assert_eq!(supersedes["resolved"], true);
+    assert!(supersedes["unresolved_reason"].is_null(), "{supersedes}");
+    let history = fact["history"].as_array().expect("fact history");
+    assert_eq!(history.len(), 1, "{fact}");
+    assert_eq!(history[0]["id"], parent_id.as_str());
+    assert_eq!(history[0]["revision"], 2);
+    assert_eq!(history[0]["sha256"], parent_hash.as_str());
+    let superseded = facts["superseded"].as_array().expect("superseded");
+    assert_eq!(superseded.len(), 1, "{facts}");
+    assert_eq!(superseded[0]["id"], parent_id.as_str());
+
+    let passages = fact["passages"].as_array().expect("fact passages");
+    assert!(fact["passages_available"].as_bool().expect("passages flag"));
+    assert!(!passages.is_empty(), "{fact}");
+    let source = fs::read(&fact_path).expect("read fact source");
+    for passage in passages {
+        let span = passage["span"].as_array().expect("passage span");
+        let start = span[0].as_u64().expect("span start") as usize;
+        let end = span[1].as_u64().expect("span end") as usize;
+        let text = passage["text"].as_str().expect("passage text");
+        assert_eq!(passage["sha256"], fact["sha256"]);
+        assert_eq!(&source[start..end], text.as_bytes());
+    }
+
+    let after = snapshot_tree(&store_home);
+    assert_eq!(before, after, "context --facts must not mutate the store");
+
+    let text = output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin)
+            .args(["context", "--facts"]),
+        "context facts text",
+    );
+    assert_success(&text, "context facts text");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 facts output");
+    assert!(
+        stdout.contains("Profile (root note `Project harbor`):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Current facts (1):"), "{stdout}");
+    assert!(stdout.contains("Retry policy"), "{stdout}");
+    assert!(stdout.contains("Path: records/notes/"), "{stdout}");
+    assert!(stdout.contains("SHA-256: sha256:"), "{stdout}");
+    assert!(stdout.contains("Passage"), "{stdout}");
+    assert!(stdout.contains("Supersedes: "), "{stdout}");
+    assert!(stdout.contains("resolved"), "{stdout}");
+    assert!(stdout.contains("Superseded chain records (1):"), "{stdout}");
+    assert!(stdout.contains("Hint:"), "{stdout}");
+}
+
+#[test]
+fn context_facts_marks_unresolved_parent_and_unavailable_provenance() {
+    let fixture = Fixture::new();
+    let store_home = fixture.dir("noesora-home");
+    let user_home = fixture.dir("user-home");
+    let empty_bin = fixture.dir("empty-bin");
+    let repo = fixture.dir("workspace/harbor");
+    fs::create_dir_all(repo.join(".git")).expect("fake .git");
+    let nested = fixture.dir("workspace/harbor/src");
+    let setup = output(
+        &mut setup_command(&store_home, &user_home, &repo, &empty_bin)
+            .args(["setup", "--no-agents"]),
+        "setup harbor",
+    );
+    assert_success(&setup, "setup harbor");
+
+    let engine = EngineStore::open(&store_home).expect("open engine store");
+    let parent = engine
+        .upsert_record(&RecordInput {
+            title: "Deploy order".to_owned(),
+            body: "Deploy workers first.".to_owned(),
+            kind: "note".to_owned(),
+            status: "open".to_owned(),
+            project: "harbor".to_owned(),
+            files: Vec::new(),
+        })
+        .expect("create parent record");
+    let parent_id = parent.id.clone();
+    let child = engine
+        .correct_record(
+            &parent_id,
+            &file_sha256(&parent.path),
+            &RecordInput {
+                title: "Deploy order".to_owned(),
+                body: "Deploy database before workers.".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                project: "harbor".to_owned(),
+                files: Vec::new(),
+            },
+        )
+        .expect("correct parent record");
+    fs::remove_file(&parent.path).expect("remove parent file");
+    fs::remove_file(store_home.join("store").join("index.sqlite")).expect("remove derived index");
+
+    let before = snapshot_tree(&store_home);
+    let (out, facts) = json_output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin)
+            .args(["--json", "context", "--facts"]),
+        "context facts unresolved json",
+    );
+    assert_success(&out, "context facts unresolved json");
+    let current = facts["facts"].as_array().expect("current facts");
+    assert_eq!(current.len(), 1, "{facts}");
+    let fact = &current[0];
+    assert_eq!(fact["id"], child.id.as_str());
+    assert_eq!(fact["supersedes"]["id"], parent_id.as_str());
+    assert_eq!(fact["supersedes"]["resolved"], false);
+    assert!(
+        fact["supersedes"]["unresolved_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("missing")),
+        "{fact}"
+    );
+    assert!(fact["history"].as_array().expect("history").is_empty());
+    assert_eq!(fact["passages_available"], false);
+    assert!(
+        fact["passages_note"]
+            .as_str()
+            .is_some_and(|note| note.contains("derived index")),
+        "{fact}"
+    );
+
+    let after = snapshot_tree(&store_home);
+    assert_eq!(before, after, "context --facts must not rebuild the index");
+    assert!(
+        !store_home.join("store").join("index.sqlite").exists(),
+        "derived index must stay absent"
+    );
+
+    let text = output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin)
+            .args(["context", "--facts"]),
+        "context facts unresolved text",
+    );
+    assert_success(&text, "context facts unresolved text");
+    let stdout = String::from_utf8(text.stdout).expect("UTF-8 facts output");
+    assert!(
+        stdout.contains("UNRESOLVED — superseded parent"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Passages: unavailable —"), "{stdout}");
+    assert!(stdout.contains("Superseded chain records (0):"), "{stdout}");
+
+    let (ghost_out, ghost) = json_output(
+        &mut setup_command(&store_home, &user_home, &nested, &empty_bin).args([
+            "--json",
+            "context",
+            "--facts",
+            "--project",
+            "ghosts",
+        ]),
+        "context facts ghosts",
+    );
+    assert_success(&ghost_out, "context facts ghosts");
+    assert_eq!(ghost["initialized"], false);
+    assert!(ghost["profile"].is_null(), "{ghost}");
+    assert!(ghost["facts"].as_array().expect("ghost facts").is_empty());
 }

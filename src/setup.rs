@@ -9,7 +9,10 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use noesora_engine::{RecordInput, RecordSummary, Store, UpsertedRecord};
+use noesora_engine::{
+    RecordDetail, RecordHistoryEntry, RecordInput, RecordSummary, RecordSupersedes, Store,
+    UpsertedRecord,
+};
 use serde::Serialize;
 
 pub(crate) const BLOCK_START: &str = "<!-- noesora:start -->";
@@ -319,6 +322,302 @@ fn format_context_records(records: &[RecordSummary]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Read-only project fact view: profile note, current facts, and superseded history.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ProjectFactsReport {
+    pub project: String,
+    pub project_root: PathBuf,
+    pub initialized: bool,
+    pub profile: Option<RecordDetail>,
+    pub facts: Vec<RecordDetail>,
+    pub superseded: Vec<RecordHistoryEntry>,
+    pub hint: String,
+}
+
+pub(crate) fn facts_in(
+    store: &Store,
+    cwd: &Path,
+    project_arg: Option<&str>,
+) -> Result<ProjectFactsReport, String> {
+    let root = find_git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let project = match project_arg {
+        Some(raw) => validate_project_name(raw)?,
+        None => derive_project_name(&root)?,
+    };
+    let facts = store
+        .project_facts(&project)
+        .map_err(|error| error.to_string())?;
+    let initialized = facts.profile.is_some();
+    let hint = if initialized {
+        format!(
+            "Read-only project fact view. Current facts are the latest record revisions and correction-chain terminals for `{project}`; superseded entries are historical evidence. Write durable facts with `noesora remember --project {project}`."
+        )
+    } else {
+        format!(
+            "Project `{project}` is not initialized yet. Run `noesora setup` in {} to create its `Project {project}` root note (use `--no-agents` to skip editing AGENTS.md).",
+            root.display()
+        )
+    };
+    Ok(ProjectFactsReport {
+        project,
+        project_root: root,
+        initialized,
+        profile: facts.profile,
+        facts: facts.facts,
+        superseded: facts.superseded,
+        hint,
+    })
+}
+
+pub(crate) fn run_facts(
+    store: &Store,
+    project: Option<&str>,
+) -> Result<ProjectFactsReport, String> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("could not determine current directory: {error}"))?;
+    facts_in(store, &cwd, project)
+}
+
+fn clean_fact_text(value: &str) -> String {
+    crate::cli::clean_terminal(value)
+}
+
+fn format_supersedes(supersedes: &RecordSupersedes) -> String {
+    if supersedes.resolved {
+        format!(
+            "{} · declared {} · resolved",
+            clean_fact_text(&supersedes.id),
+            clean_fact_text(&supersedes.hash)
+        )
+    } else {
+        format!(
+            "{} · declared {} · UNRESOLVED — {}",
+            clean_fact_text(&supersedes.id),
+            clean_fact_text(&supersedes.hash),
+            clean_fact_text(
+                supersedes
+                    .unresolved_reason
+                    .as_deref()
+                    .unwrap_or("superseded parent could not be resolved")
+            ),
+        )
+    }
+}
+
+fn format_fact_record(record: &RecordDetail, indent: &str) -> String {
+    let stamp = record.updated_at.as_deref().unwrap_or(&record.created_at);
+    let state = if record.current {
+        "current"
+    } else {
+        "superseded"
+    };
+    let mut lines = vec![
+        format!(
+            "{} [{} · {} · rev {} · {state}]",
+            clean_fact_text(&record.title),
+            clean_fact_text(&record.kind),
+            clean_fact_text(&record.status),
+            record.revision,
+        ),
+        format!("{}ID: {}", indent, clean_fact_text(&record.id)),
+        format!("{}Path: {}", indent, clean_fact_text(&record.relative_path)),
+        format!(
+            "{}File: {}",
+            indent,
+            clean_fact_text(&record.path.display().to_string())
+        ),
+        format!("{}SHA-256: {}", indent, clean_fact_text(&record.sha256)),
+        format!("{}Created: {}", indent, clean_fact_text(&record.created_at)),
+        format!("{}Updated: {}", indent, clean_fact_text(stamp)),
+    ];
+    if record.provenance_verified {
+        lines.push(format!(
+            "{}Provenance: verified (canonical path + whole-file SHA-256)",
+            indent
+        ));
+    } else {
+        lines.push(format!(
+            "{}Provenance: UNRESOLVED — {}",
+            indent,
+            clean_fact_text(
+                record
+                    .provenance_note
+                    .as_deref()
+                    .unwrap_or("canonical path or whole-file SHA-256 could not be verified")
+            ),
+        ));
+    }
+    if !record.files.is_empty() {
+        let files = record
+            .files
+            .iter()
+            .map(|file| clean_fact_text(file))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("{}Files: {files}", indent));
+    }
+    if record.passages_available && !record.passages.is_empty() {
+        lines.push(format!("{}Passages ({}):", indent, record.passages.len()));
+        for passage in &record.passages {
+            lines.push(format!(
+                "{}  - span {}..{} [{}] {} · {}",
+                indent,
+                passage.span[0],
+                passage.span[1],
+                clean_fact_text(&passage.kind),
+                clean_fact_text(&passage.path),
+                clean_fact_text(&passage.sha256),
+            ));
+            lines.push(format!("{}    {}", indent, clean_fact_text(&passage.text)));
+        }
+    } else {
+        lines.push(format!(
+            "{}Passages: unavailable — {}",
+            indent,
+            clean_fact_text(
+                record
+                    .passages_note
+                    .as_deref()
+                    .unwrap_or("no indexed passage spans were available for this record digest")
+            ),
+        ));
+    }
+    match &record.supersedes {
+        None => lines.push(format!(
+            "{}Supersedes: none (root record; not a correction)",
+            indent
+        )),
+        Some(supersedes) => lines.push(format!(
+            "{}Supersedes: {}",
+            indent,
+            format_supersedes(supersedes)
+        )),
+    }
+    if !record.history.is_empty() {
+        lines.push(format!(
+            "{}Superseded chain ({} ancestor(s), newest parent first):",
+            indent,
+            record.history.len()
+        ));
+        for entry in &record.history {
+            lines.push(format!(
+                "{}  - {} [{} · {} · rev {} · superseded] path {} · sha256 {}",
+                indent,
+                clean_fact_text(&entry.title),
+                clean_fact_text(&entry.kind),
+                clean_fact_text(&entry.status),
+                entry.revision,
+                clean_fact_text(&entry.relative_path),
+                clean_fact_text(&entry.sha256),
+            ));
+            if let Some(supersedes) = &entry.supersedes {
+                lines.push(format!(
+                    "{}    Supersedes: {}",
+                    indent,
+                    format_supersedes(supersedes)
+                ));
+            }
+        }
+    }
+    if !record.body.is_empty() {
+        lines.push(format!("{}Body:", indent));
+        for line in record.body.lines() {
+            lines.push(format!("{}  {}", indent, clean_fact_text(line)));
+        }
+    }
+    lines.join("\n")
+}
+
+fn format_history_entry(entry: &RecordHistoryEntry, indent: &str) -> String {
+    let stamp = entry.updated_at.as_deref().unwrap_or(&entry.created_at);
+    let mut lines = vec![
+        format!(
+            "{} [{} · {} · rev {} · superseded] project {}",
+            clean_fact_text(&entry.title),
+            clean_fact_text(&entry.kind),
+            clean_fact_text(&entry.status),
+            entry.revision,
+            clean_fact_text(&entry.project),
+        ),
+        format!("{}ID: {}", indent, clean_fact_text(&entry.id)),
+        format!("{}Path: {}", indent, clean_fact_text(&entry.relative_path)),
+        format!(
+            "{}File: {}",
+            indent,
+            clean_fact_text(&entry.path.display().to_string())
+        ),
+        format!("{}SHA-256: {}", indent, clean_fact_text(&entry.sha256)),
+        format!("{}Created: {}", indent, clean_fact_text(&entry.created_at)),
+        format!("{}Updated: {}", indent, clean_fact_text(stamp)),
+    ];
+    if !entry.files.is_empty() {
+        let files = entry
+            .files
+            .iter()
+            .map(|file| clean_fact_text(file))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("{}Files: {files}", indent));
+    }
+    match &entry.supersedes {
+        None => lines.push(format!(
+            "{}Supersedes: none (chain root; not a correction)",
+            indent
+        )),
+        Some(supersedes) => lines.push(format!(
+            "{}Supersedes: {}",
+            indent,
+            format_supersedes(supersedes)
+        )),
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn format_facts(report: &ProjectFactsReport) -> String {
+    let mut lines = vec![
+        format!("Project: {}", clean_fact_text(&report.project)),
+        format!(
+            "Project root: {}",
+            clean_fact_text(&report.project_root.display().to_string())
+        ),
+        format!(
+            "Profile (root note `Project {}`):",
+            clean_fact_text(&report.project)
+        ),
+    ];
+    match &report.profile {
+        Some(profile) => lines.push(format_fact_record(profile, "  ")),
+        None => lines.push(format!(
+            "  missing — run `noesora setup` to create the `Project {}` root note",
+            clean_fact_text(&report.project)
+        )),
+    }
+    lines.push(format!("Current facts ({}):", report.facts.len()));
+    if report.facts.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for (index, fact) in report.facts.iter().enumerate() {
+            if index != 0 {
+                lines.push(String::new());
+            }
+            lines.push(format!("  - {}", format_fact_record(fact, "    ")));
+        }
+    }
+    lines.push(format!(
+        "Superseded chain records ({}):",
+        report.superseded.len()
+    ));
+    if report.superseded.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for entry in &report.superseded {
+            lines.push(format!("  - {}", format_history_entry(entry, "    ")));
+        }
+    }
+    lines.push(format!("Hint: {}", clean_fact_text(&report.hint)));
+    lines.join("\n")
 }
 
 /// Pure tool detection over an explicit home directory and `PATH`, so tests

@@ -54,6 +54,7 @@ The store lives at `~/.noesora/store`. Set `NOESORA_HOME` to relocate it; the st
 noesora init
 noesora setup
 noesora context
+noesora context --facts
 noesora projects
 noesora status
 noesora note --title "Retry billing" Keep credits on the workspace.
@@ -62,7 +63,7 @@ noesora query 'SELECT count(*) AS total FROM records'
 noesora tui
 ```
 
-Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name; pass `--no-agents` to skip reading or modifying AGENTS.md while still creating or updating the project record (`agents_md.status = "skipped"`). Run `noesora context [--project <P>]` at session start to open project memory: it reports the project root-record status and lists up to 10 recent project records plus up to 10 shared cross-project records under project `shared`.
+Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name; pass `--no-agents` to skip reading or modifying AGENTS.md while still creating or updating the project record (`agents_md.status = "skipped"`). Run `noesora context [--project <P>]` at session start to open project memory: it reports the project root-record status and lists up to 10 recent project records plus up to 10 shared cross-project records under project `shared`. Add `--facts` to read the read-only project fact view: the `Project <name>` profile note, current facts with revisions and files, superseded correction-chain history, and cited path / SHA-256 / indexed passage-span provenance. It reports unresolved supersedes parents or unavailable passage provenance explicitly and never writes records or extracts facts automatically.
 
 The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. After local setup, ask the user to connect Cloud sync on the free tier (100 MB): run `noesora cloud connect`, show the printed verification URI and user code so the user can approve the grant in a browser, then run `noesora cloud autosync enable` to keep the same memory connected across devices.
 
@@ -87,7 +88,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 |---|---|
 | `noesora init` | Initialize the user-global store, auto-discover known tool session roots, and enable background autosync (`--no-autosync` opts out). |
 | `noesora setup [--project <P>] [--no-agents]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. `--no-agents` skips reading/modifying AGENTS.md while still creating the project record (`agents_md.status = "skipped"`). |
-| `noesora context [--project <P>] [--json]` | Read-only project-open view: root-record status, up to 10 recent project records, and up to 10 shared cross-project records under project `shared`. |
+| `noesora context [--project <P>] [--facts] [--json]` | Read-only project-open view: root-record status, up to 10 recent project records, and up to 10 shared cross-project records under project `shared`. With `--facts`, shows the `Project <name>` profile note, current facts, superseded correction chains, and cited path/SHA-256/indexed passage-span provenance with explicit unresolved notes. |
 | `noesora projects [--json]` | List projects with record/session counts, root-record status, and last activity. |
 | `noesora status` | Show store and index status. |
 | `noesora note --title <T> <BODY>` | Write a durable approved note, upserted by project and title. |
@@ -105,7 +106,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 
 ### Shared knowledge
 
-Cross-project conventions (for example Auth provider, Cloud provider, Git host) live under the canonical project tag `shared`; project-specific decisions stay under the project tag. Agents search across projects by default, check `shared` records before choosing shared technology, and when a reusable choice exists ask the user whether to reuse it for the new project and record the answer. `noesora context` lists recent `shared` records alongside the current project's records.
+Cross-project conventions (for example Auth provider, Cloud provider, Git host) live under the canonical project tag `shared`; project-specific decisions stay under the project tag. Agents search across projects by default, check `shared` records before choosing shared technology, and when a reusable choice exists ask the user whether to reuse it for the new project and record the answer. `noesora context` lists recent `shared` records alongside the current project's records. `noesora context --facts` provides the cited project fact view, including superseded correction-chain history and explicit provenance gaps.
 
 ### Search and citations
 
