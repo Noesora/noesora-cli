@@ -30,7 +30,7 @@ curl -fsSL https://noesora.xyz/setup.md
 
 The setup guide installs the CLI, the agent skill, and the MCP server, then offers to connect Noesora Cloud (free tier, 100 MB) as the default setup step. You can sign in or create an account with Google, GitHub, or Apple.
 
-Prebuilt CLI binaries are in beta for macOS on Apple Silicon. On other platforms, use remote MCP. To build from source instead, see [Development](#development).
+Prebuilt CLI binaries are in beta for macOS (Apple Silicon and Intel), Linux x86_64, and Windows x86_64, published to the latest GitHub release. On any other platform, use remote MCP. To build from source instead, see [Development](#development).
 
 For per-tool MCP configuration snippets and the full command surface, see [`docs/agent-guide.md`](docs/agent-guide.md).
 
@@ -228,5 +228,5 @@ Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not post ex
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Releases are automated by `.github/workflows/release.yml`, which runs on every push to `main`. If a GitHub release for the `Cargo.toml` version already exists, the run exits without publishing. Otherwise it checks out the pinned private engine using the `NOESORA_ENGINE_TOKEN` secret, runs the checks, packages the release assets, and publishes `v<version>`. Installation links point at `/releases/latest/download`.
+Releases are automated by `.github/workflows/release.yml`, which runs on every push to `main`. If a GitHub release for the `Cargo.toml` version already exists, the run exits without publishing. Otherwise it checks out the pinned private engine using the `NOESORA_ENGINE_TOKEN` secret, runs the checks, builds the matrix targets (macOS Apple Silicon, macOS Intel, Linux x86_64, Windows x86_64), publishes all four assets plus a combined `SHA256SUMS` checksum file, and publishes `v<version>`. Installation links point at `/releases/latest/download`.
 

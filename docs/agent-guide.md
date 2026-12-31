@@ -14,9 +14,10 @@ Use the setup guide:
 curl -fsSL https://noesora.xyz/setup.md
 ```
 
-The guide installs the prebuilt CLI on macOS on Apple Silicon, installs the
-skill, wires MCP, and asks the user before connecting Noesora Cloud. On other
-platforms, use the remote Cloud MCP server at `https://mcp.noesora.xyz/v1`.
+The guide installs the prebuilt CLI on macOS (Apple Silicon and Intel), Linux
+x86_64, and Windows x86_64, installs the skill, wires MCP, and asks the user
+before connecting Noesora Cloud. On unsupported platforms, use the remote Cloud
+MCP server at `https://mcp.noesora.xyz/v1`.
 
 Source build (requires the private sibling engine):
 
