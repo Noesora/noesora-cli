@@ -1,0 +1,197 @@
+name: Release CLI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cli-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release_exists: ${{ steps.version.outputs.release_exists }}
+    steps:
+      - name: Check out package manifest
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: noesora-cli
+          persist-credentials: false
+      - name: Determine version and release state
+        id: version
+        working-directory: noesora-cli
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" >/dev/null 2>&1; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            echo "v$version already has a GitHub release; nothing to publish."
+          else
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "v$version has no GitHub release; release job required."
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.release_exists == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            target: aarch64-apple-darwin
+            asset: noesora-aarch64-apple-darwin
+            ext: ""
+          - runner: macos-26-intel
+            target: x86_64-apple-darwin
+            asset: noesora-x86_64-apple-darwin
+            ext: ""
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: noesora-x86_64-unknown-linux-gnu
+            ext: ""
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: noesora-x86_64-pc-windows-msvc.exe
+            ext: ".exe"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      ENGINE_TOKEN: ${{ secrets.NOESORA_ENGINE_TOKEN }}
+    steps:
+      - name: Check out CLI
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: noesora-cli
+          persist-credentials: false
+      - name: Require private engine read token
+        shell: bash
+        run: |
+          if [ -z "$ENGINE_TOKEN" ]; then
+            echo "::error::Add the NOESORA_ENGINE_TOKEN repository secret with read access to Noesora/noesora-engine."
+            exit 1
+          fi
+      - name: Read pinned engine revision
+        id: engine
+        shell: bash
+        working-directory: noesora-cli
+        run: |
+          revision="$(tr -d '[:space:]' < .github/engine-revision)"
+          test "${#revision}" -eq 40
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Check out pinned engine
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Noesora/noesora-engine
+          ref: ${{ steps.engine.outputs.revision }}
+          path: noesora-engine
+          token: ${{ secrets.NOESORA_ENGINE_TOKEN }}
+          persist-credentials: false
+      - name: Confirm engine commit
+        shell: bash
+        env:
+          ENGINE_SHA: ${{ steps.engine.outputs.revision }}
+        run: test "$(git -C noesora-engine rev-parse HEAD)" = "$ENGINE_SHA"
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+          rustup default stable
+      - name: Verify, build, and package release
+        shell: bash
+        working-directory: noesora-cli
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET: ${{ matrix.asset }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          cargo fmt --check
+          cargo test --locked
+          cargo build --release --locked --target "$TARGET"
+          binary="target/$TARGET/release/noesora$EXT"
+          test -f "$binary"
+          "$binary" --version
+          out="$GITHUB_WORKSPACE/release-out"
+          rm -rf "$out"
+          mkdir -p "$out"
+          cp "$binary" "$out/$ASSET"
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            chmod +x "$out/$ASSET"
+          fi
+          scripts/package-release.sh "$binary" "$out" "$ASSET"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            (cd "$out" && sha256sum "$ASSET" > "$ASSET.sha256")
+          else
+            (cd "$out" && shasum -a 256 "$ASSET" > "$ASSET.sha256")
+          fi
+      - name: Upload release files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: release-out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    if: needs.check.outputs.release_exists == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Assemble and verify checksums
+        shell: bash
+        run: |
+          cd release-assets
+          cat *.sha256 > SHA256SUMS
+          rm -f *.sha256
+          sort -k2 SHA256SUMS -o SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -lh
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            printf 'CLI release built from main at %s.\n\n' "$GITHUB_SHA"
+            cat <<'EOF'
+          ### Prebuilt CLI binaries
+
+          - macOS Apple Silicon: `noesora-aarch64-apple-darwin`
+          - macOS Intel: `noesora-x86_64-apple-darwin`
+          - Linux x86_64: `noesora-x86_64-unknown-linux-gnu`
+          - Windows x86_64: `noesora-x86_64-pc-windows-msvc.exe`
+
+          `SHA256SUMS` covers every binary. Verify it before installation. The setup guide is at https://noesora.xyz/setup.md.
+
+          Each `.tar.gz` bundle carries the binary, LICENSE, and NOTICE.
+          EOF
+            printf '\n`noesora --version` prints `noesora %s`.\n' "$VERSION"
+          } > "$notes"
+          gh release create "v$VERSION" \
+            release-assets/* \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --notes-file "$notes"
