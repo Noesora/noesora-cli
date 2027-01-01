@@ -694,7 +694,7 @@ pub(crate) fn access_token_for(
     Ok(tokens.access_token)
 }
 
-fn login_required() -> CloudError {
+pub(super) fn login_required() -> CloudError {
     CloudError::new(
         "CLOUD_LOGIN_REQUIRED",
         "Cloud is not connected. Run `noesora cloud connect` first.",
