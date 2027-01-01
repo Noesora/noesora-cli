@@ -6,8 +6,9 @@ use serde_json::{json, Value};
 
 use super::agent::{self, AgentCommand, AgentCredential, AgentStore};
 use super::api::CloudApi;
+use super::auth::{self, CredentialStore, MemoryCredentialStore};
 use super::task::{self, TaskArgs};
-use super::test_support::{TestReply, TestServer};
+use super::test_support::{TempStore, TestReply, TestServer};
 use super::{CloudError, CloudOutput};
 
 const AGENT: &str = "agt_18783267-d327-4b9d-bfa7-1705f2f9f26d";
@@ -16,11 +17,12 @@ const TASK: &str = "tsk_c57c1604-a3d7-440f-b387-c9bf0175aaf8";
 const APPROVAL: &str = "apr_d119991f-8c1b-4a26-bef4-a439fe3d0cc0";
 const TOKEN: &str = "test-agent-token-01234567890123456789012345";
 const HUMAN: &str = "test-human-token";
+const ACCOUNT: &str = "user_registered";
 const EXPIRES: &str = "2027-01-02T00:00:00Z";
 const REVISION: &str = "sha256:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
 
 #[derive(Default)]
-struct MemoryAgentStore(RefCell<HashMap<String, AgentCredential>>);
+pub(super) struct MemoryAgentStore(RefCell<HashMap<String, AgentCredential>>);
 
 impl AgentStore for MemoryAgentStore {
     fn load(&self, origin: &str) -> Result<Option<AgentCredential>, CloudError> {
@@ -44,6 +46,7 @@ fn install_agent(credentials: &MemoryAgentStore, origin: &str, agent_id: &str) {
     credentials
         .save(&AgentCredential {
             api_origin: origin.to_owned(),
+            account_id: Some(ACCOUNT.to_owned()),
             agent_id: agent_id.to_owned(),
             device_id: DEVICE.to_owned(),
             token: TOKEN.to_owned(),
@@ -96,9 +99,14 @@ fn no_content() -> TestReply {
     }
 }
 
+fn identity(user_id: &str) -> TestReply {
+    TestReply::json(json!({"schema": "noesora.identity/v1", "user_id": user_id, "org_id": null}))
+}
+
 #[test]
 fn agent_registration_lists_and_revokes_only_the_matching_local_credential() {
     let server = TestServer::start(vec![
+        identity(ACCOUNT),
         registration(TOKEN),
         agent_list(true),
         no_content(),
@@ -112,6 +120,7 @@ fn agent_registration_lists_and_revokes_only_the_matching_local_credential() {
     install_agent(&credentials, other_origin, AGENT);
     let register = agent::execute(register_command(), &api, HUMAN, &credentials).unwrap();
     let saved = credentials.load(api.origin()).unwrap().unwrap();
+    assert_eq!(saved.account_id.as_deref(), Some(ACCOUNT));
     assert_eq!(
         (
             saved.agent_id.as_str(),
@@ -154,6 +163,7 @@ fn agent_registration_lists_and_revokes_only_the_matching_local_credential() {
             .map(|req| (req.method.as_str(), req.path.as_str()))
             .collect::<Vec<_>>(),
         [
+            ("GET", "/v1/me"),
             ("POST", "/v1/me/agents"),
             ("GET", "/v1/me/agents"),
             ("DELETE", &format!("/v1/me/agents/{other_agent}")),
@@ -165,7 +175,7 @@ fn agent_registration_lists_and_revokes_only_the_matching_local_credential() {
         .iter()
         .all(|req| req.headers["authorization"] == format!("Bearer {HUMAN}")));
     assert_eq!(
-        serde_json::from_slice::<Value>(&requests[0].body).unwrap(),
+        serde_json::from_slice::<Value>(&requests[1].body).unwrap(),
         json!({
             "schema": "noesora.memory-harness.agent-registration-request/v1", "label": "Build agent",
             "harness": "codex", "runtime_version": "0.1", "device": {"name": "devbox", "platform": "test/arch"},
@@ -175,7 +185,7 @@ fn agent_registration_lists_and_revokes_only_the_matching_local_credential() {
 
 #[test]
 fn invalid_registration_response_does_not_store_or_surface_a_token() {
-    let server = TestServer::start(vec![registration("invalid-test-token")]);
+    let server = TestServer::start(vec![identity(ACCOUNT), registration("invalid-test-token")]);
     let api = CloudApi::new(&server.origin).unwrap();
     let credentials = MemoryAgentStore::default();
     let error = agent::execute(register_command(), &api, HUMAN, &credentials).unwrap_err();
@@ -227,13 +237,21 @@ fn tasks_use_the_scoped_api_and_replay_claim_with_an_identical_body() {
     let server = TestServer::start(vec![
         TestReply::status_json(201, open.clone()),
         TestReply::json(open.clone()),
+        identity(ACCOUNT),
         task_list(vec![open.clone()]),
+        identity(ACCOUNT),
         task_list(vec![]),
+        identity(ACCOUNT),
         TestReply::json(claimed.clone()),
+        identity(ACCOUNT),
         TestReply::json(claimed.clone()),
+        identity(ACCOUNT),
         TestReply::json(claimed),
+        identity(ACCOUNT),
         TestReply::json(task_view("done", 1)),
+        identity(ACCOUNT),
         TestReply::status_json(201, approval),
+        identity(ACCOUNT),
         TestReply::json(task_view("done", 1)),
     ]);
     let api = CloudApi::new(&server.origin).unwrap();
@@ -266,12 +284,7 @@ fn tasks_use_the_scoped_api_and_replay_claim_with_an_identical_body() {
     )
     .unwrap();
     assert!(show.text.contains("Body: Build the commands"));
-    let run = |args: &[&str]| {
-        run_task(&api, &credentials, args, || {
-            panic!("agent commands must not fetch human credentials")
-        })
-        .unwrap()
-    };
+    let run = |args: &[&str]| run_task(&api, &credentials, args, human).unwrap();
     let list = run(&["list"]);
     assert_eq!(list.payload["tasks"][0], open);
     assert!(list.text.contains("Ship commands"));
@@ -331,7 +344,14 @@ fn tasks_use_the_scoped_api_and_replay_claim_with_an_identical_body() {
         "--summary",
         "No citations",
     ]);
-    let requests = server.finish();
+    let (identities, requests): (Vec<_>, Vec<_>) = server
+        .finish()
+        .into_iter()
+        .partition(|req| req.path == "/v1/me");
+    assert_eq!(identities.len(), 8);
+    assert!(identities.iter().all(
+        |req| req.method == "GET" && req.headers["authorization"] == format!("Bearer {HUMAN}")
+    ));
     assert_eq!(
         requests
             .iter()
@@ -396,10 +416,12 @@ fn tasks_use_the_scoped_api_and_replay_claim_with_an_identical_body() {
 #[test]
 fn task_auth_and_conflict_errors_guide_recovery_without_fallback() {
     let server = TestServer::start(vec![
+        identity(ACCOUNT),
         TestReply::status_json(
             409,
             json!({"schema": "noesora.error/v1", "code": "OBJECT_ID_CONFLICT", "message": "The task epoch is stale."}),
         ),
+        identity(ACCOUNT),
         TestReply::status_json(
             401,
             json!({"schema": "noesora.error/v1", "code": "AUTHENTICATION_REQUIRED", "message": "Authentication is required."}),
@@ -425,6 +447,8 @@ fn task_auth_and_conflict_errors_guide_recovery_without_fallback() {
         "AGENT_AUTH_REQUIRED"
     );
     install_agent(&credentials, api.origin(), AGENT);
+    let run =
+        |args: &[&str]| run_task(&api, &credentials, args, || Ok(HUMAN.to_owned())).unwrap_err();
     let stale = run(&["renew", TASK, "--epoch", "0"]);
     let revoked = run(&["list"]);
     assert_eq!(stale.json()["http_status"], 409);
@@ -447,5 +471,112 @@ fn task_auth_and_conflict_errors_guide_recovery_without_fallback() {
         super::emit_error(false, revoked),
         std::process::ExitCode::from(2)
     );
-    assert_eq!(server.finish().len(), 2);
+    assert_eq!(server.finish().len(), 4);
+}
+
+#[test]
+fn stale_agent_binding_never_sends_a_task_request_for_a_different_account() {
+    let server = TestServer::start((0..5).map(|_| identity("user_other")).collect());
+    let api = CloudApi::new(&server.origin).unwrap();
+    let credentials = MemoryAgentStore::default();
+    install_agent(&credentials, api.origin(), AGENT);
+    for args in [
+        &["list"][..],
+        &["show", TASK],
+        &["create", "--project", "cli", "--title", "new"],
+        &["list", "--auth", "agent"],
+        &["claim", TASK],
+    ] {
+        let error = run_task(&api, &credentials, args, || Ok(HUMAN.to_owned())).unwrap_err();
+        assert_eq!(error.code, "AGENT_ACCOUNT_MISMATCH");
+        assert!(error.message.contains("noesora agent register"));
+    }
+
+    let error = run_task(&api, &credentials, &["list"], || {
+        Err(super::auth::login_required())
+    })
+    .unwrap_err();
+    assert_eq!(error.code, "CLOUD_LOGIN_REQUIRED");
+
+    let legacy: AgentCredential = serde_json::from_value(json!({
+        "api_origin": api.origin(), "agent_id": AGENT, "device_id": DEVICE, "token": TOKEN
+    }))
+    .unwrap();
+    credentials.save(&legacy).unwrap();
+    let error = run_task(&api, &credentials, &["list"], || {
+        panic!("unbound credentials must be rejected immediately")
+    })
+    .unwrap_err();
+    assert_eq!(error.code, "AGENT_ACCOUNT_MISMATCH");
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(
+        |req| req.path == "/v1/me" && req.headers["authorization"] == format!("Bearer {HUMAN}")
+    ));
+}
+
+#[test]
+fn cloud_logout_attempts_agent_revocation_before_oauth_and_always_clears_local_agent() {
+    for (reply, expected) in [
+        (no_content(), "revoked"),
+        (
+            TestReply::status_json(503, json!({"code": "SERVICE_UNAVAILABLE"})),
+            "failed",
+        ),
+    ] {
+        let server = TestServer::start(vec![reply, TestReply::status_json(503, json!({}))]);
+        let temp = TempStore::new();
+        let account = auth::test_account(&server.origin);
+        let human = MemoryCredentialStore::default();
+        auth::save_account(&temp.store, &account).unwrap();
+        human
+            .save(
+                &server.origin,
+                &auth::test_tokens(&account, HUMAN, u64::MAX, None),
+            )
+            .unwrap();
+        let agents = MemoryAgentStore::default();
+        install_agent(&agents, &server.origin, AGENT);
+        install_agent(&agents, "https://other.example", AGENT);
+
+        let result = auth::logout_with(&temp.store, &human, &agents, true).unwrap();
+        assert!(agents.load(&server.origin).unwrap().is_none());
+        assert!(human.load(&server.origin).unwrap().is_none());
+        assert!(agents.load("https://other.example").unwrap().is_some());
+        assert_eq!(result.payload["agent_remote_revocation"], expected);
+        if expected == "failed" {
+            let warning = result.payload["agent_revocation_warning"].as_str().unwrap();
+            assert!(warning.contains("remote revocation was not confirmed"));
+            assert_eq!(result.diagnostics, [warning]);
+        } else {
+            assert!(result.diagnostics.is_empty());
+        }
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].path, format!("/v1/me/agents/{AGENT}"));
+        assert!(requests[0].headers["authorization"] == format!("Bearer {HUMAN}"));
+        assert_eq!(requests[1].path, "/.well-known/openid-configuration");
+    }
+}
+
+#[test]
+fn cloud_logout_without_a_human_token_still_clears_local_agent_and_warns() {
+    let server = TestServer::start(vec![]);
+    let temp = TempStore::new();
+    auth::save_account(&temp.store, &auth::test_account(&server.origin)).unwrap();
+    let agents = MemoryAgentStore::default();
+    install_agent(&agents, &server.origin, AGENT);
+    let result = auth::logout_with(
+        &temp.store,
+        &MemoryCredentialStore::default(),
+        &agents,
+        true,
+    )
+    .unwrap();
+    assert!(agents.load(&server.origin).unwrap().is_none());
+    assert_eq!(result.payload["agent_remote_revocation"], "unavailable");
+    assert!(result.diagnostics[0].contains("remote revocation was not confirmed"));
+    assert!(server.finish().is_empty());
 }

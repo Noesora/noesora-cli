@@ -36,6 +36,8 @@ pub(crate) enum AgentCommand {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct AgentCredential {
     pub(super) api_origin: String,
+    #[serde(default)]
+    pub(super) account_id: Option<String>,
     pub(super) agent_id: String,
     pub(super) device_id: String,
     pub(super) token: String,
@@ -144,6 +146,7 @@ pub(super) fn execute(
             if let Some(version) = runtime_version {
                 body["runtime_version"] = json!(version);
             }
+            let account_id = api.human_account_id(human_token)?;
             let reply = api.harness_request(
                 Method::POST,
                 &agents,
@@ -161,6 +164,7 @@ pub(super) fn execute(
             }
             credentials.save(&AgentCredential {
                 api_origin: api.origin().to_owned(),
+                account_id: Some(account_id),
                 agent_id: agent_id.to_owned(),
                 device_id: device_id.to_owned(),
                 token: token.to_owned(),
@@ -200,14 +204,7 @@ pub(super) fn execute(
             Ok(CloudOutput::success("agent list", reply, text))
         }
         AgentCommand::Revoke { agent_id } => {
-            api.harness_request(
-                Method::DELETE,
-                &["v1", "me", "agents", &agent_id],
-                None,
-                human_token,
-                None,
-                204,
-            )?;
+            revoke_remote(api, human_token, &agent_id)?;
             let clear = (|| {
                 if credentials
                     .load(api.origin())?
@@ -228,6 +225,22 @@ pub(super) fn execute(
             ))
         }
     }
+}
+
+pub(super) fn revoke_remote(
+    api: &CloudApi,
+    human_token: &str,
+    agent_id: &str,
+) -> Result<(), CloudError> {
+    api.harness_request(
+        Method::DELETE,
+        &["v1", "me", "agents", agent_id],
+        None,
+        human_token,
+        None,
+        204,
+    )?;
+    Ok(())
 }
 
 fn hostname() -> Result<String, CloudError> {

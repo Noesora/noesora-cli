@@ -14,7 +14,7 @@ const TASK_SCHEMA: &str = "noesora.memory-harness.task/v1";
 
 #[derive(Args)]
 pub(crate) struct TaskArgs {
-    /// Auto uses the registered agent when available, otherwise the signed-in human.
+    /// Auto uses a registered agent for the signed-in account when available, otherwise the human.
     #[arg(long, global = true, value_enum, default_value = "auto")]
     auth: AuthMode,
     #[command(subcommand)]
@@ -159,7 +159,14 @@ pub(super) fn execute(
         )),
         AuthMode::Human => ("me", human_token()?),
         mode => match credentials.load(api.origin())? {
-            Some(credential) => ("agent", credential.token),
+            Some(credential) => {
+                let account_id = credential.account_id.as_deref().ok_or_else(agent_account_mismatch)?;
+                let token = human_token()?;
+                if api.human_account_id(&token)? != account_id {
+                    return Err(agent_account_mismatch());
+                }
+                ("agent", credential.token)
+            }
             None if agent_only || matches!(mode, AuthMode::Agent) => return Err(CloudError::new(
                 "AGENT_LOGIN_REQUIRED", "No agent token is stored for this Cloud origin. Run `noesora agent register` first.",
             )),
@@ -180,6 +187,13 @@ pub(super) fn execute(
         }
         err
     })
+}
+
+fn agent_account_mismatch() -> CloudError {
+    CloudError::new(
+        "AGENT_ACCOUNT_MISMATCH",
+        "The stored agent credential is not bound to the signed-in Cloud account. Run `noesora agent register` to register an agent for this account.",
+    )
 }
 
 fn request(

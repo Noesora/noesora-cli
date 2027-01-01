@@ -208,6 +208,19 @@ impl CloudApi {
         self.get_json("/v1/me/billing", Some(token))
     }
 
+    pub(super) fn human_account_id(&self, token: &str) -> Result<String, CloudError> {
+        let reply = self.get_json("/v1/me", Some(token))?;
+        if reply["schema"] == "noesora.identity/v1" {
+            if let Some(id) = reply["user_id"].as_str().filter(|id| !id.trim().is_empty()) {
+                return Ok(id.to_owned());
+            }
+        }
+        Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "Cloud returned an invalid identity response.",
+        ))
+    }
+
     pub(crate) fn list_organizations(
         &self,
         token: &str,

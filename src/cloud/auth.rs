@@ -11,6 +11,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::agent::{self, AgentStore, OsAgentStore};
 use super::api::{self, AuthMetadata, CloudApi};
 use super::local;
 use super::{CloudError, CloudOutput, API_ORIGIN_ENV, DEFAULT_API_ORIGIN};
@@ -606,12 +607,13 @@ where
 }
 
 pub(crate) fn logout(store: &Store) -> Result<CloudOutput, CloudError> {
-    logout_with(store, &OsCredentialStore, true)
+    logout_with(store, &OsCredentialStore, &OsAgentStore, true)
 }
 
-fn logout_with(
+pub(super) fn logout_with(
     store: &Store,
     credentials: &dyn CredentialStore,
+    agents: &dyn AgentStore,
     attempt_revocation: bool,
 ) -> Result<CloudOutput, CloudError> {
     let Some(account) = load_account(store)? else {
@@ -623,6 +625,8 @@ fn logout_with(
             "Cloud: not connected.",
         ));
     };
+    let (agent_revocation, agent_warning) =
+        logout_agent(&account, credentials, agents, attempt_revocation)?;
     // A corrupted credential must not prevent logout from removing it.
     let tokens = credentials.load(&account.api_origin).ok().flatten();
     let mut remote_revocation = "not_attempted";
@@ -666,7 +670,7 @@ fn logout_with(
     local::remove_account(store)?;
     let _ = super::sync::clear_sync_state(store);
     let _ = super::brain_state::clear(store);
-    Ok(CloudOutput::success(
+    let mut output = CloudOutput::success(
         "cloud logout",
         json!({
             "connected": false,
@@ -674,7 +678,40 @@ fn logout_with(
             "local_records_retained": true,
         }),
         "Cloud credential and account metadata removed. Local records were not changed.",
-    ))
+    );
+    output.payload["agent_remote_revocation"] = json!(agent_revocation);
+    if let Some(warning) = agent_warning {
+        output.payload["agent_revocation_warning"] = json!(warning);
+        output.diagnostics.push(warning.to_owned());
+    }
+    Ok(output)
+}
+
+fn logout_agent(
+    account: &CloudAccountV1,
+    credentials: &dyn CredentialStore,
+    agents: &dyn AgentStore,
+    attempt_revocation: bool,
+) -> Result<(&'static str, Option<&'static str>), CloudError> {
+    let origin = &account.api_origin;
+    let revocation = match agents.load(origin) {
+        Ok(None) => return Ok(("not_needed", None)),
+        Ok(Some(agent)) if attempt_revocation => match access_token_for(credentials, account) {
+            Ok(token) => match CloudApi::new(origin)
+                .and_then(|api| agent::revoke_remote(&api, &token, &agent.agent_id))
+            {
+                Ok(()) => "revoked",
+                Err(_) => "failed",
+            },
+            Err(_) => "unavailable",
+        },
+        Ok(Some(_)) | Err(_) => "unavailable",
+    };
+    agents.remove(origin)?;
+    let warning = (revocation != "revoked").then_some(
+        "The local agent credential was removed, but remote revocation was not confirmed. Sign in and use `noesora agent list` and `noesora agent revoke` to revoke the agent.",
+    );
+    Ok((revocation, warning))
 }
 
 pub(crate) fn authenticated_token(store: &Store) -> Result<(CloudAccountV1, String), CloudError> {
@@ -1794,7 +1831,13 @@ mod tests {
         let connected = status_with_fetch(&temp.store, &credentials, offline_billing)
             .expect("status while connected");
         assert_eq!(connected.payload["connected"], true);
-        let output = logout_with(&temp.store, &credentials, false).expect("logout");
+        let output = logout_with(
+            &temp.store,
+            &credentials,
+            &super::super::harness_tests::MemoryAgentStore::default(),
+            false,
+        )
+        .expect("logout");
         assert_eq!(output.payload["connected"], false);
         assert!(credentials.load(&account.api_origin).unwrap().is_none());
         assert!(load_account(&temp.store).unwrap().is_none());
