@@ -32,7 +32,7 @@ impl From<ProgressArg> for ProgressMode {
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Cloud sync (free tier, 100 MB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, app, brain, feedback, and team commands and `model install` use the network. Local commands and local MCP stay offline."
+    after_help = "Cloud sync (free tier, 100 MB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, agent, task, app, brain, feedback, and team commands and `model install` use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -236,6 +236,13 @@ enum Command {
         #[command(subcommand)]
         action: crate::cloud::CloudCommand,
     },
+    /// Register, list, or revoke Memory Harness agents and devices.
+    Agent {
+        #[command(subcommand)]
+        action: crate::cloud::agent::AgentCommand,
+    },
+    /// Work with Cloud tasks, leases, and approval requests.
+    Task(crate::cloud::task::TaskArgs),
     /// Control the personal Cloud app and serve a read-write app MCP server.
     App {
         #[command(subcommand)]
@@ -459,6 +466,8 @@ pub fn run() -> ExitCode {
             }
         }
         Command::Cloud { action } => crate::cloud::run(action, json),
+        Command::Agent { action } => crate::cloud::agent::run(action, json),
+        Command::Task(args) => crate::cloud::task::run(args, json),
         Command::App { action } => crate::cloud::run_app(action, json),
         Command::Brain { action } => crate::cloud::run_brain(action, json),
         Command::Feedback { action } => crate::cloud::run_feedback(action, json),
@@ -1129,6 +1138,8 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             Err(err) => fail(json_output, err),
         },
         Command::Cloud { .. }
+        | Command::Agent { .. }
+        | Command::Task(_)
         | Command::App { .. }
         | Command::Brain { .. }
         | Command::Feedback { .. }

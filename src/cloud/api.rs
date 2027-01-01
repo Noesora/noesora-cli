@@ -208,6 +208,19 @@ impl CloudApi {
         self.get_json("/v1/me/billing", Some(token))
     }
 
+    pub(super) fn human_account_id(&self, token: &str) -> Result<String, CloudError> {
+        let reply = self.get_json("/v1/me", Some(token))?;
+        if reply["schema"] == "noesora.identity/v1" {
+            if let Some(id) = reply["user_id"].as_str().filter(|id| !id.trim().is_empty()) {
+                return Ok(id.to_owned());
+            }
+        }
+        Err(CloudError::new(
+            "CLOUD_INTEGRITY",
+            "Cloud returned an invalid identity response.",
+        ))
+    }
+
     pub(crate) fn list_organizations(
         &self,
         token: &str,
@@ -422,6 +435,64 @@ impl CloudApi {
         self.get_json_url(url, token)
     }
 
+    pub(crate) fn harness_request(
+        &self,
+        method: Method,
+        segments: &[&str],
+        after: Option<&str>,
+        token: &str,
+        body: Option<(Option<&str>, &Value)>,
+        expected: u16,
+    ) -> Result<Value, CloudError> {
+        let mut url = self.endpoint("/")?;
+        if segments
+            .iter()
+            .any(|segment| matches!(*segment, "" | "." | ".."))
+        {
+            return Err(CloudError::new(
+                "INVALID_ARGUMENT",
+                "Invalid agent or task ID.",
+            ));
+        }
+        url.path_segments_mut()
+            .map_err(|_| CloudError::new("CLOUD_INTEGRITY", "Cloud endpoint is invalid."))?
+            .extend(segments.iter().copied());
+        if let Some(after) = after {
+            url.query_pairs_mut().append_pair("after", after);
+        }
+        let mut request = self
+            .client
+            .request(method, url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token);
+        if let Some((key, body)) = body {
+            request = request.json(body);
+            if let Some(key) = key {
+                let key = reqwest::header::HeaderValue::from_str(key).map_err(|_| {
+                    CloudError::new("INVALID_ARGUMENT", "Invalid Idempotency-Key header.")
+                })?;
+                request = request.header("Idempotency-Key", key);
+            }
+        }
+        let response = send_request(request)?;
+        let status = response.status().as_u16();
+        if status == 204 && expected == 204 {
+            return Ok(Value::Null);
+        }
+        let (status, value) = read_json(status_and_body(response)?)?;
+        if !(200..300).contains(&status) {
+            return Err(public_error(status, &value, None));
+        }
+        if status != expected {
+            return Err(CloudError::new(
+                "CLOUD_INTEGRITY",
+                "Cloud returned an unexpected success status.",
+            )
+            .with_http(status));
+        }
+        Ok(value)
+    }
+
     fn get_json_url(&self, url: Url, token: Option<&str>) -> Result<Value, CloudError> {
         let response = self.send(Method::GET, url, token, None::<&Value>)?;
         let (status, value) = read_json(status_and_body(response)?)?;
@@ -448,20 +519,24 @@ impl CloudApi {
         if let Some(body) = body {
             request = request.json(body);
         }
-        request.send().map_err(|error| {
-            if error.is_timeout() {
-                CloudError::new(
-                    "CLOUD_OFFLINE",
-                    "Cloud request timed out. Check your network and retry.",
-                )
-            } else {
-                CloudError::new(
-                    "CLOUD_OFFLINE",
-                    "Cloud could not be reached. Check your network and retry.",
-                )
-            }
-        })
+        send_request(request)
     }
+}
+
+fn send_request(request: reqwest::blocking::RequestBuilder) -> Result<Response, CloudError> {
+    request.send().map_err(|error| {
+        if error.is_timeout() {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "Cloud request timed out. Check your network and retry.",
+            )
+        } else {
+            CloudError::new(
+                "CLOUD_OFFLINE",
+                "Cloud could not be reached. Check your network and retry.",
+            )
+        }
+    })
 }
 
 type RawResponse = (u16, Vec<u8>, String);

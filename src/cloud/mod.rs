@@ -12,6 +12,7 @@ use noesora_engine::Store;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod agent;
 pub(crate) mod api;
 pub(crate) mod app;
 pub(crate) mod auth;
@@ -25,7 +26,11 @@ pub(crate) mod mcp;
 pub(crate) mod pacing;
 pub(crate) mod sync;
 pub(crate) mod sync_lock;
+pub(crate) mod task;
 pub(crate) mod team;
+
+#[cfg(test)]
+mod harness_tests;
 
 pub(crate) const DEFAULT_API_ORIGIN: &str = "https://api.noesora.xyz";
 pub(crate) const DEFAULT_APP_ORIGIN: &str = "https://app.noesora.xyz";
@@ -549,6 +554,19 @@ pub(crate) fn emit_error(json_output: bool, error: CloudError) -> ExitCode {
         );
     }
     ExitCode::from(2)
+}
+
+fn run_harness(
+    json_output: bool,
+    run: impl FnOnce(&Store) -> Result<CloudOutput, CloudError>,
+) -> ExitCode {
+    let result = crate::config::open_store()
+        .map_err(|err| CloudError::new("CLOUD_LOCAL_STORE", err.to_string()))
+        .and_then(|store| run(&store));
+    match result {
+        Ok(output) => emit_output(json_output, output),
+        Err(err) => emit_error(json_output, err),
+    }
 }
 
 /// Non-JSON `noesora status` hint. Absent metadata means no Cloud account.

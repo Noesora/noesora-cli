@@ -82,6 +82,70 @@ fn init(home: &Path, cwd: &Path) -> PathBuf {
 }
 
 #[test]
+fn memory_harness_cli_discovers_commands_and_reports_auth_errors_as_json() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    for (group, subcommands) in [
+        ("agent", &["register", "list", "revoke"][..]),
+        (
+            "task",
+            &[
+                "list",
+                "show",
+                "create",
+                "claim",
+                "renew",
+                "complete",
+                "approve-request",
+            ][..],
+        ),
+    ] {
+        let help = output(bin(&home, &cwd).args([group, "--help"]), group);
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout).unwrap();
+        for command in subcommands {
+            assert!(help.contains(command), "{group} help missing {command}");
+        }
+    }
+    let (out, error) = json_output(
+        bin(&home, &cwd).args(["agent", "list", "--json"]),
+        "agent list",
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error["code"], "CLOUD_LOGIN_REQUIRED");
+    let (out, error) = json_output(
+        bin(&home, &cwd).args(["task", "list", "--auth", "human", "--json"]),
+        "task list",
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error["code"], "CLOUD_LOGIN_REQUIRED");
+    let (out, error) = json_output(
+        bin(&home, &cwd).args(["task", "claim", "task-id", "--auth", "human", "--json"]),
+        "task claim",
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error["code"], "AGENT_AUTH_REQUIRED");
+    let invalid = output(
+        bin(&home, &cwd).args([
+            "task",
+            "complete",
+            "task-id",
+            "--epoch",
+            "1",
+            "--summary",
+            "test",
+            "--citations-json",
+            "[1]",
+        ]),
+        "invalid citations",
+    );
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr)
+        .contains("expected a JSON array of citation objects"));
+}
+
+#[test]
 fn status_text_has_a_cloud_connect_hint_and_json_does_not() {
     let fixture = Fixture::new();
     let home = fixture.dir("home");
@@ -146,7 +210,7 @@ fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     );
     assert!(
         text.contains(
-            "Only Cloud, app, brain, feedback, and team commands and `model install` use the network"
+            "Only Cloud, agent, task, app, brain, feedback, and team commands and `model install` use the network"
         ),
         "{text}"
     );
