@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "noesora",
+  "version": "0.1.6",
+  "description": "Recall cited evidence from your local vault or Noesora Cloud and submit reviewed shared-memory proposals.",
+  "author": {
+    "name": "Noesora",
+    "url": "https://noesora.xyz"
+  },
+  "repository": "https://github.com/Noesora/noesora-cli",
+  "homepage": "https://noesora.xyz",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "knowledge-base", "citations", "mcp"],
+  "extensions": {
+    "com.nousresearch.hermes": {
+      "servers": {
+        "noesora": {
+          "trust": "untrusted"
+        }
+      }
+    }
+  }
+}

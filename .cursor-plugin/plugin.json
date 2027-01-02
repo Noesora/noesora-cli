@@ -1,0 +1,24 @@
+{
+  "name": "noesora",
+  "displayName": "Noesora",
+  "description": "Look up cited notes and prior decisions in chat, then propose what to save with your approval.",
+  "version": "0.1.6",
+  "author": {
+    "name": "Noesora"
+  },
+  "homepage": "https://noesora.xyz",
+  "repository": "https://github.com/Noesora/noesora-cli",
+  "license": "Apache-2.0",
+  "keywords": ["memory", "knowledge-base", "citations", "mcp"],
+  "logo": "plugins/assets/logo.png",
+  "skills": "plugins/cursor/skills",
+  "mcpServers": {
+    "noesora": {
+      "type": "http",
+      "url": "https://mcp.noesora.xyz/v1",
+      "headers": {
+        "X-Noesora-Auth": "device"
+      }
+    }
+  }
+}

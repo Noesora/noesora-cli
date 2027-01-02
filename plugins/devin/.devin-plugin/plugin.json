@@ -1,0 +1,22 @@
+{
+  "name": "noesora",
+  "displayName": "Noesora",
+  "description": "Recover cited decisions, propose cross-session handoffs, and reuse reviewed skills from Noesora Cloud",
+  "shortDescription": "Shared memory & cited KB for agents",
+  "setup": {
+    "notice": "Connect your own Noesora account. Organization memory proposals need steward review before they become shared memory.",
+    "steps": ["Run the Noesora connect tool, approve the OAuth request in your browser, then check connection status in the same session."]
+  },
+  "homepage": "https://noesora.xyz",
+  "repository": "https://github.com/Noesora/noesora-cli",
+  "logo": "assets/logo.png",
+  "keywords": ["Developer Tools", "Knowledge Base", "Memory"],
+  "mcpServers": {
+    "noesora": {
+      "url": "https://mcp.noesora.xyz/v1",
+      "headers": {
+        "X-Noesora-Auth": "device"
+      }
+    }
+  }
+}
