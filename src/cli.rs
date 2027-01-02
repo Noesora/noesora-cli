@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::progress::{self, ProgressMode};
+use crate::search_fallback::{cli_search, CliSearchOutcome};
 use crate::{config, mcp, memory_policy::MemoryPolicy};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -32,7 +33,7 @@ impl From<ProgressArg> for ProgressMode {
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Cloud sync (free tier, 100 MiB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, agent, task, app, brain, feedback, and team commands and `model install` use the network. Local commands and local MCP stay offline."
+    after_help = "Cloud sync (free tier, 100 MiB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nLocal writes, text search, and local MCP stay offline. When connected, doctor and explicit semantic search can contact Cloud; use --offline to opt out. `noesora model install` downloads the local embedding model."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -71,6 +72,15 @@ enum Command {
     },
     /// Show status for the user-global store.
     Status,
+    /// Diagnose local store health, Cloud sync, and background autosync.
+    Doctor {
+        /// Quarantine corrupt notes, rebuild the index, and recover missing Cloud backups.
+        #[arg(long)]
+        fix: bool,
+        /// Do not contact Cloud.
+        #[arg(long)]
+        offline: bool,
+    },
     /// Attach the current project to Noesora memory and write AGENTS.md guidance.
     #[command(
         after_help = "Setup detects installed coding tools (Claude Code, Codex, OpenCode, OMP, Cursor), creates or updates the `Project <name>` note, and maintains a managed `<!-- noesora:start -->` block in AGENTS.md. With --no-agents it still creates or updates the project record but never reads or modifies AGENTS.md. It does not edit tool MCP config files."
@@ -129,12 +139,15 @@ enum Command {
     },
     /// Import existing Markdown records without modifying their originals.
     ImportVault { path: PathBuf },
-    /// Search local evidence with source citations.
+    /// Search evidence with source citations. Text search stays local.
     Search {
-        /// Text or semantic retrieval over the local store.
+        /// Query for text or semantic retrieval.
         query: String,
         #[arg(long, value_enum, default_value = "text")]
         mode: SearchModeArg,
+        /// Do not use Cloud semantic search.
+        #[arg(long)]
+        offline: bool,
         /// Restrict to one project; all projects are searched by default.
         #[arg(long)]
         project: Option<String>,
@@ -481,6 +494,23 @@ pub fn run() -> ExitCode {
         Command::Brain { action } => crate::cloud::run_brain(action, json),
         Command::Feedback { action } => crate::cloud::run_feedback(action, json),
         Command::Team { action } => crate::cloud::run_team(action, json),
+        Command::Doctor { fix, offline } => match Store::from_env() {
+            Ok(store) => {
+                if json {
+                    if let Err(err) = config::require_json_safe_store(&store) {
+                        return fail(true, err);
+                    }
+                }
+                let (payload, text, fix_failed) = crate::doctor::run(&store, fix, offline);
+                emit(json, payload, text);
+                if fix_failed {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(err) => fail(json, err),
+        },
         command => match config::open_store() {
             Ok(store) => {
                 if json {
@@ -1024,6 +1054,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
         Command::Search {
             query,
             mode,
+            offline,
             project,
             client,
             scope,
@@ -1036,13 +1067,19 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 limit: usize::from(limit),
                 source_namespace: None,
             };
-            match crate::search_fallback::search_with_text_fallback(
+            match cli_search(
                 &store,
                 &query,
                 mode.into(),
                 &filters,
+                offline,
+                &crate::cloud::auth::OsCredentialStore,
             ) {
-                Ok(outcome) => {
+                Ok(CliSearchOutcome::Cloud(payload)) => {
+                    let text = format!("Cloud semantic results (personal KB):\n{payload:#}");
+                    emit_command(json_output, "search", payload, text)
+                }
+                Ok(CliSearchOutcome::Local(outcome)) => {
                     let needs_statuses = outcome
                         .response
                         .hits
@@ -1236,6 +1273,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             Err(err) => fail(json_output, err),
         },
         Command::Cloud { .. }
+        | Command::Doctor { .. }
         | Command::Agent { .. }
         | Command::Task(_)
         | Command::App { .. }

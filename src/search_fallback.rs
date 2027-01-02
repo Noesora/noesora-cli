@@ -1,6 +1,15 @@
 //! CLI-layer text-to-semantic fallback shared by CLI and MCP search handlers.
 
-use noesora_engine::{SearchError, SearchFilters, SearchMode, SearchResponse, Store};
+use std::time::Duration;
+
+use noesora_engine::{ContentScope, SearchError, SearchFilters, SearchMode, SearchResponse, Store};
+use serde_json::{json, Value};
+
+use crate::cloud::{
+    api::CloudApi,
+    auth::{self, CredentialStore},
+    CloudError,
+};
 
 const HINT_FALLBACK_USED: &str =
     "Text search found no evidence; these results come from the semantic fallback.";
@@ -12,6 +21,116 @@ const SEMANTIC_SCORE_FLOOR: f64 = 0.80;
 pub(crate) struct SearchOutcome {
     pub(crate) response: SearchResponse,
     pub(crate) hint: Option<String>,
+}
+
+pub(crate) enum CliSearchOutcome {
+    Local(SearchOutcome),
+    Cloud(Value),
+}
+
+pub(crate) fn cli_search(
+    store: &Store,
+    query: &str,
+    mode: SearchMode,
+    filters: &SearchFilters,
+    offline: bool,
+    credentials: &dyn CredentialStore,
+) -> Result<CliSearchOutcome, SearchError> {
+    let local = search_with_text_fallback(store, query, mode, filters);
+    let needs_embeddings = local
+        .as_ref()
+        .is_ok_and(|outcome| outcome.response.refused && !outcome.response.index_complete)
+        || local.as_ref().is_err_and(|error| {
+            matches!(error, SearchError::ModelUnavailable(_))
+                || error
+                    .to_string()
+                    .starts_with("Semantic embeddings are missing or stale.")
+        });
+    if mode != SearchMode::Semantic || !needs_embeddings || query.trim().is_empty() {
+        return local.map(CliSearchOutcome::Local);
+    }
+    let hint = if offline {
+        "Local semantic embeddings unavailable offline; showing local text results."
+    } else if cloud_eligible(filters) {
+        match cloud_semantic(store, query, filters.limit, credentials) {
+            Some(Ok(payload)) if payload["refused"] == false => {
+                return Ok(CliSearchOutcome::Cloud(payload));
+            }
+            Some(Ok(_)) => "Cloud semantic search found no evidence; showing local text results.",
+            Some(Err(_)) => "Cloud semantic search unavailable; showing local text results. Run noesora doctor to check Cloud readiness.",
+            None => return local.map(CliSearchOutcome::Local),
+        }
+    } else {
+        return local.map(CliSearchOutcome::Local);
+    };
+    let response = store.search(query, SearchMode::Text, filters)?;
+    Ok(CliSearchOutcome::Local(SearchOutcome {
+        response,
+        hint: Some(hint.to_owned()),
+    }))
+}
+
+fn cloud_eligible(filters: &SearchFilters) -> bool {
+    filters.project.is_none()
+        && filters.client.is_none()
+        && filters.source_namespace.is_none()
+        && filters.scope == ContentScope::Conversation
+}
+
+fn cloud_semantic(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    credentials: &dyn CredentialStore,
+) -> Option<Result<Value, CloudError>> {
+    let result = || -> Result<Option<Value>, CloudError> {
+        let Some(account) = auth::load_account(store)? else {
+            return Ok(None);
+        };
+        let Some(tokens) = auth::stored_credentials(credentials, &account)? else {
+            return Ok(None);
+        };
+        if auth::access_token_expired(&tokens) {
+            return Err(CloudError::new(
+                "CLOUD_TOKEN_EXPIRED",
+                "Cloud access token expired.",
+            ));
+        }
+        let api = CloudApi::new_with_timeouts(
+            &account.api_origin,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+        )?;
+        let mut response = api.search(&tokens.access_token, query, "semantic")?;
+        if response["schema"] != "noesora.cloud-kb.search/v1"
+            || response["mode"] != "semantic"
+            || !response["refused"].is_boolean()
+        {
+            return Err(CloudError::new(
+                "CLOUD_INTEGRITY",
+                "Invalid Cloud semantic search response.",
+            ));
+        }
+        let refused = response["refused"] == true;
+        let Some(hits) = response["hits"].as_array_mut() else {
+            return Err(CloudError::new(
+                "CLOUD_INTEGRITY",
+                "Cloud search did not return a hit list.",
+            ));
+        };
+        if hits.is_empty() != refused {
+            return Err(CloudError::new(
+                "CLOUD_INTEGRITY",
+                "Cloud search evidence did not match its refusal status.",
+            ));
+        }
+        let truncated = hits.len() > limit;
+        hits.truncate(limit);
+        response["truncated"] = json!(truncated);
+        response["source"] = json!("cloud");
+        Ok(Some(response))
+    };
+    result().transpose()
 }
 
 /// Run a search, falling back to semantic once when a text-mode query is refused with no hits.
@@ -112,6 +231,87 @@ fn apply_score_floor(response: &mut SearchResponse) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cloud::auth::{test_account, test_tokens, MemoryCredentialStore};
+    use crate::cloud::test_support::{TempStore, TestReply, TestServer};
+    use noesora_engine::RecordInput;
+
+    #[test]
+    fn explicit_cloud_semantic_search_uses_the_personal_endpoint_and_preserves_refusals() {
+        let temp = TempStore::new();
+        let credentials = MemoryCredentialStore::default();
+        assert!(cloud_semantic(&temp.store, "fixture", 1, &credentials).is_none());
+        temp.store
+            .write_record(&RecordInput {
+                title: "Fixture terms".to_owned(),
+                body: "Staged local search evidence.".to_owned(),
+                project: "demo".to_owned(),
+                kind: "note".to_owned(),
+                status: "open".to_owned(),
+                files: Vec::new(),
+            })
+            .unwrap();
+        let server = TestServer::start(vec![
+            TestReply::json(json!({
+                "schema": "noesora.cloud-kb.search/v1", "mode": "semantic", "refused": false,
+                "hits": [{"text": "first"}, {"text": "second"}]
+            })),
+            TestReply::json(json!({
+                "schema": "noesora.cloud-kb.search/v1", "mode": "semantic", "refused": true,
+                "hits": []
+            })),
+            TestReply::status_json(503, json!({"code": "UNAVAILABLE", "message": "offline"})),
+        ]);
+        let account = test_account(&server.origin);
+        auth::save_account(&temp.store, &account).unwrap();
+        credentials
+            .save(
+                &account.api_origin,
+                &test_tokens(&account, "fixture-access-token", u64::MAX, None),
+            )
+            .unwrap();
+        let filters = SearchFilters {
+            limit: 1,
+            ..SearchFilters::default()
+        };
+        let search = |mode, offline| {
+            cli_search(
+                &temp.store,
+                "fixture terms",
+                mode,
+                &filters,
+                offline,
+                &credentials,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            search(SearchMode::Text, false),
+            CliSearchOutcome::Local(_)
+        ));
+        assert!(matches!(
+            search(SearchMode::Semantic, true),
+            CliSearchOutcome::Local(_)
+        ));
+        let CliSearchOutcome::Cloud(hits) = search(SearchMode::Semantic, false) else {
+            panic!("connected semantic search should use Cloud when the model is missing");
+        };
+        assert_eq!(hits["hits"], json!([{"text":"first"}]));
+        assert_eq!(hits["source"], "cloud");
+        assert_eq!(hits["truncated"], true);
+        for hint in ["found no evidence", "unavailable"] {
+            let CliSearchOutcome::Local(outcome) = search(SearchMode::Semantic, false) else {
+                panic!("Cloud failure should keep local text evidence available");
+            };
+            assert_eq!(outcome.response.mode, SearchMode::Text);
+            assert_eq!(outcome.response.hits[0].title, "Fixture terms");
+            assert!(outcome.hint.unwrap().contains(hint));
+        }
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].path.starts_with("/v1/me/kb/search?"));
+        assert!(requests[0].path.contains("mode=semantic"));
+        assert!(requests[0].path.contains("q=fixture+terms"));
+    }
 
     #[test]
     fn semantic_candidates_below_floor_are_not_evidence() {

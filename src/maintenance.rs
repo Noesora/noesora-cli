@@ -3,6 +3,9 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use noesora_engine::{EngineResult, IndexReport, Store, SyncOptions, SyncReport};
+use noesora_engine::{PreparedRecord, ReplicaParent};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 // This is also held by the engine when it builds or publishes an index.
 const ENGINE_LOCK: &str = ".store.lock";
@@ -47,14 +50,36 @@ pub(crate) fn try_begin(store: &Store) -> io::Result<Option<File>> {
 }
 
 fn try_lock(root: &Path, name: &str) -> io::Result<Option<File>> {
+    try_lock_with(root, name, true)
+}
+
+pub(crate) fn lock_status(store: &Store, name: &str) -> io::Result<&'static str> {
+    match try_lock_with(store.root(), name, false) {
+        Ok(Some(_)) => Ok("available"),
+        Ok(None) => Ok("busy"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok("absent"),
+        Err(error) => Err(error),
+    }
+}
+
+fn try_lock_with(root: &Path, name: &str, create: bool) -> io::Result<Option<File>> {
     let path = root.join(name);
     #[cfg(unix)]
     let file: File = {
         use rustix::fs::{open, Mode, OFlags};
+        let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
         open(
             &path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-            Mode::RUSR | Mode::WUSR,
+            if create {
+                flags | OFlags::CREATE
+            } else {
+                flags
+            },
+            if create {
+                Mode::RUSR | Mode::WUSR
+            } else {
+                Mode::empty()
+            },
         )?
         .into()
     };
@@ -66,7 +91,7 @@ fn try_lock(root: &Path, name: &str) -> io::Result<Option<File>> {
         fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .open(&path)?
     };
@@ -104,7 +129,7 @@ pub(crate) fn clean_stale_indexes(store: &Store) -> io::Result<()> {
     Ok(())
 }
 
-fn is_temporary_index(name: &str) -> bool {
+pub(crate) fn is_temporary_index(name: &str) -> bool {
     let Some((token, suffix)) = name.strip_prefix(".index-").and_then(|s| s.split_once('.')) else {
         return false;
     };
@@ -125,6 +150,15 @@ fn is_temporary_index(name: &str) -> bool {
 }
 
 pub(crate) fn quarantine_note(store: &Store, name: &Path) -> io::Result<PathBuf> {
+    quarantine_note_if(store, name, |_| Ok(true))?
+        .ok_or_else(|| io::Error::other("note not quarantined"))
+}
+
+pub(crate) fn quarantine_note_if(
+    store: &Store,
+    name: &Path,
+    should_quarantine: impl FnOnce(&Path) -> io::Result<bool>,
+) -> io::Result<Option<PathBuf>> {
     let mut components = name.components();
     if !matches!(components.next(), Some(Component::Normal(_)))
         || components.next().is_some()
@@ -145,6 +179,9 @@ pub(crate) fn quarantine_note(store: &Store, name: &Path) -> io::Result<PathBuf>
             "the note to quarantine must be a regular file",
         ));
     }
+    if !should_quarantine(&original)? {
+        return Ok(None);
+    }
     let destination = store
         .root()
         .join(format!("quarantine-{}", uuid::Uuid::new_v4()));
@@ -154,5 +191,58 @@ pub(crate) fn quarantine_note(store: &Store, name: &Path) -> io::Result<PathBuf>
         let _ = fs::remove_dir(destination);
         return Err(error);
     }
-    Ok(quarantined)
+    Ok(Some(quarantined))
+}
+
+#[derive(Deserialize)]
+struct RecordIdentity {
+    id: String,
+    #[serde(rename = "type")]
+    kind: String,
+    project: Option<String>,
+    supersedes: Option<RecordParent>,
+}
+
+#[derive(Deserialize)]
+struct RecordParent {
+    id: String,
+    hash: String,
+}
+
+pub(crate) fn prepare_markdown(bytes: Vec<u8>) -> Result<PreparedRecord, &'static str> {
+    let source = std::str::from_utf8(&bytes).map_err(|_| "not UTF-8")?;
+    let mut lines = source.split_inclusive('\n');
+    let Some(opener @ ("---\n" | "---\r\n")) = lines.next() else {
+        return Err("missing frontmatter opener");
+    };
+    let yaml_start = opener.len();
+    let yaml_len = lines
+        .take_while(|line| line.trim_end_matches(['\r', '\n']) != "---")
+        .map(str::len)
+        .sum::<usize>();
+    if yaml_start + yaml_len == source.len() {
+        return Err("missing frontmatter closing marker");
+    }
+    let identity: RecordIdentity = serde_yaml::from_str(&source[yaml_start..yaml_start + yaml_len])
+        .map_err(|_| "invalid record frontmatter")?;
+    let directory = match (identity.supersedes.is_some(), identity.kind.as_str()) {
+        (true, "note" | "handoff") => "corrections",
+        (false, "note") => "notes",
+        (false, "handoff") => "handoffs",
+        _ => return Err("unsupported record type"),
+    };
+    let relative_locator = format!("records/{directory}/{}.md", identity.id);
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    Ok(PreparedRecord {
+        id: identity.id,
+        kind: identity.kind,
+        project: identity.project.unwrap_or_else(|| "local".to_owned()),
+        relative_locator,
+        sha256,
+        bytes,
+        parent: identity.supersedes.map(|parent| ReplicaParent {
+            object_id: parent.id,
+            sha256: parent.hash,
+        }),
+    })
 }

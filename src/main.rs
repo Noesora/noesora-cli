@@ -2,6 +2,7 @@ mod autosync;
 mod cli;
 mod cloud;
 mod config;
+mod doctor;
 mod maintenance;
 mod mcp;
 mod memory_policy;

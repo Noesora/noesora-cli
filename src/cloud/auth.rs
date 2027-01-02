@@ -22,7 +22,7 @@ pub(crate) const ACCOUNT_SCHEMA: &str = "noesora.cloud-account/v1";
 pub(crate) const CREDENTIAL_SCHEMA: &str = "noesora.cloud-credential/v1";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const REFRESH_GRANT: &str = "refresh_token";
-const KB_WRITE_SCOPE: &str = "user:kb:write";
+pub(crate) const KB_WRITE_SCOPE: &str = "user:kb:write";
 const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 const REFRESH_SKEW_SECONDS: u64 = 60;
 const STATUS_BILLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -49,6 +49,8 @@ pub(crate) struct StoredTokensV1 {
     pub(crate) access_expires_at: u64,
     pub(crate) refresh_expires_at: Option<u64>,
     pub(crate) token_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) granted_scopes: Option<Vec<String>>,
 }
 
 pub(crate) trait CredentialStore: Send + Sync {
@@ -230,7 +232,7 @@ where
             session.device.interval
         ),
     );
-    let mut token = poll_device_tokens(
+    let token = poll_device_tokens(
         &session.oauth,
         &session.account.client_id,
         &session.device,
@@ -240,8 +242,8 @@ where
     progress::finish("device-wait", "authorization approved");
     let account = session.account.clone();
     let api_origin = account.api_origin.clone();
-    let granted_scopes = token.granted_scopes.take();
     let stored = persist_connected(store, credentials, &account, token)?;
+    let granted_scopes = &stored.granted_scopes;
     progress::stage("initial-sync", "starting initial one-way sync");
     let summary = match super::sync::sync_with_token(store, &account, &stored.access_token) {
         Ok(summary) => {
@@ -544,12 +546,17 @@ fn status_with_fetch<F>(
 where
     F: Fn(&CloudApi, &str) -> Result<Value, CloudError>,
 {
+    let sync_state = super::sync::sync_state_info(store);
+    let staged_line = sync_state
+        .staged
+        .as_ref()
+        .map_or_else(|| "unavailable".to_owned(), ToString::to_string);
+    let sync_line = sync_status_lines(
+        sync_state.last_sync.as_ref(),
+        sync_state.pending_records.as_ref(),
+    );
+    let sync_line = format!("{sync_line}\nStaged changes: {staged_line}");
     let Some(account) = load_account(store)? else {
-        let sync_state = super::sync::sync_state_info(store);
-        let sync_line = sync_status_lines(
-            sync_state.last_sync.as_ref(),
-            sync_state.pending_records.as_ref(),
-        );
         return Ok(CloudOutput::success(
             "cloud status",
             json!({
@@ -559,6 +566,7 @@ where
                 "client_id": null,
                 "last_sync": sync_state.last_sync,
                 "pending_records": sync_state.pending_records,
+                "staged": sync_state.staged,
             }),
             format!(
                 "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.\n{sync_line}"
@@ -573,11 +581,6 @@ where
         }
         None => false,
     };
-    let sync_state = super::sync::sync_state_info(store);
-    let sync_line = sync_status_lines(
-        sync_state.last_sync.as_ref(),
-        sync_state.pending_records.as_ref(),
-    );
     let billing_summary = if connected {
         fetch_status_billing(credentials, &account, &fetch_billing).ok()
     } else {
@@ -607,6 +610,7 @@ where
             "client_id": account.client_id,
             "last_sync": sync_state.last_sync,
             "pending_records": sync_state.pending_records,
+            "staged": sync_state.staged,
         }),
         text,
     ))
@@ -755,6 +759,21 @@ pub(crate) fn access_token_for(
     Ok(tokens.access_token)
 }
 
+pub(crate) fn stored_credentials(
+    credentials: &dyn CredentialStore,
+    account: &CloudAccountV1,
+) -> Result<Option<StoredTokensV1>, CloudError> {
+    let tokens = credentials.load(&account.api_origin)?;
+    if let Some(tokens) = &tokens {
+        validate_binding(account, tokens)?;
+    }
+    Ok(tokens)
+}
+
+pub(crate) fn access_token_expired(tokens: &StoredTokensV1) -> bool {
+    tokens.access_expires_at <= unix_now()
+}
+
 pub(super) fn login_required() -> CloudError {
     CloudError::new(
         "CLOUD_LOGIN_REQUIRED",
@@ -806,6 +825,9 @@ fn refresh_if_needed(
     }
     if updated.refresh_expires_at.is_none() {
         updated.refresh_expires_at = old_refresh_expiry;
+    }
+    if updated.granted_scopes.is_none() {
+        updated.granted_scopes = tokens.granted_scopes;
     }
     validate_binding(account, &updated)?;
     credentials.save(&account.api_origin, &updated)?;
@@ -866,6 +888,7 @@ fn stored_tokens(
             .refresh_expires_in
             .map(|seconds| now.saturating_add(seconds)),
         token_type: "Bearer".to_owned(),
+        granted_scopes: response.granted_scopes,
     })
 }
 
@@ -1402,6 +1425,7 @@ pub(crate) fn test_tokens(
         access_expires_at,
         refresh_expires_at: Some(u64::MAX),
         token_type: "Bearer".to_owned(),
+        granted_scopes: None,
     }
 }
 
@@ -2271,7 +2295,7 @@ mod tests {
         assert_eq!(status.payload["pending_records"], 1);
         assert!(
             status.text.ends_with(&format!(
-                "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.\nLast sync: {last_sync}\nPending records: 1"
+                "Cloud: not connected. Run `noesora cloud connect` to sync this knowledge base.\nLast sync: {last_sync}\nPending records: 1\nStaged changes: 1 dirty (1 added, 0 modified, 0 deleted locally)"
             )),
             "{}",
             status.text

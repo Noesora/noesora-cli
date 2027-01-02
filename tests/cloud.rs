@@ -210,7 +210,7 @@ fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     );
     assert!(
         text.contains(
-            "Only Cloud, agent, task, app, brain, feedback, and team commands and `model install` use the network"
+            "Local writes, text search, and local MCP stay offline. When connected, doctor and explicit semantic search can contact Cloud; use --offline to opt out."
         ),
         "{text}"
     );

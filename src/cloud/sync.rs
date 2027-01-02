@@ -635,6 +635,25 @@ enum StateRead {
 pub(crate) struct SyncStateInfo {
     pub last_sync: Option<String>,
     pub pending_records: Option<usize>,
+    pub staged: Option<StagedChanges>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct StagedChanges {
+    pub(crate) added: usize,
+    pub(crate) modified: usize,
+    pub(crate) deleted: usize,
+    pub(crate) dirty: usize,
+}
+
+impl std::fmt::Display for StagedChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} dirty ({} added, {} modified, {} deleted locally)",
+            self.dirty, self.added, self.modified, self.deleted
+        )
+    }
 }
 
 fn sync_state_path(store: &Store) -> PathBuf {
@@ -770,6 +789,17 @@ pub(crate) fn clear_sync_state(store: &Store) -> Result<(), CloudError> {
 
 /// Offline sync-state summary for `cloud status`; never touches the network.
 pub(crate) fn sync_state_info(store: &Store) -> SyncStateInfo {
+    sync_state_info_with(store, || {
+        enumerate_records(store)
+            .ok()
+            .map(|records| records.into_iter().map(|row| (row.id, row.hash)).collect())
+    })
+}
+
+pub(crate) fn sync_state_info_with(
+    store: &Store,
+    local: impl FnOnce() -> Option<BTreeMap<String, String>>,
+) -> SyncStateInfo {
     let read = read_state(store);
     let last_sync = match &read {
         StateRead::Current(state) => Some(state.last_sync.clone()),
@@ -795,18 +825,28 @@ pub(crate) fn sync_state_info(store: &Store) -> SyncStateInfo {
         },
         _ => BTreeMap::new(),
     };
-    let pending_records = match enumerate_records(store) {
-        Ok(records) => Some(
-            records
-                .iter()
-                .filter(|record| trusted.get(&record.id) != Some(&record.hash))
-                .count(),
-        ),
-        Err(_) => None,
-    };
+    let staged = local().map(|records| {
+        let mut changes = StagedChanges::default();
+        for (id, hash) in &records {
+            match trusted.get(id) {
+                None => changes.added += 1,
+                Some(previous) if previous != hash => changes.modified += 1,
+                Some(_) => {}
+            }
+        }
+        changes.deleted = trusted
+            .keys()
+            .filter(|id| !records.contains_key(*id))
+            .count();
+        changes.dirty = changes.added + changes.modified + changes.deleted;
+        changes
+    });
     SyncStateInfo {
         last_sync,
-        pending_records,
+        pending_records: staged
+            .as_ref()
+            .map(|changes| changes.added + changes.modified),
+        staged,
     }
 }
 
@@ -937,6 +977,41 @@ mod tests {
 
     fn account_fp(account: &CloudAccountV1) -> String {
         super::super::account_fingerprint(&account.api_origin, &account.issuer, &account.client_id)
+    }
+
+    #[test]
+    fn staged_changes_classify_current_records_against_the_ledger() {
+        let temp = TempStore::new();
+        let account = test_account("https://example.com");
+        auth::save_account(&temp.store, &account).unwrap();
+        assert_eq!(
+            sync_state_info(&temp.store).staged,
+            Some(StagedChanges::default())
+        );
+        let changed = note(&temp.store, "Modified", "original text", "note");
+        let deleted = note(&temp.store, "Deleted", "previous handoff", "handoff");
+        let records = enumerate_records(&temp.store).unwrap();
+        write_records_ledger(
+            &temp.store,
+            &account,
+            records.into_iter().map(|row| (row.id, row.hash)).collect(),
+        );
+        let source = fs::read_to_string(&changed.path).unwrap();
+        fs::write(&changed.path, source.replace("original text", "new text")).unwrap();
+        fs::remove_file(deleted.path).unwrap();
+        note(&temp.store, "Added", "new handoff", "handoff");
+
+        let info = sync_state_info(&temp.store);
+        assert_eq!(
+            info.staged,
+            Some(StagedChanges {
+                added: 1,
+                modified: 1,
+                deleted: 1,
+                dirty: 3
+            })
+        );
+        assert_eq!(info.pending_records, Some(2));
     }
 
     fn write_records_ledger(
