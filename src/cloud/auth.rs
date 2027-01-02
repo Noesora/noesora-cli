@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::agent::{self, AgentStore, OsAgentStore};
-use super::api::{self, AuthMetadata, CloudApi};
+use super::api::{self, AuthMetadata, CloudApi, ORG_READ_SCOPE};
 use super::local;
 use super::{CloudError, CloudOutput, API_ORIGIN_ENV, DEFAULT_API_ORIGIN};
 use crate::progress;
@@ -23,6 +23,7 @@ pub(crate) const CREDENTIAL_SCHEMA: &str = "noesora.cloud-credential/v1";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const REFRESH_GRANT: &str = "refresh_token";
 const KB_WRITE_SCOPE: &str = "user:kb:write";
+const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 const REFRESH_SKEW_SECONDS: u64 = 60;
 const STATUS_BILLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_BILLING_TIMEOUT: Duration = Duration::from_secs(3);
@@ -219,7 +220,7 @@ where
     N: FnMut() -> Instant,
 {
     progress::stage("auth", "requesting device authorization");
-    let session = begin_device_grant(store, origin, credentials, &[KB_WRITE_SCOPE])?;
+    let session = begin_device_grant(store, origin, credentials, DeviceGrantPurpose::CliSync)?;
     progress::finish("auth", "device authorization ready");
     eprintln!("{}", crate::cli::clean_terminal(&session.instructions()));
     progress::stage(
@@ -365,13 +366,18 @@ pub(crate) enum DeviceGrantPoll {
     Complete { account: CloudAccountV1 },
 }
 
+pub(crate) enum DeviceGrantPurpose {
+    ReadOnlyMcp,
+    CliSync,
+}
+
 /// Start a device grant: refuse a prior connection, fetch Cloud auth metadata
 /// and OAuth discovery, and request a device authorization code.
 pub(crate) fn begin_device_grant(
     store: &Store,
     origin: &str,
     credentials: &dyn CredentialStore,
-    additional_scopes: &[&str],
+    purpose: DeviceGrantPurpose,
 ) -> Result<DeviceGrantSession, CloudError> {
     let api = CloudApi::new(origin)?;
     let api_origin = api.origin().to_owned();
@@ -398,7 +404,7 @@ pub(crate) fn begin_device_grant(
     };
     validate_account(&account)?;
     let oauth = discover_oauth(&metadata.issuer)?;
-    let device = request_device_authorization(&oauth, &metadata, &api_origin, additional_scopes)?;
+    let device = request_device_authorization(&oauth, &metadata, &api_origin, purpose)?;
     let interval = Duration::from_secs(device.interval);
     Ok(DeviceGrantSession {
         account,
@@ -973,15 +979,30 @@ fn request_device_authorization(
     oauth: &OAuthMetadata,
     metadata: &AuthMetadata,
     resource: &str,
-    additional_scopes: &[&str],
+    purpose: DeviceGrantPurpose,
 ) -> Result<DeviceAuthorization, CloudError> {
+    let (allowed_scopes, required_scopes): (&[&str], &[&str]) = match purpose {
+        DeviceGrantPurpose::ReadOnlyMcp => (
+            &[ORG_READ_SCOPE, OFFLINE_ACCESS_SCOPE],
+            &[ORG_READ_SCOPE, OFFLINE_ACCESS_SCOPE],
+        ),
+        DeviceGrantPurpose::CliSync => (
+            &[
+                ORG_READ_SCOPE,
+                KB_WRITE_SCOPE,
+                "user:kb:read",
+                OFFLINE_ACCESS_SCOPE,
+            ],
+            &[ORG_READ_SCOPE, KB_WRITE_SCOPE, OFFLINE_ACCESS_SCOPE],
+        ),
+    };
     let mut scopes = Vec::new();
     for scope in metadata
         .required_scopes
         .iter()
         .map(String::as_str)
-        .chain(additional_scopes.iter().copied())
-        .chain(["offline_access"])
+        .filter(|scope| allowed_scopes.contains(scope))
+        .chain(required_scopes.iter().copied())
     {
         if !scopes.contains(&scope) {
             scopes.push(scope);
@@ -1591,6 +1612,7 @@ mod tests {
                     "user:kb:write",
                     "user:org:read",
                     "user:kb:read",
+                    "user:org:admin",
                     "offline_access"
                 ]);
                 let mut token = token_reply();

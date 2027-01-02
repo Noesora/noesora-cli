@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::CloudError;
 
 pub(crate) const AUTH_METADATA_SCHEMA: &str = "noesora.auth-metadata/v1";
-const ORG_READ_SCOPE: &str = "user:org:read";
+pub(crate) const ORG_READ_SCOPE: &str = "user:org:read";
 pub(crate) const DOCUMENT_WRITE_SCHEMA: &str = "noesora.cloud-kb.document-write/v1";
 pub(crate) const DOCUMENT_UPDATE_SCHEMA: &str = "noesora.cloud-kb.document-update/v1";
 
