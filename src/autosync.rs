@@ -7,10 +7,13 @@
 //! its writes (200ms by default) so the Atlas oplog is never burst.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use noesora_engine::{ImportReport, Store};
+#[cfg(unix)]
+use rustix::fs::{self as unix_fs, Mode, OFlags};
 use serde::Serialize;
 
 pub(crate) const AUTOSYNC_LABEL: &str = "xyz.noesora.autosync";
@@ -102,12 +105,12 @@ pub(crate) struct AutosyncState {
 pub(crate) fn install(store: &Store, interval: u64) -> Result<AutosyncState, String> {
     let plist = plist_path()?;
     let log_path = log_path(store);
-    ensure_parent(&plist)?;
-    ensure_private_log(&log_path)?;
+    ensure_private_log(&log_path)
+        .map_err(|err| format!("could not prepare the autosync log: {err}"))?;
     let binary = std::env::current_exe()
         .map_err(|_| "could not resolve the current noesora binary path".to_owned())?;
-    fs::write(&plist, plist_contents(&binary, &log_path, interval))
-        .map_err(|_| "could not write the autosync LaunchAgent plist".to_owned())?;
+    write_plist(&plist, &plist_contents(&binary, &log_path, interval))
+        .map_err(|err| format!("could not write the autosync LaunchAgent plist: {err}"))?;
     let _ = ProcessCommand::new("launchctl")
         .args(["unload", "-w"])
         .arg(&plist)
@@ -195,46 +198,99 @@ fn log_path(store: &Store) -> PathBuf {
     base.join("logs").join("local-autosync.log")
 }
 
-fn ensure_parent(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Err("the autosync path has no parent directory".to_owned());
+fn create_parent(path: &Path) -> io::Result<&Path> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "autosync path has no parent")
+        })?;
+    fs::create_dir_all(parent)?;
+    Ok(parent)
+}
+
+#[cfg(unix)]
+fn open_parent(path: &Path) -> io::Result<fs::File> {
+    let parent = create_parent(path)?;
+    let directory = unix_fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(directory.into())
+}
+
+#[cfg(unix)]
+fn open_autosync_file(
+    parent: &fs::File,
+    path: &Path,
+    flags: OFlags,
+    mode: Mode,
+) -> io::Result<fs::File> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "autosync path has no filename")
+    })?;
+    let file = unix_fs::openat(
+        parent,
+        name,
+        flags | OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        mode,
+    )?;
+    Ok(file.into())
+}
+
+#[cfg(not(unix))]
+fn check_autosync_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "autosync path is a symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn write_plist(path: &Path, contents: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    let mut file = open_autosync_file(
+        &open_parent(path)?,
+        path,
+        OFlags::TRUNC,
+        Mode::from_raw_mode(0o666),
+    )?;
+    #[cfg(not(unix))]
+    let mut file = {
+        check_autosync_path(create_parent(path)?)?;
+        check_autosync_path(path)?;
+        fs::File::create(path)?
     };
-    fs::create_dir_all(parent).map_err(|_| "could not create the autosync directory".to_owned())
+    file.write_all(contents.as_bytes())
 }
 
 /// Create the autosync log directory and log file with owner-only permissions
 /// (0700 directory, 0600 file). The log can record local file paths, so it must
 /// not be readable by other users on the machine. Existing, looser permissions
 /// are tightened on every install.
-fn ensure_private_log(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Err("the autosync log path has no parent directory".to_owned());
-    };
-    fs::create_dir_all(parent)
-        .map_err(|_| "could not create the autosync log directory".to_owned())?;
+pub(crate) fn ensure_private_log(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-            .map_err(|_| "could not tighten the autosync log permissions".to_owned())?;
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|_| "could not create the autosync log file".to_owned())?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|_| "could not tighten the autosync log permissions".to_owned())?;
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = open_parent(path)?;
+        parent.set_permissions(fs::Permissions::from_mode(0o700))?;
+        let log = open_autosync_file(&parent, path, OFlags::APPEND, Mode::from_raw_mode(0o600))?;
+        log.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     {
-        if !path.exists() {
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|_| "could not create the autosync log file".to_owned())?;
-        }
+        check_autosync_path(create_parent(path)?)?;
+        check_autosync_path(path)?;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
     }
     Ok(())
 }
@@ -341,7 +397,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plist_interval(&path), Some(120));
+        write_plist(
+            &path,
+            &plist_contents(Path::new("/bin/true"), &dir.join("log"), 60),
+        )
+        .unwrap();
+        assert_eq!(plist_interval(&path), Some(60));
+        let fresh = dir.join("LaunchAgents").join("job.plist");
+        write_plist(&fresh, "plist contents").unwrap();
+        assert_eq!(fs::read_to_string(fresh).unwrap(), "plist contents");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn autosync_writes_refuse_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temp = crate::cloud::test_support::TempStore::new();
+        let paths = temp.path.join("autosync");
+        fs::create_dir(&paths).unwrap();
+        let target = temp.path.join("target");
+        fs::write(&target, "unchanged").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let missing = temp.path.join("missing-target");
+
+        for target in [&target, &missing] {
+            let plist = paths.join("job.plist");
+            let log = paths.join("autosync.log");
+            symlink(target, &plist).unwrap();
+            symlink(target, &log).unwrap();
+            assert!(write_plist(&plist, "new plist").is_err());
+            assert!(ensure_private_log(&log).is_err());
+            assert_eq!(fs::read_link(&plist).unwrap(), *target);
+            assert_eq!(fs::read_link(&log).unwrap(), *target);
+            fs::remove_file(plist).unwrap();
+            fs::remove_file(log).unwrap();
+        }
+
+        assert_eq!(fs::read_to_string(&target).unwrap(), "unchanged");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(!missing.exists());
+
+        let linked_dir = temp.path.join("linked-dir");
+        symlink(&paths, &linked_dir).unwrap();
+        assert!(write_plist(&linked_dir.join("job.plist"), "new plist").is_err());
+        assert!(ensure_private_log(&linked_dir.join("autosync.log")).is_err());
+        assert!(fs::read_dir(paths).unwrap().next().is_none());
     }
 
     #[cfg(unix)]

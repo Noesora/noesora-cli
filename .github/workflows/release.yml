@@ -69,21 +69,12 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-    env:
-      ENGINE_TOKEN: ${{ secrets.NOESORA_ENGINE_TOKEN }}
     steps:
       - name: Check out CLI
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: noesora-cli
           persist-credentials: false
-      - name: Require private engine read token
-        shell: bash
-        run: |
-          if [ -z "$ENGINE_TOKEN" ]; then
-            echo "::error::Add the NOESORA_ENGINE_TOKEN repository secret with read access to Noesora/noesora-engine."
-            exit 1
-          fi
       - name: Read pinned engine revision
         id: engine
         shell: bash
@@ -94,11 +85,13 @@ jobs:
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
       - name: Check out pinned engine
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          ENGINE_TOKEN: ${{ secrets.NOESORA_ENGINE_TOKEN }}
         with:
           repository: Noesora/noesora-engine
           ref: ${{ steps.engine.outputs.revision }}
           path: noesora-engine
-          token: ${{ secrets.NOESORA_ENGINE_TOKEN }}
+          token: ${{ env.ENGINE_TOKEN }}
           persist-credentials: false
       - name: Confirm engine commit
         shell: bash
@@ -131,9 +124,9 @@ jobs:
           fi
           scripts/package-release.sh "$binary" "$out" "$ASSET"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            (cd "$out" && sha256sum "$ASSET" > "$ASSET.sha256")
+            (cd "$out" && sha256sum "$ASSET" "$ASSET.tar.gz" > "$ASSET.sha256")
           else
-            (cd "$out" && shasum -a 256 "$ASSET" > "$ASSET.sha256")
+            (cd "$out" && shasum -a 256 "$ASSET" "$ASSET.tar.gz" > "$ASSET.sha256")
           fi
       - name: Upload release files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -163,7 +156,15 @@ jobs:
           cat *.sha256 > SHA256SUMS
           rm -f *.sha256
           sort -k2 SHA256SUMS -o SHA256SUMS
-          sha256sum -c SHA256SUMS
+      - name: Verify release asset checksums
+        shell: bash
+        working-directory: release-assets
+        run: |
+          export LC_ALL=C
+          diff -u \
+            <(printf '%s\n' * | sed '/^SHA256SUMS$/d' | sort) \
+            <(cut -c 67- SHA256SUMS | sort)
+          sha256sum --check --strict SHA256SUMS
           ls -lh
       - name: Publish GitHub release
         shell: bash
@@ -182,7 +183,7 @@ jobs:
           - Linux x86_64: `noesora-x86_64-unknown-linux-gnu`
           - Windows x86_64: `noesora-x86_64-pc-windows-msvc.exe`
 
-          `SHA256SUMS` covers every binary. Verify it before installation. The setup guide is at https://noesora.xyz/setup.md.
+          `SHA256SUMS` covers every binary and bundle. Verify it before installation. The setup guide is at https://noesora.xyz/setup.md.
 
           Each `.tar.gz` bundle carries the binary, LICENSE, and NOTICE.
           EOF
