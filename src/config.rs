@@ -17,5 +17,12 @@ pub(crate) fn require_json_safe_store(store: &Store) -> EngineResult<()> {
 
 /// Open the one user-global store; the process working directory is never consulted.
 pub fn open_store() -> EngineResult<Store> {
-    Store::from_env()
+    let store = Store::from_env()?;
+    if let Err(error) = crate::maintenance::clean_stale_indexes(&store) {
+        crate::progress::stage(
+            "index",
+            format!("could not clean stale index files: {error}"),
+        );
+    }
+    Ok(store)
 }

@@ -639,7 +639,7 @@ fn setup_no_agents_skips_agents_md_and_reports_skipped() {
     assert!(stdout.contains("Project-open protocol"), "{stdout}");
     assert!(stdout.contains("noesora context"), "{stdout}");
     assert!(
-        stdout.contains("Cloud sync (free tier, 100 MB)"),
+        stdout.contains("Cloud sync (free tier, 100 MiB)"),
         "{stdout}"
     );
     assert!(

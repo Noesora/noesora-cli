@@ -15,8 +15,9 @@ use noesora_engine::{ImportReport, Store};
 #[cfg(unix)]
 use rustix::fs::{self as unix_fs, Mode, OFlags};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
-pub(crate) const AUTOSYNC_LABEL: &str = "xyz.noesora.autosync";
+const AUTOSYNC_LABEL: &str = "xyz.noesora.autosync";
 pub(crate) const AUTOSYNC_INTERVAL_SECONDS: u64 = 60;
 pub(crate) const MIN_INTERVAL_SECONDS: u64 = 10;
 pub(crate) const MAX_INTERVAL_SECONDS: u64 = 86_400;
@@ -26,6 +27,9 @@ pub(crate) const MAX_INTERVAL_SECONDS: u64 = 86_400;
 pub(crate) struct TickReport {
     pub imports: Vec<ImportReport>,
     pub errors: Vec<String>,
+    pub deferred_files: usize,
+    pub deferred_bytes: u64,
+    pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexed: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,12 +39,11 @@ pub(crate) struct TickReport {
 }
 
 /// Run one autosync pass now: import every enabled source root, then build
-/// pending embeddings. A missing embedding model is reported softly so the
-/// background job keeps importing instead of flapping.
+/// pending embeddings. An indexing error is returned alongside the imports.
 pub(crate) fn tick(store: &Store) -> Result<TickReport, String> {
     crate::progress::stage("autosync", "running local autosync pass");
     crate::progress::stage("sync", "importing enabled sources");
-    let sync = match store.sync() {
+    let sync = match crate::maintenance::sync(store) {
         Ok(sync) => {
             crate::progress::finish(
                 "sync",
@@ -60,12 +63,15 @@ pub(crate) fn tick(store: &Store) -> Result<TickReport, String> {
     let mut report = TickReport {
         imports: sync.imports,
         errors: sync.errors,
+        deferred_files: sync.deferred_files,
+        deferred_bytes: sync.deferred_bytes,
+        complete: sync.complete,
         indexed: None,
         remaining: None,
         embedding_error: None,
     };
     crate::progress::stage("index", "building pending embeddings");
-    match store.index_embeddings() {
+    match crate::maintenance::index_embeddings(store) {
         Ok(index) => {
             crate::progress::finish(
                 "index",
@@ -94,22 +100,25 @@ pub(crate) fn tick(store: &Store) -> Result<TickReport, String> {
 pub(crate) struct AutosyncState {
     pub enabled: bool,
     pub loaded: bool,
-    pub label: &'static str,
+    pub label: String,
     pub interval_seconds: u64,
     pub plist_path: PathBuf,
     pub log_path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_log_line: Option<String>,
 }
 
 pub(crate) fn install(store: &Store, interval: u64) -> Result<AutosyncState, String> {
-    let plist = plist_path()?;
-    let log_path = log_path(store);
+    let label = label(store);
+    let plist = plist_path(&label)?;
+    let log_path = log_path(store, &label);
+    let binary = binary_path()?;
+    let contents = plist_contents(&binary, store_home(store), &label, &log_path, interval)?;
     ensure_private_log(&log_path)
         .map_err(|err| format!("could not prepare the autosync log: {err}"))?;
-    let binary = std::env::current_exe()
-        .map_err(|_| "could not resolve the current noesora binary path".to_owned())?;
-    write_plist(&plist, &plist_contents(&binary, &log_path, interval))
+    write_plist(&plist, &contents)
         .map_err(|err| format!("could not write the autosync LaunchAgent plist: {err}"))?;
     let _ = ProcessCommand::new("launchctl")
         .args(["unload", "-w"])
@@ -128,36 +137,52 @@ pub(crate) fn install(store: &Store, interval: u64) -> Result<AutosyncState, Str
     Ok(AutosyncState {
         enabled: true,
         loaded: true,
-        label: AUTOSYNC_LABEL,
+        label,
         interval_seconds: interval,
         plist_path: plist,
         log_path,
+        configuration_error: None,
         last_log_line: None,
     })
 }
 
-pub(crate) fn uninstall() -> Result<bool, String> {
-    let plist = plist_path()?;
-    let existed = plist.exists();
-    if existed {
-        let _ = ProcessCommand::new("launchctl")
-            .args(["unload", "-w"])
-            .arg(&plist)
-            .status();
-        fs::remove_file(&plist)
-            .map_err(|_| "could not remove the autosync LaunchAgent plist".to_owned())?;
+pub(crate) fn uninstall(store: &Store) -> Result<bool, String> {
+    let label = label(store);
+    let plist = plist_path(&label)?;
+    match fs::remove_file(&plist) {
+        Ok(()) => {
+            // A copied or edited plist may name a different store's job.
+            let _ = ProcessCommand::new("launchctl")
+                .args(["remove", &label])
+                .status();
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err("could not remove the autosync LaunchAgent plist".to_owned()),
     }
-    Ok(existed)
 }
 
 pub(crate) fn state(store: &Store) -> Result<AutosyncState, String> {
-    let plist = plist_path()?;
-    let log_path = log_path(store);
-    let enabled = plist.exists();
-    let interval = plist_interval(&plist).unwrap_or(AUTOSYNC_INTERVAL_SECONDS);
+    let label = label(store);
+    let plist = plist_path(&label)?;
+    let log_path = log_path(store, &label);
+    let (interval, configuration_error) = match fs::symlink_metadata(&plist) {
+        Ok(metadata) if metadata.is_file() => {
+            let text = fs::read_to_string(&plist)
+                .map_err(|err| format!("Could not read the autosync plist: {err}"))?;
+            match verified_interval(&text, &binary_path()?, store_home(store), &label, &log_path) {
+                Some(interval) => (Some(interval), None),
+                None => (None, Some(invalid_configuration())),
+            }
+        }
+        Ok(_) => (None, Some(invalid_configuration())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (None, None),
+        Err(err) => return Err(format!("Could not inspect the autosync plist: {err}")),
+    };
+    let enabled = interval.is_some();
     let loaded = enabled
         && ProcessCommand::new("launchctl")
-            .args(["list", AUTOSYNC_LABEL])
+            .args(["list", &label])
             .output()
             .map(|output| output.status.success())
             .unwrap_or(false);
@@ -165,17 +190,35 @@ pub(crate) fn state(store: &Store) -> Result<AutosyncState, String> {
     Ok(AutosyncState {
         enabled,
         loaded,
-        label: AUTOSYNC_LABEL,
-        interval_seconds: interval,
+        label,
+        interval_seconds: interval.unwrap_or(AUTOSYNC_INTERVAL_SECONDS),
         plist_path: plist,
         log_path,
+        configuration_error,
         last_log_line,
     })
 }
 
-/// Cheap enabled check for status hints: no launchctl call, no plist parse.
-pub(crate) fn is_installed() -> bool {
-    plist_path().is_ok_and(|plist| plist.exists())
+fn invalid_configuration() -> String {
+    "The installed plist does not match this store. Run `noesora autosync enable` to reinstall it."
+        .to_owned()
+}
+
+fn binary_path() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map_err(|_| "could not resolve the current noesora binary path".to_owned())
+}
+
+fn store_home(store: &Store) -> &Path {
+    store
+        .root()
+        .parent()
+        .expect("store is rooted in NOESORA_HOME")
+}
+
+fn label(store: &Store) -> String {
+    let digest = Sha256::digest(store_home(store).as_os_str().as_encoded_bytes());
+    format!("{AUTOSYNC_LABEL}.{digest:x}")
 }
 
 fn home_dir() -> Result<PathBuf, String> {
@@ -185,17 +228,15 @@ fn home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "HOME is not set, so the autosync LaunchAgent path is unknown".to_owned())
 }
 
-fn plist_path() -> Result<PathBuf, String> {
+fn plist_path(label: &str) -> Result<PathBuf, String> {
     Ok(home_dir()?
         .join("Library")
         .join("LaunchAgents")
-        .join(format!("{AUTOSYNC_LABEL}.plist")))
+        .join(format!("{label}.plist")))
 }
 
-fn log_path(store: &Store) -> PathBuf {
-    let root = store.root();
-    let base = root.parent().unwrap_or(root);
-    base.join("logs").join("local-autosync.log")
+fn log_path(store: &Store, label: &str) -> PathBuf {
+    store_home(store).join("logs").join(format!("{label}.log"))
 }
 
 fn create_parent(path: &Path) -> io::Result<&Path> {
@@ -304,15 +345,29 @@ fn xml_escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-pub(crate) fn plist_contents(binary: &Path, log_path: &Path, interval: u64) -> String {
-    let binary = xml_escape(&binary.display().to_string());
-    let log = xml_escape(&log_path.display().to_string());
-    format!(
+fn plist_contents(
+    binary: &Path,
+    home: &Path,
+    label: &str,
+    log_path: &Path,
+    interval: u64,
+) -> Result<String, String> {
+    fn path_xml(path: &Path) -> Result<String, String> {
+        let value = path.to_str().ok_or("autosync paths must be valid UTF-8")?;
+        if value.chars().any(char::is_control) {
+            return Err("autosync paths must not contain control characters".to_owned());
+        }
+        Ok(xml_escape(value))
+    }
+    let binary = path_xml(binary)?;
+    let log = path_xml(log_path)?;
+    let home = path_xml(home)?;
+    Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
 <dict>\n\
-  <key>Label</key><string>{AUTOSYNC_LABEL}</string>\n\
+  <key>Label</key><string>{label}</string>\n\
   <key>ProgramArguments</key>\n\
   <array>\n\
     <string>{binary}</string>\n\
@@ -320,22 +375,33 @@ pub(crate) fn plist_contents(binary: &Path, log_path: &Path, interval: u64) -> S
     <string>autosync</string>\n\
     <string>tick</string>\n\
   </array>\n\
+  <key>EnvironmentVariables</key>\n\
+  <dict><key>NOESORA_HOME</key><string>{home}</string></dict>\n\
   <key>RunAtLoad</key><true/>\n\
   <key>StartInterval</key><integer>{interval}</integer>\n\
   <key>StandardOutPath</key><string>{log}</string>\n\
   <key>StandardErrorPath</key><string>{log}</string>\n\
 </dict>\n\
 </plist>\n"
-    )
+    ))
 }
 
-fn plist_interval(plist: &Path) -> Option<u64> {
-    let text = fs::read_to_string(plist).ok()?;
+fn verified_interval(
+    text: &str,
+    binary: &Path,
+    home: &Path,
+    label: &str,
+    log: &Path,
+) -> Option<u64> {
     let key = text.find("<key>StartInterval</key>")?;
     let rest = &text[key..];
     let open = rest.find("<integer>")? + "<integer>".len();
     let close = rest[open..].find("</integer>")?;
-    rest[open..open + close].trim().parse().ok()
+    let interval = rest[open..open + close].parse().ok()?;
+    if !(MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(&interval) {
+        return None;
+    }
+    (text == plist_contents(binary, home, label, log, interval).ok()?).then_some(interval)
 }
 
 fn last_log_line(path: &Path) -> Option<String> {
@@ -347,12 +413,8 @@ fn last_log_line(path: &Path) -> Option<String> {
 }
 
 /// One-line status for `noesora status` output.
-pub(crate) fn status_hint() -> String {
-    if is_installed() {
-        "Background autosync: enabled. Run `noesora autosync status` for details.".to_owned()
-    } else {
-        "Background autosync: not enabled. Run `noesora autosync enable` to keep memory current automatically.".to_owned()
-    }
+pub(crate) fn status_hint() -> &'static str {
+    "Run `noesora autosync status` to check background autosync for this store."
 }
 
 #[cfg(test)]
@@ -363,10 +425,15 @@ mod tests {
     fn plist_runs_one_local_tick_on_interval() {
         let contents = plist_contents(
             Path::new("/Users/test/.local/bin/noesora"),
+            Path::new("/Users/test/isolated & memory"),
+            "xyz.noesora.autosync.test",
             Path::new("/Users/test/.noesora/logs/local-autosync.log"),
             60,
-        );
-        assert!(contents.contains("<string>xyz.noesora.autosync</string>"));
+        )
+        .unwrap();
+        assert!(contents.contains("<string>xyz.noesora.autosync.test</string>"));
+        assert!(contents
+            .contains("<key>NOESORA_HOME</key><string>/Users/test/isolated &amp; memory</string>"));
         assert!(contents.contains("<string>/Users/test/.local/bin/noesora</string>"));
         assert!(contents.contains("<string>--json</string>"));
         assert!(contents.contains("<string>autosync</string>"));
@@ -391,18 +458,32 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("job.plist");
-        fs::write(
-            &path,
-            plist_contents(Path::new("/bin/true"), &dir.join("log"), 120),
-        )
-        .unwrap();
-        assert_eq!(plist_interval(&path), Some(120));
-        write_plist(
-            &path,
-            &plist_contents(Path::new("/bin/true"), &dir.join("log"), 60),
-        )
-        .unwrap();
-        assert_eq!(plist_interval(&path), Some(60));
+        let binary = Path::new("/bin/true");
+        let label = "xyz.noesora.autosync.test";
+        let log = dir.join("log");
+        for interval in [120, 60] {
+            write_plist(
+                &path,
+                &plist_contents(binary, &dir, label, &log, interval).unwrap(),
+            )
+            .unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                verified_interval(&text, binary, &dir, label, &log),
+                Some(interval)
+            );
+            for (before, after) in [
+                ("NOESORA_HOME", "HOME"),
+                ("<string>tick</string>", "<string>enable</string>"),
+                ("StandardOutPath", "AnotherPath"),
+                (label, "xyz.noesora.autosync.other"),
+            ] {
+                assert_eq!(
+                    verified_interval(&text.replace(before, after), binary, &dir, label, &log),
+                    None
+                );
+            }
+        }
         let fresh = dir.join("LaunchAgents").join("job.plist");
         write_plist(&fresh, "plist contents").unwrap();
         assert_eq!(fs::read_to_string(fresh).unwrap(), "plist contents");

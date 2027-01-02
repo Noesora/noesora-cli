@@ -1042,7 +1042,7 @@ fn device_instructions(device: &DeviceAuthorization) -> String {
     if let Some(complete) = &device.verification_uri_complete {
         text.push_str(&format!("\nVerification URI complete: {complete}"));
     }
-    text.push_str("\nThe device code stays in process memory and is never printed or stored.");
+    text.push_str("\nEnter the user code above if prompted. Tokens are not printed.");
     text
 }
 
@@ -2122,6 +2122,7 @@ mod tests {
             interval: 5,
         };
         let text = device_instructions(&device);
+        assert!(text.contains("Enter the user code above if prompted."));
         assert!(text.contains("https://example.invalid/device"));
         assert!(text.contains("ABCD-EFGH"));
         assert!(text.contains("https://example.invalid/device?user_code=ABCD-EFGH"));

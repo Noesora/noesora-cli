@@ -758,6 +758,10 @@ fn note_query_model_state_and_semantic_errors_use_engine_results() {
         "index without installed model",
     );
     assert_json_error(&index, &error, "index without installed model");
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("Run noesora model install && noesora index"));
 
     let (semantic, error) = json_output(
         &mut bin(&home, &cwd).args(["search", "credential", "--mode", "semantic", "--json"]),
@@ -769,6 +773,10 @@ fn note_query_model_state_and_semantic_errors_use_engine_results() {
         "MODEL_UNAVAILABLE",
         "semantic search without model",
     );
+    assert!(error["error"]
+        .as_str()
+        .unwrap()
+        .contains("Run noesora model install && noesora index"));
 }
 
 #[test]
@@ -1524,6 +1532,144 @@ fn discovery_finds_fixture_omp_and_claude_session_dirs() {
 }
 
 #[test]
+fn maintenance_backs_off_and_cleans_stale_indexes_only_when_engine_is_idle() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    let (init, _) = json_output(
+        bin(&home, &cwd).args(["--json", "init", "--no-autosync"]),
+        "init",
+    );
+    assert_success(&init, "init");
+    let store = home.join("store");
+    let stale = store.join(".index-123-abcd-2.sqlite");
+    let journal = store.join(".index-123-abcd-2.sqlite-journal");
+    let unrelated = store.join(".index-user-backup.sqlite");
+    for path in [&stale, &journal, &unrelated] {
+        fs::write(path, b"unused").unwrap();
+    }
+    let engine_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.join(".store.lock"))
+        .unwrap();
+    engine_lock.try_lock().unwrap();
+    let (tick, skipped) = json_output(
+        bin(&home, &cwd).args(["--json", "autosync", "tick"]),
+        "busy tick",
+    );
+    assert_success(&tick, "busy tick");
+    assert_eq!(skipped["skipped"], "busy");
+    assert!(stale.exists());
+    assert!(journal.exists());
+    drop(engine_lock);
+
+    let maintenance_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.join(".maintenance.lock"))
+        .unwrap();
+    maintenance_lock.try_lock().unwrap();
+    for command in ["sync", "rebuild"] {
+        let (busy, error) = json_output(
+            bin(&home, &cwd).args(["--json", command]),
+            "busy maintenance command",
+        );
+        assert_json_error(&busy, &error, "busy maintenance command");
+        assert!(error["error"].as_str().unwrap().contains("busy"));
+    }
+    assert!(!stale.exists());
+    assert!(!journal.exists());
+    assert!(unrelated.exists());
+    drop(maintenance_lock);
+    let (rebuild, _) = json_output(
+        bin(&home, &cwd).args(["--json", "rebuild"]),
+        "rebuild after lock release",
+    );
+    assert_success(&rebuild, "rebuild after lock release");
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_quarantines_malformed_and_non_private_notes_without_losing_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    let (note, _) = json_output(
+        bin(&home, &cwd).args([
+            "--json",
+            "note",
+            "--title",
+            "Healthy note",
+            "Durable content",
+        ]),
+        "create healthy note",
+    );
+    assert_success(&note, "create healthy note");
+    let store = home.join("store");
+    let database = store.join("index.sqlite");
+    for (name, mode, content) in [
+        ("malformed.md", 0o600, &b"not UTF-8\xff"[..]),
+        ("world-readable.md", 0o644, &b"# World-readable note\n"[..]),
+    ] {
+        let latest_index = fs::read(&database).unwrap();
+        let bad_note = store.join("records/notes").join(name);
+        fs::write(&bad_note, content).unwrap();
+        fs::set_permissions(&bad_note, fs::Permissions::from_mode(mode)).unwrap();
+        let (rebuild, error) = json_output(
+            bin(&home, &cwd).args(["--json", "rebuild"]),
+            "rebuild with bad canonical note",
+        );
+        assert_json_error(&rebuild, &error, "rebuild with bad canonical note");
+        assert_eq!(fs::read(&database).unwrap(), latest_index);
+        let (repair, report) = json_output(
+            bin(&home, &cwd).args(["--json", "repair", "--quarantine", name]),
+            "quarantine and rebuild",
+        );
+        assert_success(&repair, "quarantine and rebuild");
+        assert_eq!(report["status"]["records"], 1);
+        let moved = PathBuf::from(report["quarantined"].as_str().unwrap());
+        assert!(moved.starts_with(&store));
+        assert!(!bad_note.exists());
+        assert_eq!(fs::read(moved).unwrap(), content);
+    }
+}
+
+#[test]
+fn sync_defers_files_beyond_its_count_and_byte_budgets() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("cwd");
+    let sources = fixture.dir("transcripts");
+    for index in 0..21 {
+        let id = format!("transcript-{index}");
+        omp_fixture(&sources.join(format!("{id}.jsonl")), &id);
+    }
+    let oversized = fs::File::create(sources.join("oversized.jsonl")).unwrap();
+    oversized.set_len(5 * 1024 * 1024).unwrap();
+    drop(oversized);
+    let (add, _) = json_output(
+        bin(&home, &cwd)
+            .args(["--json", "source", "add", "--client", "omp"])
+            .arg(&sources),
+        "add transcript root",
+    );
+    assert_success(&add, "add transcript root");
+    for (expected_imports, expected_deferred) in [(20, 2), (1, 1)] {
+        let (sync, report) = json_output(bin(&home, &cwd).args(["--json", "sync"]), "bounded sync");
+        assert_success(&sync, "bounded sync");
+        assert_eq!(
+            report["imports"].as_array().unwrap().len(),
+            expected_imports
+        );
+        assert_eq!(report["deferred_files"], expected_deferred);
+        assert!(report["deferred_bytes"].as_u64().unwrap() >= 5 * 1024 * 1024);
+        assert_eq!(report["complete"], false);
+    }
+}
+
+#[test]
 fn autosync_tick_imports_enabled_sources_and_skips_disabled() {
     let fixture = Fixture::new();
     let home = fixture.dir("store-home");
@@ -1571,8 +1717,11 @@ fn autosync_tick_imports_enabled_sources_and_skips_disabled() {
             .args(["--json", "autosync", "tick"]),
         "autosync tick",
     );
-    assert_success(&tick, "autosync tick");
-    assert_eq!(report["ok"], true);
+    assert_json_error(&tick, &report, "autosync tick without an embedding model");
+    assert!(report["embedding_error"]
+        .as_str()
+        .unwrap()
+        .contains("Run noesora model install && noesora index"));
     assert_eq!(report["imports"].as_array().unwrap().len(), 1);
     assert_eq!(report["errors"], json!([]));
     let imported = report["imports"][0]["session_id"].as_str().unwrap();
@@ -1592,8 +1741,11 @@ fn autosync_tick_imports_enabled_sources_and_skips_disabled() {
             .args(["--json", "autosync", "tick"]),
         "autosync tick rerun",
     );
-    assert_success(&second, "autosync tick rerun");
-    assert_eq!(second_report["ok"], true);
+    assert_json_error(
+        &second,
+        &second_report,
+        "autosync tick rerun without an embedding model",
+    );
     let (after, listing) = json_output(
         &mut bin(&home, &cwd).args(["--json", "session", "list"]),
         "session list after rerun",
@@ -1611,32 +1763,97 @@ fn autosync_tick_imports_enabled_sources_and_skips_disabled() {
     assert_success(&status, "autosync status");
     assert_eq!(state["ok"], true);
     assert_eq!(state["enabled"], false);
-    assert_eq!(state["label"], "xyz.noesora.autosync");
+    assert!(state["label"]
+        .as_str()
+        .unwrap()
+        .starts_with("xyz.noesora.autosync."));
+    let other_home = fixture.dir("another-store");
+    let (status, other) = json_output(
+        bin(&other_home, &cwd)
+            .env("HOME", &user_home)
+            .args(["--json", "autosync", "status"]),
+        "status for another store",
+    );
+    assert_success(&status, "status for another store");
+    for field in ["label", "plist_path", "log_path"] {
+        assert_ne!(
+            state[field], other[field],
+            "{field} must be isolated by store"
+        );
+    }
+
+    let plist = Path::new(state["plist_path"].as_str().unwrap());
+    fs::create_dir_all(plist.parent().unwrap()).unwrap();
+    fs::write(plist, "<key>StartInterval</key><integer>60</integer>").unwrap();
+    let (status, mismatched) = json_output(
+        bin(&home, &cwd)
+            .env("HOME", &user_home)
+            .args(["--json", "autosync", "status"]),
+        "status of mismatched plist",
+    );
+    assert_success(&status, "status of mismatched plist");
+    assert_eq!(mismatched["enabled"], false);
+    assert_eq!(mismatched["loaded"], false);
+    assert!(mismatched["configuration_error"].is_string());
+
+    let other_plist = Path::new(other["plist_path"].as_str().unwrap());
+    fs::write(other_plist, "other store").unwrap();
+    let (disable, disabled) = json_output(
+        bin(&home, &cwd)
+            .env("HOME", &user_home)
+            .args(["--json", "autosync", "disable"]),
+        "disable one store's autosync",
+    );
+    assert_success(&disable, "disable one store's autosync");
+    assert_eq!(disabled["removed"], true);
+    assert!(!plist.exists());
+    assert_eq!(fs::read_to_string(other_plist).unwrap(), "other store");
 }
 
 #[test]
-fn init_auto_discovers_sources_and_reports_autosync_state() {
+fn init_discovery_is_opt_in_and_only_previews_in_custom_homes() {
     let fixture = Fixture::new();
     let home = fixture.dir("store-home");
     let cwd = fixture.dir("workspace");
     let layout = discovery_layout(&fixture);
 
-    // With HOME visible and autosync opted out, init still auto-discovers.
     let (init, report) = json_output(
-        &mut bin(&home, &cwd).env("HOME", &layout.user_home).args([
-            "--json",
-            "init",
-            "--no-autosync",
-        ]),
-        "init with discovery",
+        bin(&home, &cwd)
+            .env("HOME", &layout.user_home)
+            .args(["--json", "init", "--no-autosync"]),
+        "init without discovery",
     );
-    assert_success(&init, "init with discovery");
+    assert_success(&init, "init without discovery");
     assert_eq!(report["ok"], true);
     assert_eq!(report["root"], home.join("store").display().to_string());
     assert_eq!(
         report["autosync"],
         json!({"enabled": false, "skipped": true})
     );
+    assert_eq!(report["discovered"], json!([]));
+    assert_eq!(report["enabled"], json!([]));
+
+    let (init, report) = json_output(
+        &mut bin(&home, &cwd).env("HOME", &layout.user_home).args([
+            "--json",
+            "init",
+            "--no-autosync",
+            "--discover",
+        ]),
+        "init discovery in custom store",
+    );
+    assert_success(&init, "init discovery in custom store");
+    assert!(!report["discovered"].as_array().unwrap().is_empty());
+    assert_eq!(report["enabled"], json!([]));
+
+    let (init, report) = json_output(
+        bin(&home, &cwd)
+            .env("HOME", &layout.user_home)
+            .env_remove("NOESORA_HOME")
+            .args(["--json", "init", "--no-autosync", "--discover"]),
+        "opt-in discovery in default store",
+    );
+    assert_success(&init, "opt-in discovery in default store");
     let enabled_clients: Vec<&str> = report["enabled"]
         .as_array()
         .expect("enabled sources")
@@ -2227,9 +2444,8 @@ fn autosync_tick_is_silent_by_default_and_verbose_exposes_stages() {
         &mut bin(&home, &cwd).args(["--json", "autosync", "tick"]),
         "autosync tick quiet",
     );
-    assert_success(&quiet, "autosync tick quiet");
     let quiet_json: Value = serde_json::from_slice(&quiet.stdout).expect("autosync JSON stdout");
-    assert_eq!(quiet_json["ok"], true);
+    assert_json_error(&quiet, &quiet_json, "autosync tick quiet without a model");
     assert!(
         quiet.stderr.is_empty(),
         "autosync tick must stay silent by default: {}",
@@ -2240,9 +2456,12 @@ fn autosync_tick_is_silent_by_default_and_verbose_exposes_stages() {
         &mut bin(&home, &cwd).args(["--json", "--verbose", "autosync", "tick"]),
         "autosync tick verbose",
     );
-    assert_success(&verbose, "autosync tick verbose");
     let verbose_json: Value = serde_json::from_slice(&verbose.stdout).expect("verbose JSON stdout");
-    assert_eq!(verbose_json["ok"], true);
+    assert_json_error(
+        &verbose,
+        &verbose_json,
+        "autosync tick verbose without a model",
+    );
     let stderr = String::from_utf8_lossy(&verbose.stderr);
     assert!(stderr.contains("• sync:"), "{stderr}");
     assert!(stderr.contains("• autosync:"), "{stderr}");
