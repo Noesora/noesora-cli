@@ -32,7 +32,7 @@ impl From<ProgressArg> for ProgressMode {
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Cloud sync (free tier, 100 MB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, agent, task, app, brain, feedback, and team commands and `model install` use the network. Local commands and local MCP stay offline."
+    after_help = "Cloud sync (free tier, 100 MiB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nOnly Cloud, agent, task, app, brain, feedback, and team commands and `model install` use the network. Local commands and local MCP stay offline."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -65,6 +65,9 @@ enum Command {
         /// Skip enabling background autosync during init.
         #[arg(long)]
         no_autosync: bool,
+        /// Discover coding-tool transcript roots (preview only with a custom NOESORA_HOME).
+        #[arg(long)]
+        discover: bool,
     },
     /// Show status for the user-global store.
     Status,
@@ -118,6 +121,12 @@ enum Command {
     Index,
     /// Rebuild derived store data from canonical snapshots and records.
     Rebuild,
+    /// Rebuild the index, optionally quarantining one damaged note without deleting it.
+    Repair {
+        /// Markdown filename in records/notes to move out of the canonical records.
+        #[arg(long, value_name = "NOTE.md")]
+        quarantine: Option<PathBuf>,
+    },
     /// Import existing Markdown records without modifying their originals.
     ImportVault { path: PathBuf },
     /// Search local evidence with source citations.
@@ -231,7 +240,7 @@ enum Command {
     },
     /// Browse local memory in the terminal.
     Tui,
-    /// Cloud sync (free tier, 100 MB): connect, sync, status, logout, or read-only MCP.
+    /// Cloud sync (free tier, 100 MiB): connect, sync, status, logout, or read-only MCP.
     Cloud {
         #[command(subcommand)]
         action: crate::cloud::CloudCommand,
@@ -487,18 +496,57 @@ pub fn run() -> ExitCode {
 }
 
 fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitCode {
+    let _maintenance_guard = if matches!(
+        command,
+        Command::Sync
+            | Command::Autosync {
+                action: AutosyncCommand::Tick
+            }
+            | Command::Index
+            | Command::Rebuild
+            | Command::Repair { .. }
+    ) {
+        match crate::maintenance::try_begin(&store) {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                let error = "The local store is busy; retry after the current operation finishes.";
+                if matches!(command, Command::Autosync { .. }) {
+                    emit(
+                        json_output,
+                        json!({
+                            "ok": true, "command": "autosync tick", "skipped": "busy",
+                        }),
+                        error.to_owned(),
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                return fail(json_output, error);
+            }
+            Err(error) => return fail(json_output, error),
+        }
+    } else {
+        None
+    };
     match command {
-        Command::Init { no_autosync } => match store.status() {
+        Command::Init {
+            no_autosync,
+            discover,
+        } => match store.status() {
             Ok(status) => {
                 let mut text = format!("Initialized Noesora store at {}", status.root.display());
-                let (discovered, enabled, discovery_errors) = run_discovery(&store, false);
-                if !discovered.is_empty() {
-                    text.push_str(&format!(
-                        "\nAuto-discovered {} coding-tool session root(s); enabled {}.",
-                        discovered.len(),
-                        enabled.len()
-                    ));
-                }
+                let (discovered, enabled, discovery_errors) = if discover {
+                    let preview =
+                        std::env::var_os("NOESORA_HOME").is_some_and(|home| !home.is_empty());
+                    let (discovered, enabled, errors) = run_discovery(&store, preview);
+                    text.push('\n');
+                    text.push_str(&format_discovery(&discovered, &enabled, preview));
+                    if preview {
+                        text.push_str("\nCustom NOESORA_HOME: use `noesora source add` to explicitly enable a root.");
+                    }
+                    (discovered, enabled, errors)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new())
+                };
                 let autosync_payload = if no_autosync {
                     json!({"enabled": false, "skipped": true})
                 } else {
@@ -564,7 +612,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                         text.push_str(&hint);
                     }
                     text.push('\n');
-                    text.push_str(&crate::autosync::status_hint());
+                    text.push_str(crate::autosync::status_hint());
                 }
                 emit_command(json_output, "status", status, text)
             }
@@ -740,7 +788,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                     Err(err) => fail(json_output, err),
                 }
             }
-            AutosyncCommand::Disable => match crate::autosync::uninstall() {
+            AutosyncCommand::Disable => match crate::autosync::uninstall(&store) {
                 Ok(removed) => {
                     let text = if removed {
                         "Background autosync disabled.".to_owned()
@@ -758,9 +806,11 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             },
             AutosyncCommand::Status => match crate::autosync::state(&store) {
                 Ok(state) => {
-                    let text = format!(
+                    let mut text = format!(
                         "Background autosync: {}. Interval: {}s. Plist: {}. Log: {}.",
-                        if state.loaded {
+                        if state.configuration_error.is_some() {
+                            "configuration mismatch"
+                        } else if state.loaded {
                             "loaded"
                         } else if state.enabled {
                             "enabled but not loaded"
@@ -771,20 +821,24 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                         state.plist_path.display(),
                         state.log_path.display()
                     );
+                    if let Some(error) = &state.configuration_error {
+                        text.push(' ');
+                        text.push_str(error);
+                    }
                     emit_command(json_output, "autosync status", state, text)
                 }
                 Err(err) => fail(json_output, err),
             },
             AutosyncCommand::Tick => match crate::autosync::tick(&store) {
                 Ok(report) => {
-                    let has_errors = !report.errors.is_empty();
+                    let has_errors = !report.errors.is_empty() || report.embedding_error.is_some();
                     let text = format_tick(&report);
                     let payload = if json_output {
                         let imports = match serde_json::to_value(&report.imports) {
                             Ok(imports) => imports,
                             Err(err) => return fail(true, err),
                         };
-                        json!({
+                        let mut payload = json!({
                             "ok": !has_errors,
                             "command": "autosync tick",
                             "imports": imports,
@@ -792,7 +846,17 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                             "indexed": report.indexed,
                             "remaining": report.remaining,
                             "embedding_error": report.embedding_error,
-                        })
+                            "deferred_files": report.deferred_files,
+                            "deferred_bytes": report.deferred_bytes,
+                            "complete": report.complete,
+                        });
+                        if has_errors {
+                            payload["error"] = json!(report
+                                .embedding_error
+                                .as_deref()
+                                .unwrap_or("One or more configured sources failed to sync."));
+                        }
+                        payload
                     } else {
                         Value::Null
                     };
@@ -808,7 +872,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
         },
         Command::Sync => {
             progress::stage("sync", "importing enabled sources");
-            match store.sync() {
+            match crate::maintenance::sync(&store) {
                 Ok(report) => {
                     progress::finish(
                         "sync",
@@ -829,20 +893,23 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                             Ok(errors) => errors,
                             Err(err) => return fail(true, err),
                         };
+                        let mut payload = json!({
+                            "ok": !has_errors,
+                            "imports": imports,
+                            "errors": errors,
+                        });
+                        if report.deferred_files > 0 {
+                            payload["deferred_files"] = json!(report.deferred_files);
+                            payload["deferred_bytes"] = json!(report.deferred_bytes);
+                            payload["complete"] = json!(report.complete);
+                        }
                         if has_errors {
-                            let error = format!(
+                            payload["error"] = json!(format!(
                                 "{} configured source(s) failed to sync",
                                 report.errors.len()
-                            );
-                            json!({
-                                "ok": false,
-                                "error": error,
-                                "imports": imports,
-                                "errors": errors,
-                            })
-                        } else {
-                            json!({"ok": true, "imports": imports, "errors": errors})
+                            ));
                         }
+                        payload
                     } else {
                         Value::Null
                     };
@@ -887,7 +954,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
         },
         Command::Index => {
             progress::stage("index", "building pending local embeddings");
-            match store.index_embeddings() {
+            match crate::maintenance::index_embeddings(&store) {
                 Ok(report) => {
                     progress::finish(
                         "index",
@@ -912,6 +979,37 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             }
             Err(err) => fail(json_output, err),
         },
+        Command::Repair { quarantine } => {
+            let quarantined = if let Some(name) = quarantine {
+                match crate::maintenance::quarantine_note(&store, &name) {
+                    Ok(path) => Some(path),
+                    Err(error) => return fail(json_output, error),
+                }
+            } else {
+                None
+            };
+            match store.rebuild() {
+                Ok(status) => {
+                    let mut text = format_store_status(&status);
+                    if let Some(path) = &quarantined {
+                        text.push_str(&format!("\nQuarantined note: {}", path.display()));
+                    }
+                    emit_command(
+                        json_output,
+                        "repair",
+                        json!({"status": status, "quarantined": quarantined}),
+                        text,
+                    )
+                }
+                Err(error) => match quarantined {
+                    Some(path) => fail(
+                        json_output,
+                        format!("Moved note to {}; rebuild failed: {error}", path.display()),
+                    ),
+                    None => fail(json_output, error),
+                },
+            }
+        }
         Command::ImportVault { path } => match store.import_vault(&path) {
             Ok(imported) => {
                 emit(
@@ -1296,8 +1394,14 @@ fn format_tick(report: &crate::autosync::TickReport) -> String {
         ));
     }
     if let Some(error) = &report.embedding_error {
-        output.push_str("\nEmbedding skipped: ");
+        output.push_str("\nEmbedding failed: ");
         output.push_str(&clean_terminal(error));
+    }
+    if report.deferred_files > 0 {
+        output.push_str(&deferred_sync_message(
+            report.deferred_files,
+            report.deferred_bytes,
+        ));
     }
     for error in &report.errors {
         output.push_str("\nSource error: ");
@@ -1447,6 +1551,12 @@ fn format_sync(report: &noesora_engine::SyncReport) -> String {
         "Imported {} sessions from configured sources.",
         report.imports.len()
     );
+    if report.deferred_files > 0 {
+        output.push_str(&deferred_sync_message(
+            report.deferred_files,
+            report.deferred_bytes,
+        ));
+    }
     for error in &report.errors {
         output.push_str(
             "
@@ -1455,6 +1565,10 @@ Source error: ",
         output.push_str(&clean_terminal(error));
     }
     output
+}
+
+fn deferred_sync_message(files: usize, bytes: u64) -> String {
+    format!("\nDeferred {files} changed file(s) ({bytes} bytes) due to sync limits. Run sync again for the remaining files; files over 4 MiB must be imported explicitly.")
 }
 
 fn format_model(model: &noesora_engine::ModelStatus) -> String {

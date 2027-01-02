@@ -18,7 +18,7 @@
 
 Noesora gives your terminal, your MCP clients, and your coding agents one shared memory. Notes, handoffs, and imported session history live in a single user-global store on your machine. Search returns source-cited matches with byte spans and SHA-256 digests, or an explicit refusal when there is no evidence. Nothing is generated. Every answer points back to a source.
 
-The CLI, the MCP server, and the terminal browser all read the same store. Your current working directory never selects a vault or a database. Cloud sync is the default setup step on the free tier (100 MB), keeping the same memory connected across your laptop, the cloud, and your phone; local commands, search, and imports keep working offline.
+The CLI, the MCP server, and the terminal browser all read the same store. Your current working directory never selects a vault or a database. Cloud sync is the default setup step on the free tier (100 MiB), keeping the same memory connected across your laptop, the cloud, and your phone; local commands, search, and imports keep working offline.
 
 ## Install
 
@@ -28,7 +28,7 @@ Paste this into your coding agent:
 curl -fsSL https://noesora.xyz/setup.md
 ```
 
-The setup guide installs the CLI, the agent skill, and the MCP server, then offers to connect Noesora Cloud (free tier, 100 MB) as the default setup step. You can sign in or create an account with Google, GitHub, or Apple.
+The setup guide installs the CLI, the agent skill, and the MCP server, then offers to connect Noesora Cloud (free tier, 100 MiB) as the default setup step. You can sign in or create an account with Google, GitHub, or Apple.
 
 Prebuilt CLI binaries are in beta for macOS (Apple Silicon and Intel), Linux x86_64, and Windows x86_64, published to the latest GitHub release. On any other platform, use remote MCP. To build from source instead, see [Development](#development).
 
@@ -44,7 +44,7 @@ For per-tool MCP configuration snippets and the full command surface, see [`docs
 | **MCP for any agent** | A local stdio MCP server, with a read-only managed mode for scoped access. |
 | **Read-only SQL** | One `SELECT` or `WITH` statement, row-capped, for scriptable inspection. |
 | **Terminal browser** | Browse sessions and run live cited search without leaving the terminal. |
-| **Cloud sync (free tier, 100 MB)** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
+| **Cloud sync (free tier, 100 MiB)** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
 
 ## Quick start
 
@@ -65,7 +65,7 @@ noesora tui
 
 Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name; pass `--no-agents` to skip reading or modifying AGENTS.md while still creating or updating the project record (`agents_md.status = "skipped"`). Run `noesora context [--project <P>]` at session start to open project memory: it reports the project root-record status and lists up to 10 recent project records plus up to 10 shared cross-project records under project `shared`. Add `--facts` to read the read-only project fact view: the `Project <name>` profile note, current facts with revisions and files, superseded correction-chain history, and cited path / SHA-256 / indexed passage-span provenance. It reports unresolved supersedes parents or unavailable passage provenance explicitly and never writes records or extracts facts automatically.
 
-The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. After local setup, ask the user to connect Cloud sync on the free tier (100 MB): run `noesora cloud connect`, show the printed verification URI and user code so the user can approve the grant in a browser, then run `noesora cloud autosync enable` to keep the same memory connected across devices.
+The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. After local setup, ask the user to connect Cloud sync on the free tier (100 MiB): run `noesora cloud connect`, show the printed verification URI and user code so the user can approve the grant in a browser, then run `noesora cloud autosync enable` to keep the same memory connected across devices.
 
 In a source checkout, replace `noesora` with `cargo run --`.
 
@@ -92,7 +92,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 
 | Command | Purpose |
 |---|---|
-| `noesora init` | Initialize the user-global store, auto-discover known tool session roots, and enable background autosync (`--no-autosync` opts out). |
+| `noesora init` | Initialize the user-global store and enable background autosync (`--no-autosync` opts out). Transcript discovery requires `--discover`. |
 | `noesora setup [--project <P>] [--no-agents]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. `--no-agents` skips reading/modifying AGENTS.md while still creating the project record (`agents_md.status = "skipped"`). |
 | `noesora context [--project <P>] [--facts] [--json]` | Read-only project-open view: root-record status, up to 10 recent project records, and up to 10 shared cross-project records under project `shared`. With `--facts`, shows the `Project <name>` profile note, current facts, superseded correction chains, and cited path/SHA-256/indexed passage-span provenance with explicit unresolved notes. |
 | `noesora projects [--json]` | List projects with record/session counts, root-record status, and last activity. |
@@ -130,7 +130,7 @@ Text search and browsing keep working when the model is unavailable. In `--json`
 
 ### Session intake
 
-Imports preserve the source file and store raw history. They do not promote conversations into approved records. Roots are never discovered from the working directory. `source discover` scans the well-known session locations of supported coding tools read-only (OMP, Claude Code, and Codex are enabled automatically; Grok, OpenCode, and cursor-agent locations are reported but not enabled because the engine cannot parse their native formats yet). Disabled roots stay disabled across re-discovery, and nothing is ever imported from a root that is not enabled. Local background autosync is available to run sync on an interval; `noesora init` auto-discovers known client session roots and enables autosync, and `--no-autosync` skips that.
+Imports preserve the source file and store raw history. They do not promote conversations into approved records. Roots are never discovered from the working directory. `noesora init` does not discover transcript roots unless you pass `--discover`. With a custom `NOESORA_HOME`, `init --discover` only previews personal roots; explicitly add the roots intended for that store with `source add`. Running `source discover` explicitly scans the well-known session locations and enables native OMP, Claude Code, and Codex roots unless you pass `--dry-run`; Grok, OpenCode, and cursor-agent locations are only reported because the engine cannot parse their native formats yet. Disabled roots stay disabled across re-discovery.
 
 ```bash
 noesora session import --client claude-code /path/to/session.jsonl
@@ -144,12 +144,19 @@ noesora sync
 noesora autosync status
 ```
 
-To keep memory current without a manual sync, enable background autosync. On macOS it installs a per-user LaunchAgent that runs `noesora autosync tick` on an interval (60 seconds by default): it imports every enabled source root and builds pending local embeddings. It never modifies the coding tools' own files and never uploads anything; Cloud uploads stay in the separately paced `cloud sync`.
+To keep memory current without a manual sync, enable background autosync. On macOS each `NOESORA_HOME` gets its own LaunchAgent and log, and `autosync status` checks the installed configuration. Ticks import from enabled roots and build pending local embeddings (install the model with `noesora model install`); they skip the pass when local maintenance is busy. Sync and each tick process at most 20 changed files and 4 MiB total input, and report deferred work. Import any file over 4 MiB explicitly with `session import`. Local autosync never modifies coding tools' files or uploads anything.
 
 ```bash
 noesora autosync enable | status | disable
 noesora init                # enables autosync by default; --no-autosync opts out
+noesora init --discover     # opt in to finding known transcript roots
 ```
+
+If an older installation uses `~/Library/LaunchAgents/xyz.noesora.autosync.plist`, unload that legacy agent before enabling the new store-specific agent; the new CLI does not manage the shared legacy job.
+
+### Repair the local index
+
+Run `noesora repair` to recreate the derived index from canonical records and sessions. If a malformed or non-private note prevents opening the index, run `noesora repair --quarantine NOTE.md` using the filename reported under `records/notes/`. The CLI moves the file into a quarantine directory inside the private store and reports its new location so you can inspect and fix it without losing content.
 
 ## MCP
 
@@ -174,11 +181,11 @@ noesora mcp --managed --all-projects
 
 Stdout carries MCP protocol frames only. Diagnostics go to stderr.
 
-## Cloud sync (free tier, 100 MB)
+## Cloud sync (free tier, 100 MiB)
 
 Cloud signup at [app.noesora.xyz](https://app.noesora.xyz) is open, and no invite is needed.
 
-Cloud sync is the default setup step on the free tier (100 MB). Nothing is uploaded, including session history, until you run `noesora cloud connect` and approve the grant in a browser; `noesora cloud connect` then runs the initial one-way sync. Local memory commands, local MCP, and session imports do not upload anything. `noesora model install` downloads the pinned embedding model from Hugging Face and sends no user data.
+Cloud sync is the default setup step on the free tier (100 MiB). Nothing is uploaded, including session history, until you run `noesora cloud connect` and approve the grant in a browser; `noesora cloud connect` then runs the initial one-way sync. Local memory commands, local MCP, and session imports do not upload anything. `noesora model install` downloads the pinned embedding model from Hugging Face and sends no user data.
 
 ```bash
 noesora cloud connect      # OAuth device grant; tokens go to the OS keyring

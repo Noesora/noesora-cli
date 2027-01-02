@@ -197,7 +197,7 @@ fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     assert!(help.status.success());
     let text = String::from_utf8(help.stdout).expect("UTF-8 help");
     assert!(text.contains("cloud"), "{text}");
-    assert!(text.contains("Cloud sync (free tier, 100 MB)"), "{text}");
+    assert!(text.contains("Cloud sync (free tier, 100 MiB)"), "{text}");
     assert!(!text.contains("Optional Cloud"), "{text}");
     assert!(!text.contains("Optional personal"), "{text}");
     assert!(text.contains("noesora cloud connect"), "{text}");
