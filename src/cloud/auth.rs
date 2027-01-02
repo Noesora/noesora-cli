@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::agent::{self, AgentStore, OsAgentStore};
-use super::api::{self, AuthMetadata, CloudApi};
+use super::api::{self, AuthMetadata, CloudApi, ORG_READ_SCOPE};
 use super::local;
 use super::{CloudError, CloudOutput, API_ORIGIN_ENV, DEFAULT_API_ORIGIN};
 use crate::progress;
@@ -22,6 +22,8 @@ pub(crate) const ACCOUNT_SCHEMA: &str = "noesora.cloud-account/v1";
 pub(crate) const CREDENTIAL_SCHEMA: &str = "noesora.cloud-credential/v1";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const REFRESH_GRANT: &str = "refresh_token";
+const KB_WRITE_SCOPE: &str = "user:kb:write";
+const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 const REFRESH_SKEW_SECONDS: u64 = 60;
 const STATUS_BILLING_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const STATUS_BILLING_TIMEOUT: Duration = Duration::from_secs(3);
@@ -218,7 +220,7 @@ where
     N: FnMut() -> Instant,
 {
     progress::stage("auth", "requesting device authorization");
-    let session = begin_device_grant(store, origin, credentials)?;
+    let session = begin_device_grant(store, origin, credentials, DeviceGrantPurpose::CliSync)?;
     progress::finish("auth", "device authorization ready");
     eprintln!("{}", crate::cli::clean_terminal(&session.instructions()));
     progress::stage(
@@ -228,7 +230,7 @@ where
             session.device.interval
         ),
     );
-    let token = poll_device_tokens(
+    let mut token = poll_device_tokens(
         &session.oauth,
         &session.account.client_id,
         &session.device,
@@ -238,6 +240,7 @@ where
     progress::finish("device-wait", "authorization approved");
     let account = session.account.clone();
     let api_origin = account.api_origin.clone();
+    let granted_scopes = token.granted_scopes.take();
     let stored = persist_connected(store, credentials, &account, token)?;
     progress::stage("initial-sync", "starting initial one-way sync");
     let summary = match super::sync::sync_with_token(store, &account, &stored.access_token) {
@@ -280,6 +283,7 @@ where
         "api_origin": api_origin,
         "issuer": account.issuer,
         "client_id": account.client_id,
+        "granted_scopes": granted_scopes,
         "sync": sync_value,
         "mcp": {"command": "noesora", "args": ["cloud", "mcp"]},
     });
@@ -290,11 +294,25 @@ where
         ));
         payload["code"] = json!("CLOUD_SYNC_INCOMPLETE");
     }
-    let mut text = format!(
-        "Connected to Noesora Cloud at {}.\n{}",
-        api_origin,
-        super::sync::summary_text(&summary)
-    );
+    let scopes_text = match granted_scopes.as_deref() {
+        None => "(not reported)".to_owned(),
+        Some([]) => "(none)".to_owned(),
+        Some(scopes) => scopes.join(" "),
+    };
+    let mut text =
+        format!("Connected to Noesora Cloud at {api_origin}.\nGranted scopes: {scopes_text}");
+    if !granted_scopes
+        .as_ref()
+        .is_some_and(|scopes| scopes.iter().any(|scope| scope == KB_WRITE_SCOPE))
+    {
+        let warning = format!(
+            "Cloud KB sync is not ready: the OAuth response did not confirm `{KB_WRITE_SCOPE}`. Run `noesora cloud logout`, then `noesora cloud connect` and approve Cloud KB write access."
+        );
+        payload["warning"] = json!(warning);
+        text.push_str(&format!("\nWarning: {warning}"));
+    }
+    text.push('\n');
+    text.push_str(&super::sync::summary_text(&summary));
     text.push_str(
         "\nCloud MCP (read-only, stdio) host config:\n{\"mcpServers\":{\"noesora-cloud\":{\"command\":\"noesora\",\"args\":[\"cloud\",\"mcp\"]}}}",
     );
@@ -348,12 +366,18 @@ pub(crate) enum DeviceGrantPoll {
     Complete { account: CloudAccountV1 },
 }
 
+pub(crate) enum DeviceGrantPurpose {
+    ReadOnlyMcp,
+    CliSync,
+}
+
 /// Start a device grant: refuse a prior connection, fetch Cloud auth metadata
 /// and OAuth discovery, and request a device authorization code.
 pub(crate) fn begin_device_grant(
     store: &Store,
     origin: &str,
     credentials: &dyn CredentialStore,
+    purpose: DeviceGrantPurpose,
 ) -> Result<DeviceGrantSession, CloudError> {
     let api = CloudApi::new(origin)?;
     let api_origin = api.origin().to_owned();
@@ -380,7 +404,7 @@ pub(crate) fn begin_device_grant(
     };
     validate_account(&account)?;
     let oauth = discover_oauth(&metadata.issuer)?;
-    let device = request_device_authorization(&oauth, &metadata, &api_origin)?;
+    let device = request_device_authorization(&oauth, &metadata, &api_origin, purpose)?;
     let interval = Duration::from_secs(device.interval);
     Ok(DeviceGrantSession {
         account,
@@ -811,6 +835,7 @@ struct TokenResponse {
     expires_in: u64,
     refresh_expires_in: Option<u64>,
     token_type: String,
+    granted_scopes: Option<Vec<String>>,
 }
 
 fn stored_tokens(
@@ -954,10 +979,34 @@ fn request_device_authorization(
     oauth: &OAuthMetadata,
     metadata: &AuthMetadata,
     resource: &str,
+    purpose: DeviceGrantPurpose,
 ) -> Result<DeviceAuthorization, CloudError> {
-    let mut scopes = metadata.required_scopes.clone();
-    if !scopes.iter().any(|scope| scope == "offline_access") {
-        scopes.push("offline_access".to_owned());
+    let (allowed_scopes, required_scopes): (&[&str], &[&str]) = match purpose {
+        DeviceGrantPurpose::ReadOnlyMcp => (
+            &[ORG_READ_SCOPE, OFFLINE_ACCESS_SCOPE],
+            &[ORG_READ_SCOPE, OFFLINE_ACCESS_SCOPE],
+        ),
+        DeviceGrantPurpose::CliSync => (
+            &[
+                ORG_READ_SCOPE,
+                KB_WRITE_SCOPE,
+                "user:kb:read",
+                OFFLINE_ACCESS_SCOPE,
+            ],
+            &[ORG_READ_SCOPE, KB_WRITE_SCOPE, OFFLINE_ACCESS_SCOPE],
+        ),
+    };
+    let mut scopes = Vec::new();
+    for scope in metadata
+        .required_scopes
+        .iter()
+        .map(String::as_str)
+        .filter(|scope| allowed_scopes.contains(scope))
+        .chain(required_scopes.iter().copied())
+    {
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
     }
     let scope = scopes.join(" ");
     let response = oauth_http_client()?
@@ -1216,12 +1265,22 @@ fn token_endpoint_response(
         .get("refresh_expires_in")
         .and_then(Value::as_u64)
         .filter(|value| *value > 0);
+    let granted_scopes = object
+        .get("scope")
+        .and_then(Value::as_str)
+        .and_then(|scope| {
+            scope
+                .split_ascii_whitespace()
+                .map(|scope| api::is_oauth_scope(scope).then(|| scope.to_owned()))
+                .collect()
+        });
     Ok(Ok(TokenResponse {
         access_token,
         refresh_token,
         expires_in,
         refresh_expires_in,
         token_type,
+        granted_scopes,
     }))
 }
 
@@ -1434,6 +1493,7 @@ mod tests {
             "token_type": "Bearer",
             "expires_in": 3600,
             "refresh_expires_in": 7200,
+            "scope": "user:org:read user:kb:write",
         })
     }
 
@@ -1465,7 +1525,15 @@ mod tests {
         assert_eq!(output.payload["api_origin"], origin);
         assert_eq!(output.payload["sync"]["records"], 0);
         assert_eq!(output.payload["sync"]["failed"], 0);
+        assert_eq!(
+            output.payload["granted_scopes"],
+            json!(["user:org:read", "user:kb:write"])
+        );
+        assert!(output.payload.get("warning").is_none());
         assert!(output.text.contains("Connected to Noesora Cloud"));
+        assert!(output
+            .text
+            .contains("Granted scopes: user:org:read user:kb:write\n"));
         assert!(output.text.contains("mcpServers"));
         assert!(output.text.contains("\"cloud\",\"mcp\""));
 
@@ -1504,7 +1572,10 @@ mod tests {
         assert_eq!(requests[2].path, "/oauth/device_authorization");
         let device_form = form_fields(&requests[2].body);
         assert_eq!(device_form["client_id"], "fixture-public-client");
-        assert_eq!(device_form["scope"], "user:org:read offline_access");
+        assert_eq!(
+            device_form["scope"],
+            "user:org:read user:kb:write offline_access"
+        );
         assert_eq!(device_form["resource"], origin);
         assert!(!device_form.contains_key("code_challenge"));
         assert!(!String::from_utf8_lossy(&requests[2].body).contains("client_secret"));
@@ -1515,6 +1586,104 @@ mod tests {
             assert_eq!(form["grant_type"], DEVICE_GRANT);
             assert_eq!(form["device_code"], "private-device-code");
             assert_eq!(form["client_id"], "fixture-public-client");
+        }
+    }
+
+    #[test]
+    fn connect_warns_when_kb_write_was_not_confirmed() {
+        for (scope, expected_scopes, expected_text) in [
+            (
+                Some(json!("user:org:read user:kb:write:other")),
+                json!(["user:org:read", "user:kb:write:other"]),
+                "user:org:read user:kb:write:other",
+            ),
+            (Some(json!("")), json!([]), "(none)"),
+            (None, Value::Null, "(not reported)"),
+            (
+                Some(json!(["user:kb:write"])),
+                Value::Null,
+                "(not reported)",
+            ),
+        ] {
+            let temp = TempStore::new();
+            let server = TestServer::start_with(|origin| {
+                let mut metadata = auth_metadata(origin);
+                metadata["required_scopes"] = json!([
+                    "user:kb:write",
+                    "user:org:read",
+                    "user:kb:read",
+                    "user:org:admin",
+                    "offline_access"
+                ]);
+                let mut token = token_reply();
+                if let Some(scope) = scope {
+                    token["scope"] = scope;
+                } else {
+                    token.as_object_mut().unwrap().remove("scope");
+                }
+                vec![
+                    TestReply::json(metadata),
+                    TestReply::json(discovery_metadata(origin)),
+                    TestReply::json(device_reply(origin, 0, 60)),
+                    TestReply::json(token),
+                ]
+            });
+            let credentials = MemoryCredentialStore::default();
+            let output = connect_with(
+                &temp.store,
+                &server.origin,
+                &credentials,
+                |_| {},
+                Instant::now,
+            )
+            .expect("the OAuth connection should still succeed");
+            assert_eq!(output.payload["connected"], true);
+            assert_eq!(output.payload["granted_scopes"], expected_scopes);
+            assert!(output
+                .text
+                .contains(&format!("Granted scopes: {expected_text}\n")));
+            let warning = output.payload["warning"].as_str().expect("scope warning");
+            assert!(output.text.contains(&format!("Warning: {warning}")));
+            for part in [
+                "Cloud KB sync is not ready",
+                "`user:kb:write`",
+                "`noesora cloud logout`, then `noesora cloud connect`",
+            ] {
+                assert!(warning.contains(part), "{warning}");
+            }
+            let requests = server.finish();
+            assert_eq!(
+                form_fields(&requests[2].body)["scope"],
+                "user:kb:write user:org:read user:kb:read offline_access"
+            );
+        }
+    }
+
+    #[test]
+    fn connect_rejects_missing_org_read_or_malformed_metadata_scopes() {
+        for scopes in [
+            json!(["user:kb:write"]),
+            json!(["user:org:read", "user:kb:read user:kb:write"]),
+        ] {
+            let temp = TempStore::new();
+            let server = TestServer::start_with(|origin| {
+                let mut metadata = auth_metadata(origin);
+                metadata["required_scopes"] = scopes;
+                vec![TestReply::json(metadata)]
+            });
+            let credentials = MemoryCredentialStore::default();
+            let error = match connect_with(
+                &temp.store,
+                &server.origin,
+                &credentials,
+                |_| {},
+                Instant::now,
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("invalid auth metadata scopes must fail"),
+            };
+            assert_eq!(error.code, "CLOUD_INTEGRITY");
+            assert_eq!(server.finish().len(), 1);
         }
     }
 
