@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::api::CloudApi;
-use super::auth::{self, CloudAccountV1, CredentialStore, DeviceGrantPurpose, OsCredentialStore};
+use super::auth::{self, CloudAccountV1, CredentialStore, OsCredentialStore};
 use super::CloudError;
 
 const CLOUD_INSTRUCTIONS: &str = "Noesora personal Cloud KB. The kb tools are read-only: they search and read only the signed-in user's own personal Cloud knowledge base. The brain tools brain_status and brain_graph are read-only and only describe the signed-in user's own Cloud Brain; brain_graph --project filters the already-fetched nodes client-side. Cite returned doc_id, locator, span, and doc_sha256 for evidence. If search is refused or returns no hits, state that no evidence was found and do not guess. These tools never create, change, or delete Cloud documents. Use kb_list_documents or kb_search to find a valid doc_id before kb_get_document. Sign-in is two steps: call connect, show the user the returned verification link and user code, wait for them to authorize, then call connect_status (optionally with wait_seconds) until it returns status connected; the token is stored in the OS keyring and the kb tools become enabled. If a tool returns CLOUD_LOGIN_REQUIRED, CLOUD_TOKEN_EXPIRED, or a credential error, run that connect flow or tell the user to run `noesora cloud connect`, then retry only after the user confirms. Report typed errors with code, error, and the next action from the message.";
@@ -385,7 +385,6 @@ impl CloudMcp {
                 &store,
                 &origin,
                 credentials.as_ref(),
-                DeviceGrantPurpose::ReadOnlyMcp,
             )?;
             let info = session.info();
             let mut text = session.instructions();

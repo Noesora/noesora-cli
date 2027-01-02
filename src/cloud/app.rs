@@ -664,7 +664,7 @@ fn read_limited<R: Read>(reader: R, read_error: CloudError) -> Result<String, Cl
 }
 
 #[cfg(target_os = "macos")]
-fn opener_program_and_args(url: &str) -> (&'static str, Vec<String>) {
+pub(super) fn opener_program_and_args(url: &str) -> (&'static str, Vec<String>) {
     ("open", vec![url.to_owned()])
 }
 
@@ -682,7 +682,7 @@ fn opener_program_and_args(url: &str) -> (&'static str, Vec<String>) {
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn opener_program_and_args(url: &str) -> (&'static str, Vec<String>) {
+pub(super) fn opener_program_and_args(url: &str) -> (&'static str, Vec<String>) {
     ("xdg-open", vec![url.to_owned()])
 }
 

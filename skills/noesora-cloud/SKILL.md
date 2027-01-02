@@ -9,7 +9,7 @@ Noesora Cloud sync is the default setup path on the free tier (100 MiB) and unlo
 
 ## Check the account
 
-Run `noesora app status` (add `--json` for scripts). If Cloud is not connected, ask the user to connect on the free tier (100 MiB), then start the connection: in a terminal have the user run `noesora cloud connect`, or in MCP call `connect` then `connect_status`. The verification link opens the Clerk page where the user can sign in or create an account with Google, GitHub, or Apple; sign-up is available on the free tier (100 MiB). If the page asks for the user code manually, tell them to enter it with no hyphen. Show the returned link and code exactly as given, never invent a code or claim authorization before `connect_status` reports `connected`, and keep tokens in the OS keyring. Never guess credentials or account state.
+Run `noesora app status` (add `--json` for scripts). If Cloud is not connected, ask the user to connect on the free tier (100 MiB). In a terminal, have the user run `noesora cloud connect` and review Noesora's consent page in a browser on the same machine. In Cloud MCP, call `connect`, show the returned device verification link and user code exactly as given, then call `connect_status` after the user authorizes. Never invent a code or claim authorization before the CLI or `connect_status` reports success. Keep tokens in the OS keyring and never guess credentials or account state.
 
 ## CLI commands
 

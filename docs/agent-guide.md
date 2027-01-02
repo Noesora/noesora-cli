@@ -246,20 +246,17 @@ docs — the CLI never deletes anything in Cloud. Local notes,
 search, and MCP keep working from `~/.noesora/store` while you are offline or
 after `noesora cloud logout`.
 
-### Terminal device grant
+### Terminal browser sign-in
 
 ```bash
 noesora cloud connect
 ```
 
-This prints a verification link and user code, waits for browser approval,
-stores access and refresh tokens in the OS keyring, and runs an initial
-one-way sync. Tokens are never written to files or environment variables.
-
-The link opens the Clerk verification page, where users can sign in or create
-an account with Google, GitHub, or Apple. Sign-up is available on the free tier
-(100 MiB). If the page asks for the code manually, it must be entered without
-the hyphen; the complete link fills it in.
+This opens Noesora's consent page, prints the authorization URL as a fallback,
+and waits for a callback from the browser on the same machine. Select the
+permissions you want to grant: `kb:write` enables the initial one-way KB sync,
+and `brain:write` is a separate permission for session history sync. Access and
+refresh tokens are stored in the OS keyring, never in files or environment variables.
 
 ```bash
 noesora cloud status
@@ -268,7 +265,7 @@ noesora cloud autosync status|enable|disable   # macOS LaunchAgent, cloud sync e
 noesora cloud logout
 ```
 
-Agent handoff for Cloud: ask the user to connect Cloud sync (free tier, 100 MiB), then run `noesora cloud connect`, show the printed verification URI and user code, and wait for the user to approve it in the browser, then run `noesora cloud autosync enable`. Give `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint for other agents. That endpoint serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant; it does not write approved local records. Local record writes stay on `noesora mcp`.
+Agent handoff for Cloud: ask the user to connect Cloud sync (free tier, 100 MiB), then have them run `noesora cloud connect` and review the grant in their local browser. Run `noesora cloud autosync enable` after they authorize the required write permissions. Give `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint for other agents. That endpoint serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant; it does not write approved local records. Local record writes stay on `noesora mcp`.
 
 ### Remote hosted MCP
 
