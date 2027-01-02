@@ -22,6 +22,7 @@ pub(crate) mod brain_state;
 pub(crate) mod brain_sync;
 pub(crate) mod feedback;
 pub(crate) mod local;
+mod loopback;
 pub(crate) mod mcp;
 pub(crate) mod pacing;
 pub(crate) mod recovery;
@@ -41,7 +42,7 @@ const ACCOUNT_FINGERPRINT_DOMAIN: &[u8] = b"noesora.cloud-kb.account-fingerprint
 
 #[derive(Subcommand)]
 pub(crate) enum CloudCommand {
-    /// Sign in to the personal Cloud KB and run an initial one-way sync.
+    /// Sign in to the personal Cloud KB and run an initial one-way sync if write access is granted.
     Connect {
         /// HTTPS API origin. HTTP is accepted only for an explicit loopback test server.
         #[arg(long, value_name = "URL")]

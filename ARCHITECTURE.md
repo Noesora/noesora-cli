@@ -23,7 +23,7 @@ and diagnostic output.
 | `src/mcp.rs` | Local owner/managed MCP stdio server. |
 | `src/tui.rs` | Read-only Ratatui session browser and cited search UI. |
 | `src/cloud/mod.rs` | Cloud subcommands, shared `CloudError`/`CloudOutput`, output emission, stable IDs, and account fingerprinting. |
-| `src/cloud/auth.rs` | OAuth device grant, token storage/refresh, keyring binding, status, and logout. |
+| `src/cloud/auth.rs` | CLI OAuth with loopback PKCE, read-only MCP device grant, keyring binding, refresh, status, and logout. |
 | `src/cloud/api.rs` | Blocking Cloud HTTP client, origin validation, and response mapping. |
 | `src/cloud/sync.rs` | One-way record sync plus orchestration of the Cloud brain pass and sync ledger. |
 | `src/cloud/brain_sync.rs` | Batched Cloud Brain node/edge sync and brain ledger handling. |

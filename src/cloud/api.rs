@@ -15,6 +15,8 @@ use super::CloudError;
 
 pub(crate) const AUTH_METADATA_SCHEMA: &str = "noesora.auth-metadata/v1";
 pub(crate) const ORG_READ_SCOPE: &str = "user:org:read";
+pub(super) const CLI_OAUTH_CLIENT_ID: &str = "noesora-cli";
+pub(super) const CLI_OAUTH_REDIRECT_URI_PATTERN: &str = "http://127.0.0.1:<port>/callback";
 pub(crate) const DOCUMENT_WRITE_SCHEMA: &str = "noesora.cloud-kb.document-write/v1";
 pub(crate) const DOCUMENT_UPDATE_SCHEMA: &str = "noesora.cloud-kb.document-update/v1";
 
@@ -29,9 +31,50 @@ pub(crate) struct CloudApi {
 pub(crate) struct AuthMetadata {
     pub(crate) schema: String,
     pub(crate) issuer: String,
-    pub(crate) client_id: String,
+    pub(crate) client_id: Option<String>,
     pub(crate) api_origin: String,
     pub(crate) required_scopes: Vec<String>,
+    pub(crate) sync_scopes: Option<Vec<String>>,
+    pub(crate) cli_oauth: Option<CliOAuthMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CliOAuthMetadata {
+    pub(crate) issuer: String,
+    pub(crate) client_id: String,
+    pub(crate) authorization_endpoint: String,
+    pub(crate) token_endpoint: String,
+    pub(crate) revocation_endpoint: String,
+    pub(crate) resource: String,
+    pub(crate) scopes_supported: Vec<String>,
+    pub(crate) default_scopes: Vec<String>,
+    pub(crate) redirect_uri_pattern: String,
+    pub(crate) code_challenge_methods_supported: Vec<String>,
+}
+
+impl CliOAuthMetadata {
+    fn matches_contract(&self, origin: &str) -> bool {
+        self.issuer == origin
+            && self.client_id == CLI_OAUTH_CLIENT_ID
+            && self.authorization_endpoint == format!("{origin}/oauth/authorize")
+            && self.token_endpoint == format!("{origin}/oauth/token")
+            && self.revocation_endpoint == format!("{origin}/oauth/revoke")
+            && endpoint_is_secure(&self.resource)
+            && self.redirect_uri_pattern == CLI_OAUTH_REDIRECT_URI_PATTERN
+            && self.code_challenge_methods_supported == ["S256"]
+            && ["mcp:connect", "kb:read", "kb:write"]
+                .iter()
+                .all(|required| self.default_scopes.iter().any(|scope| scope == required))
+            && self
+                .scopes_supported
+                .iter()
+                .all(|scope| is_oauth_scope(scope))
+            && self
+                .default_scopes
+                .iter()
+                .all(|scope| self.scopes_supported.contains(scope))
+    }
 }
 
 pub(crate) fn is_oauth_scope(scope: &str) -> bool {
@@ -168,7 +211,11 @@ impl CloudApi {
         })?;
         let metadata_origin = parse_origin(&metadata.api_origin)?;
         if metadata.schema != AUTH_METADATA_SCHEMA
-            || metadata.client_id.trim().is_empty()
+            || metadata
+                .client_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty())
+            || (metadata.client_id.is_none() && metadata.cli_oauth.is_none())
             || metadata.issuer.trim().is_empty()
             || !metadata
                 .required_scopes
@@ -179,6 +226,15 @@ impl CloudApi {
                 .iter()
                 .all(|scope| is_oauth_scope(scope))
             || metadata_origin.as_str().trim_end_matches('/') != self.origin
+            || metadata
+                .sync_scopes
+                .iter()
+                .flatten()
+                .any(|scope| !is_oauth_scope(scope))
+            || metadata
+                .cli_oauth
+                .as_ref()
+                .is_some_and(|oauth| !oauth.matches_contract(&self.origin))
         {
             return Err(CloudError::new(
                 "CLOUD_INTEGRITY",

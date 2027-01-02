@@ -112,7 +112,7 @@ noesora tui
 
 Run `noesora setup` inside a project to detect installed coding tools, attach the project to Noesora memory, and write AGENTS.md guidance for coding agents. Pass `--project <P>` to override the detected project name; pass `--no-agents` to skip reading or modifying AGENTS.md while still creating or updating the project record (`agents_md.status = "skipped"`). Run `noesora context [--project <P>]` at session start to open project memory: it reports the project root-record status and lists up to 10 recent project records plus up to 10 shared cross-project records under project `shared`. Add `--facts` to read the read-only project fact view: the `Project <name>` profile note, current facts with revisions and files, superseded correction-chain history, and cited path / SHA-256 / indexed passage-span provenance. It reports unresolved supersedes parents or unavailable passage provenance explicitly and never writes records or extracts facts automatically.
 
-The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. After local setup, ask the user to connect Cloud sync on the free tier (100 MiB): run `noesora cloud connect`, show the printed verification URI and user code so the user can approve the grant in a browser, then run `noesora cloud autosync enable` to keep the same memory connected across devices.
+The onboarding sequence is `noesora init`, then `noesora setup`, then configure `noesora mcp` in your agent; open each session with `noesora context`. After local setup, ask the user to connect Cloud sync on the free tier (100 MiB): run `noesora cloud connect`, have them review the grant in a browser on the same machine, then run `noesora cloud autosync enable` if they granted the required write permissions.
 
 In a source checkout, replace `noesora` with `cargo run --`.
 
@@ -213,10 +213,10 @@ Portable skills are Markdown files named `SKILL.md`. The setup guide installs th
 
 Cloud signup at [app.noesora.xyz](https://app.noesora.xyz) is open, and no invite is needed.
 
-Cloud sync is the default setup step on the free tier (100 MiB). Nothing is uploaded, including session history, until you run `noesora cloud connect` and approve the grant in a browser; `noesora cloud connect` then runs the initial one-way sync. Local memory commands, local MCP, and session imports do not upload anything. `noesora model install` downloads the pinned embedding model from Hugging Face and sends no user data.
+Cloud sync is the default setup step on the free tier (100 MiB). `noesora cloud connect` opens the Noesora consent page in your local browser and runs an initial one-way KB sync only if you grant `kb:write`. For session history sync, grant `brain:write` separately. Local memory commands, local MCP, and session imports do not upload anything. `noesora model install` downloads the pinned embedding model from Hugging Face and sends no user data.
 
 ```bash
-noesora cloud connect      # OAuth device grant; tokens go to the OS keyring
+noesora cloud connect      # Noesora OAuth with PKCE; tokens go to the OS keyring
 noesora cloud status
 noesora cloud sync         # one-way: sends notes/handoffs and brain nodes; never pulls or deletes
 noesora cloud sync --full  # force a full resend of every record, node, and edge

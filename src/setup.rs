@@ -1005,7 +1005,7 @@ pub(crate) fn format_setup(report: &SetupReport) -> String {
 {session_step}\n\
   - Project-open protocol: at session start run `noesora context --project {}` (or MCP `search`) and check shared decisions under project `{SHARED_PROJECT}` before coding; if a project has no root record, run `noesora setup` (use `--no-agents` to skip AGENTS.md); keep the canonical project tag `{}` on every record.\n\
   - If MCP is not configured for your coding tool yet, add `noesora mcp` to its MCP config (see docs/agent-guide.md).\n\
-  - Cloud sync (free tier, 100 MiB): ask the user to confirm connecting, then run `noesora cloud connect`, show the printed verification URI and user code for browser approval, then run `noesora cloud autosync enable`. Remote Cloud MCP for other agents: {CLOUD_MCP_URL} (Cloud memory search and proposal tools, not local record writes).\n\
+  - Cloud sync (free tier, 100 MiB): ask the user to confirm connecting, then have them run `noesora cloud connect` and use the same machine for browser approval on Noesora's consent page. Run `noesora cloud autosync enable` if they grant the write permissions for sync. Remote Cloud MCP for other agents: {CLOUD_MCP_URL} (Cloud memory search and proposal tools, not local record writes).\n\
 \n\
 Project: {}\n\
 Project root: {}\n\

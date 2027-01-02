@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cloud::api::CloudApi;
-use crate::cloud::auth::{self, CredentialStore, OsCredentialStore, KB_WRITE_SCOPE};
+use crate::cloud::auth::{self, CredentialStore, OsCredentialStore};
 use crate::cloud::{recovery, sync, sync_lock};
 use crate::maintenance;
 
@@ -551,14 +551,11 @@ fn inspect_cloud(
     check.token_present = true;
     check.token_valid = Some(!auth::access_token_expired(&tokens));
     check.scopes = tokens.granted_scopes;
-    check.kb_write = check
-        .scopes
-        .as_ref()
-        .map(|scopes| scopes.iter().any(|scope| scope == KB_WRITE_SCOPE));
-    match check.kb_write {
-        Some(false) => check.messages.push("Missing OAuth scope user:kb:write. Run `noesora cloud logout` then `noesora cloud connect` to grant write access.".to_owned()),
-        None => check.messages.push("OAuth scope user:kb:write could not be verified. Run `noesora cloud logout` then `noesora cloud connect` to check the grant.".to_owned()),
-        Some(true) => {}
+    check.kb_write = check.scopes.as_deref().map(auth::has_kb_write);
+    if check.kb_write != Some(true) {
+        check
+            .messages
+            .push(auth::kb_write_warning(check.scopes.is_some()));
     }
     if check.token_valid == Some(false) {
         check.messages.push("Cloud access token has expired. Run `noesora cloud sync` to refresh it. If that fails, run `noesora cloud logout` then `noesora cloud connect`.".to_owned());
@@ -685,7 +682,7 @@ mod tests {
         assert_eq!(report["cloud"]["kb_write"], false);
         assert_eq!(report["cloud"]["api"], "reachable");
         assert_eq!(report["cloud"]["drift"]["remote_only"], 1);
-        assert!(text.contains("Missing OAuth scope user:kb:write"));
+        assert!(text.contains("Missing OAuth scope kb:write"));
         assert!(text.contains("noesora cloud connect"));
         assert!(!text.contains("fixture-access-token"));
         assert!(temp.store.list_records(None).unwrap().is_empty());
@@ -700,6 +697,24 @@ mod tests {
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[2].path, format!("/v1/me/kb/documents/{id}"));
         assert!(requests.iter().all(|request| request.method == "GET"));
+    }
+
+    #[test]
+    fn doctor_recognizes_granular_and_legacy_kb_write_scopes() {
+        let temp = TempStore::new();
+        let account = test_account("https://api.noesora.xyz");
+        auth::save_account(&temp.store, &account).unwrap();
+        let credentials = MemoryCredentialStore::default();
+        for scope in ["kb:write", "user:kb:write"] {
+            let mut tokens = test_tokens(&account, "access", u64::MAX, None);
+            tokens.granted_scopes = Some(vec!["kb:read".to_owned(), scope.to_owned()]);
+            credentials.save(&account.api_origin, &tokens).unwrap();
+            let (report, text, failed) = run_with(&temp.store, false, true, &credentials);
+            assert!(!failed);
+            assert_eq!(report["cloud"]["kb_write"], true);
+            assert!(text.contains(&format!("Granted OAuth scopes: kb:read {scope}")));
+            assert!(!text.contains("Missing OAuth scope"));
+        }
     }
 
     #[test]
