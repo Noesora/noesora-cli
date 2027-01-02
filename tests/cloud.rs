@@ -210,12 +210,16 @@ fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     );
     assert!(
         text.contains(
-            "Only Cloud, agent, task, app, brain, feedback, and team commands and `model install` use the network"
+            "Local writes, search, and local MCP stay offline by default. Only `search --mode semantic --cloud-fallback` permits sending a local search query to Cloud."
         ),
         "{text}"
     );
     assert!(text.contains("noesora brain --help"), "{text}");
     assert!(text.contains("noesora feedback --help"), "{text}");
+
+    let search_help = output(bin(&home, &cwd).args(["search", "--help"]), "search help");
+    assert!(search_help.status.success());
+    assert!(String::from_utf8_lossy(&search_help.stdout).contains("--cloud-fallback"));
 
     let cloud_help = output(
         &mut bin(&home, &cwd).args(["cloud", "--help"]),

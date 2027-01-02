@@ -109,6 +109,7 @@ Files are canonical. The search index is rebuildable. The engine does not call a
 | `noesora mcp [--managed --project <P> \| --managed --all-projects]` | Serve the local MCP server. |
 | `noesora tui` | Open the terminal browser. |
 | `noesora cloud ...` / `noesora app ...` | Cloud sync and Cloud app commands. |
+| `noesora doctor [--fix] [--offline] [--json]` | Diagnose the local index, corrupt notes, Cloud readiness, staged changes, and autosync. |
 
 ### Shared knowledge
 
@@ -201,6 +202,12 @@ noesora cloud logout
 noesora cloud autosync enable | status | disable
 ```
 
+`noesora cloud status` and `noesora doctor` show staged note and handoff counts. Local edits don't wait for Cloud. Added and modified records are picked up by the next sync; local deletions are reported against the last sync and aren't propagated to Cloud.
+
+`noesora doctor` inspects the SQLite index and WAL, abandoned index files, advisory locks, note integrity, and Cloud credentials and drift. Use `noesora doctor --offline` to skip the API checks. `noesora doctor --fix` quarantines corrupt notes without deleting them, rebuilds SQLite, and can restore missing canonical notes or handoffs from a connected Cloud backup. It can bring back locally deleted records but never overwrites an existing record. `noesora doctor --fix --offline` only repairs the local store.
+
+Search stays local by default, including `noesora search <Q> --mode semantic`. Add `--cloud-fallback` to an unfiltered semantic search to allow sending the query to your connected personal Cloud KB if local embeddings are missing or incomplete. If Cloud is unavailable, has no evidence, or returns invalid citations, the command tries local text search. Use `--offline` to request a local text fallback instead.
+
 `noesora cloud mcp` is a read-only stdio MCP server (`kb_search`, `kb_list_documents`, `kb_get_document`). `noesora app` controls the personal Cloud app (`open`, `status`, `list`, `get`, `search`, `create`, `billing`, `mcp`). OAuth access and refresh tokens stay in the OS keyring. They are never written to files, environment variables, or logs. Ask the user to connect, then run `noesora cloud connect`, show the printed verification URI and user code for browser approval, then run `noesora cloud autosync enable`. Other agents can use the remote Cloud MCP endpoint `https://mcp.noesora.xyz/v1`, which serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) and the `connect`/`connect_status` device grant; local record writes stay on `noesora mcp`.
 
 ## Terminal browser
@@ -243,4 +250,3 @@ Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not post ex
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 Releases are automated by `.github/workflows/release.yml`, which runs on every push to `main`. If a GitHub release for the `Cargo.toml` version already exists, the run exits without publishing. Otherwise it checks out the pinned private engine using the `NOESORA_ENGINE_TOKEN` secret, runs the checks, builds the matrix targets (macOS Apple Silicon, macOS Intel, Linux x86_64, Windows x86_64), publishes all four assets plus a combined `SHA256SUMS` checksum file, and publishes `v<version>`. Installation links point at `/releases/latest/download`.
-

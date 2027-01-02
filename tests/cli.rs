@@ -81,6 +81,134 @@ fn assert_success(out: &Output, label: &str) {
     );
 }
 
+#[test]
+fn doctor_reports_and_safely_repairs_the_local_store() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("workspace");
+    let command = || {
+        let mut command = bin(&home, &cwd);
+        command.env("HOME", &home).env("USERPROFILE", &home);
+        command
+    };
+    let (out, fresh) = json_output(
+        command().args(["doctor", "--offline", "--json"]),
+        "diagnose empty store",
+    );
+    assert_success(&out, "diagnose empty store");
+    assert_eq!(fresh["store"]["sqlite"]["status"], "not yet built");
+    assert_eq!(fresh["cloud"]["api"], "offline");
+
+    let out = output(
+        command().args(["note", "--title", "Doctor fixture", "shoreline recovery"]),
+        "write healthy note",
+    );
+    assert_success(&out, "write healthy note");
+    let (out, healthy) = json_output(
+        command().args(["doctor", "--offline", "--json"]),
+        "diagnose healthy store",
+    );
+    assert_success(&out, "diagnose healthy store");
+    assert_eq!(healthy["command"], "doctor");
+    assert_eq!(healthy["store"]["sqlite"]["status"], "ok");
+    assert_eq!(healthy["store"]["corrupt_notes"], json!([]));
+    assert!(healthy["store"]["size_bytes"].as_u64().unwrap() > 0);
+    assert!(healthy["store"]["size_human"].is_string());
+    assert_eq!(healthy["autosync"]["local"]["enabled"], false);
+    assert_eq!(healthy["autosync"]["cloud"]["enabled"], false);
+    assert_eq!(healthy["sync"]["staged"]["added"], 1);
+    let (out, status) = json_output(
+        command().args(["cloud", "status", "--json"]),
+        "show Cloud staged changes",
+    );
+    assert_success(&out, "show Cloud staged changes");
+    assert_eq!(
+        status["staged"],
+        json!({"added":1,"modified":0,"deleted":0,"dirty":1})
+    );
+
+    let store = home.join("store");
+    let stale = store.join(".index-123-abc-def.sqlite");
+    let retained = store.join(".index-keep.sqlite");
+    fs::write(&stale, b"abandoned").unwrap();
+    fs::write(&retained, b"not an engine temporary file").unwrap();
+    let broken = store.join("records/notes/broken.md");
+    fs::write(&broken, b"missing frontmatter").unwrap();
+    fs::write(store.join("index.sqlite"), b"not a SQLite database").unwrap();
+    let (out, findings) = json_output(
+        command().args(["doctor", "--offline", "--json"]),
+        "diagnose damaged store",
+    );
+    assert_success(&out, "diagnose damaged store");
+    assert_eq!(
+        findings["store"]["temporary_indexes"],
+        json!([".index-123-abc-def.sqlite"])
+    );
+    assert_eq!(findings["store"]["corrupt_notes"][0]["name"], "broken.md");
+    assert!(findings["store"]["sqlite"]["status"]
+        .as_str()
+        .unwrap()
+        .starts_with("integrity check unavailable"));
+    assert!(stale.exists());
+    assert!(broken.exists());
+
+    let (out, repaired) = json_output(
+        command().args(["doctor", "--fix", "--offline", "--json"]),
+        "repair damaged store",
+    );
+    assert_success(&out, "repair damaged store");
+    assert_eq!(repaired["repair"]["rebuilt"], true);
+    assert_eq!(repaired["repair"]["stale_indexes_removed"], 1);
+    let saved = repaired["repair"]["quarantined"][0].as_str().unwrap();
+    assert_eq!(fs::read(saved).unwrap(), b"missing frontmatter");
+    assert!(!broken.exists());
+    assert!(!stale.exists());
+    assert!(retained.exists());
+    assert!(store.join(".store.lock").exists());
+    assert!(store.join(".maintenance.lock").exists());
+    let (out, search) = json_output(
+        command().args([
+            "search",
+            "shoreline",
+            "--mode",
+            "semantic",
+            "--offline",
+            "--json",
+        ]),
+        "offline semantic falls back to FTS",
+    );
+    assert_success(&out, "offline semantic falls back to FTS");
+    assert_eq!(search["mode"], "text");
+    assert_eq!(search["hits"][0]["title"], "Doctor fixture");
+}
+
+#[test]
+fn doctor_fix_respects_a_busy_store_lock() {
+    let fixture = Fixture::new();
+    let home = fixture.dir("home");
+    let cwd = fixture.dir("workspace");
+    let (out, _) = json_output(
+        bin(&home, &cwd).args(["doctor", "--fix", "--offline", "--json"]),
+        "initialize index",
+    );
+    assert_success(&out, "initialize index");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(home.join("store/.store.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let (out, doctor) = json_output(
+        bin(&home, &cwd).args(["doctor", "--fix", "--offline", "--json"]),
+        "busy doctor fix",
+    );
+    assert!(!out.status.success());
+    assert_eq!(doctor["ok"], false);
+    assert_eq!(doctor["store"]["locks"][".store.lock"], "busy");
+    assert_eq!(doctor["repair"]["rebuilt"], false);
+    assert!(home.join("store/.store.lock").is_file());
+}
+
 fn assert_json_error(out: &Output, value: &Value, label: &str) {
     assert_eq!(out.status.code(), Some(2), "{label}: {out:?}");
     assert_eq!(value["ok"], false, "{label}: {value}");

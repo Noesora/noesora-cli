@@ -816,7 +816,7 @@ fn team_search_hit_matches_contract(hit: &TeamSearchHitV1, expected_org_id: &str
         && text_ok
 }
 
-fn is_sha256_digest(value: &str) -> bool {
+pub(crate) fn is_sha256_digest(value: &str) -> bool {
     let Some(hex) = value.strip_prefix("sha256:") else {
         return false;
     };

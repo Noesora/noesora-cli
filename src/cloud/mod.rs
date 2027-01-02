@@ -1,7 +1,7 @@
 //! Personal Cloud KB commands and a read-only stdio MCP server.
 //!
-//! Cloud commands use the network. Local CLI commands and the local MCP server
-//! stay offline, except that `model install` downloads the local model.
+//! Cloud commands use the network, as can connected doctor and semantic
+//! searches with `--cloud-fallback`. Local writes and local MCP stay offline.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -24,6 +24,7 @@ pub(crate) mod feedback;
 pub(crate) mod local;
 pub(crate) mod mcp;
 pub(crate) mod pacing;
+pub(crate) mod recovery;
 pub(crate) mod sync;
 pub(crate) mod sync_lock;
 pub(crate) mod task;

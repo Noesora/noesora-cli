@@ -20,6 +20,8 @@ ratatui = { version = "=0.30.0", default-features = false, features = ["crosster
 crossterm = "=0.29.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["rt"] }
 keyring = "=4.2.0"
 reqwest = { version = "=0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"] }
