@@ -8,7 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::progress::{self, ProgressMode};
-use crate::search_fallback::{cli_search, CliSearchOutcome};
+use crate::search_fallback::{cli_search, CliSearchOutcome, SemanticFallback};
 use crate::{config, mcp, memory_policy::MemoryPolicy};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -33,7 +33,7 @@ impl From<ProgressArg> for ProgressMode {
     name = "noesora",
     version,
     about = "Local-first session workspace and cited search.",
-    after_help = "Cloud sync (free tier, 100 MiB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nLocal writes, text search, and local MCP stay offline. When connected, doctor and explicit semantic search can contact Cloud; use --offline to opt out. `noesora model install` downloads the local embedding model."
+    after_help = "Cloud sync (free tier, 100 MiB): run `noesora cloud connect` to sign in to your personal Cloud Knowledge Base; once connected, `noesora cloud sync` uploads local notes/handoffs and session history nodes (sessions, messages, passages). Everything stays local-only until you connect.\nCloud app: run `noesora app --help` to open, read, search, or create personal Cloud notes.\nCloud Brain: run `noesora brain --help` to read brain status, graph, and nodes.\nCloud feedback: run `noesora feedback --help` to submit feedback, tickets, or disputes and list your tickets.\nTeam Central: run `noesora team --help` to read organization status and search Team Central cited evidence.\nLocal writes, search, and local MCP stay offline by default. Only `search --mode semantic --cloud-fallback` permits sending a local search query to Cloud. Use `doctor --offline` to skip Cloud checks. `noesora model install` downloads the local embedding model."
 )]
 struct Cli {
     /// Machine-readable output.
@@ -139,15 +139,18 @@ enum Command {
     },
     /// Import existing Markdown records without modifying their originals.
     ImportVault { path: PathBuf },
-    /// Search evidence with source citations. Text search stays local.
+    /// Search evidence with source citations. Search stays local by default.
     Search {
         /// Query for text or semantic retrieval.
         query: String,
         #[arg(long, value_enum, default_value = "text")]
         mode: SearchModeArg,
-        /// Do not use Cloud semantic search.
+        /// Fall back to local text search if local semantic embeddings are unavailable.
         #[arg(long)]
         offline: bool,
+        /// Allow sending an unfiltered semantic query to your Cloud KB if local embeddings are unavailable.
+        #[arg(long, conflicts_with = "offline")]
+        cloud_fallback: bool,
         /// Restrict to one project; all projects are searched by default.
         #[arg(long)]
         project: Option<String>,
@@ -1055,6 +1058,7 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
             query,
             mode,
             offline,
+            cloud_fallback,
             project,
             client,
             scope,
@@ -1072,7 +1076,13 @@ fn run_store_command(json_output: bool, store: Store, command: Command) -> ExitC
                 &query,
                 mode.into(),
                 &filters,
-                offline,
+                if cloud_fallback {
+                    SemanticFallback::Cloud
+                } else if offline {
+                    SemanticFallback::LocalText
+                } else {
+                    SemanticFallback::None
+                },
                 &crate::cloud::auth::OsCredentialStore,
             ) {
                 Ok(CliSearchOutcome::Cloud(payload)) => {

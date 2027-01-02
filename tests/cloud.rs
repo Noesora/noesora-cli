@@ -210,12 +210,16 @@ fn help_discovers_free_tier_cloud_sync_and_subcommands() {
     );
     assert!(
         text.contains(
-            "Local writes, text search, and local MCP stay offline. When connected, doctor and explicit semantic search can contact Cloud; use --offline to opt out."
+            "Local writes, search, and local MCP stay offline by default. Only `search --mode semantic --cloud-fallback` permits sending a local search query to Cloud."
         ),
         "{text}"
     );
     assert!(text.contains("noesora brain --help"), "{text}");
     assert!(text.contains("noesora feedback --help"), "{text}");
+
+    let search_help = output(bin(&home, &cwd).args(["search", "--help"]), "search help");
+    assert!(search_help.status.success());
+    assert!(String::from_utf8_lossy(&search_help.stdout).contains("--cloud-fallback"));
 
     let cloud_help = output(
         &mut bin(&home, &cwd).args(["cloud", "--help"]),

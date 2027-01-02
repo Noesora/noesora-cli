@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use noesora_engine::{ContentScope, SearchError, SearchFilters, SearchMode, SearchResponse, Store};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cloud::{
-    api::CloudApi,
+    api::{is_doc_id, is_sha256_digest, CloudApi},
     auth::{self, CredentialStore},
     CloudError,
 };
@@ -28,12 +29,18 @@ pub(crate) enum CliSearchOutcome {
     Cloud(Value),
 }
 
+pub(crate) enum SemanticFallback {
+    None,
+    LocalText,
+    Cloud,
+}
+
 pub(crate) fn cli_search(
     store: &Store,
     query: &str,
     mode: SearchMode,
     filters: &SearchFilters,
-    offline: bool,
+    fallback: SemanticFallback,
     credentials: &dyn CredentialStore,
 ) -> Result<CliSearchOutcome, SearchError> {
     let local = search_with_text_fallback(store, query, mode, filters);
@@ -46,10 +53,14 @@ pub(crate) fn cli_search(
                     .to_string()
                     .starts_with("Semantic embeddings are missing or stale.")
         });
-    if mode != SearchMode::Semantic || !needs_embeddings || query.trim().is_empty() {
+    if matches!(fallback, SemanticFallback::None)
+        || mode != SearchMode::Semantic
+        || !needs_embeddings
+        || query.trim().is_empty()
+    {
         return local.map(CliSearchOutcome::Local);
     }
-    let hint = if offline {
+    let hint = if matches!(fallback, SemanticFallback::LocalText) {
         "Local semantic embeddings unavailable offline; showing local text results."
     } else if cloud_eligible(filters) {
         match cloud_semantic(store, query, filters.limit, credentials) {
@@ -57,6 +68,9 @@ pub(crate) fn cli_search(
                 return Ok(CliSearchOutcome::Cloud(payload));
             }
             Some(Ok(_)) => "Cloud semantic search found no evidence; showing local text results.",
+            Some(Err(error)) if error.code == "CLOUD_INTEGRITY" => {
+                "Cloud semantic search returned invalid evidence (CLOUD_INTEGRITY); showing local text results."
+            }
             Some(Err(_)) => "Cloud semantic search unavailable; showing local text results. Run noesora doctor to check Cloud readiness.",
             None => return local.map(CliSearchOutcome::Local),
         }
@@ -75,6 +89,69 @@ fn cloud_eligible(filters: &SearchFilters) -> bool {
         && filters.client.is_none()
         && filters.source_namespace.is_none()
         && filters.scope == ContentScope::Conversation
+}
+
+#[derive(Deserialize, Serialize)]
+struct CloudSearchHit {
+    doc_id: String,
+    title: String,
+    scope: String,
+    trust_tier: String,
+    locator: String,
+    span_start: u64,
+    span_end: u64,
+    doc_sha256: String,
+    text: String,
+}
+
+impl CloudSearchHit {
+    fn has_citation(&self) -> bool {
+        is_doc_id(&self.doc_id)
+            && self.scope == "personal"
+            && self.trust_tier == "personal-unattested"
+            && !self.title.trim().is_empty()
+            && !self.title.contains('\0')
+            && self.title.encode_utf16().count() <= 200
+            && !self.locator.trim().is_empty()
+            && !self.locator.starts_with('/')
+            && !self.locator.contains('\0')
+            && !self.locator.contains("..")
+            && self.span_start < self.span_end
+            && self.span_end < (1 << 53)
+            && is_sha256_digest(&self.doc_sha256)
+            && !self.text.is_empty()
+            && !self.text.contains('\0')
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct CloudSearchResponse {
+    schema: String,
+    mode: String,
+    hits: Vec<CloudSearchHit>,
+    refused: bool,
+    reason: Option<String>,
+}
+
+fn cited_cloud_response(response: Value, limit: usize) -> Result<Value, CloudError> {
+    let integrity =
+        || CloudError::new("CLOUD_INTEGRITY", "Invalid Cloud semantic search evidence.");
+    let mut response: CloudSearchResponse =
+        serde_json::from_value(response).map_err(|_| integrity())?;
+    if response.schema != "noesora.cloud-kb.search/v1"
+        || response.mode != "semantic"
+        || response.hits.is_empty() != response.refused
+        || response.reason.as_deref() != response.refused.then_some("no_evidence")
+        || !response.hits.iter().all(CloudSearchHit::has_citation)
+    {
+        return Err(integrity());
+    }
+    let truncated = response.hits.len() > limit;
+    response.hits.truncate(limit);
+    let mut payload = serde_json::to_value(response).map_err(|_| integrity())?;
+    payload["truncated"] = json!(truncated);
+    payload["source"] = json!("cloud");
+    Ok(payload)
 }
 
 fn cloud_semantic(
@@ -101,34 +178,8 @@ fn cloud_semantic(
             Duration::from_secs(2),
             Duration::from_secs(3),
         )?;
-        let mut response = api.search(&tokens.access_token, query, "semantic")?;
-        if response["schema"] != "noesora.cloud-kb.search/v1"
-            || response["mode"] != "semantic"
-            || !response["refused"].is_boolean()
-        {
-            return Err(CloudError::new(
-                "CLOUD_INTEGRITY",
-                "Invalid Cloud semantic search response.",
-            ));
-        }
-        let refused = response["refused"] == true;
-        let Some(hits) = response["hits"].as_array_mut() else {
-            return Err(CloudError::new(
-                "CLOUD_INTEGRITY",
-                "Cloud search did not return a hit list.",
-            ));
-        };
-        if hits.is_empty() != refused {
-            return Err(CloudError::new(
-                "CLOUD_INTEGRITY",
-                "Cloud search evidence did not match its refusal status.",
-            ));
-        }
-        let truncated = hits.len() > limit;
-        hits.truncate(limit);
-        response["truncated"] = json!(truncated);
-        response["source"] = json!("cloud");
-        Ok(Some(response))
+        let response = api.search(&tokens.access_token, query, "semantic")?;
+        cited_cloud_response(response, limit).map(Some)
     };
     result().transpose()
 }
@@ -235,6 +286,73 @@ mod tests {
     use crate::cloud::test_support::{TempStore, TestReply, TestServer};
     use noesora_engine::RecordInput;
 
+    fn cloud_hit(text: &str) -> Value {
+        json!({
+            "doc_id": "doc_12345678-1234-1234-1234-123456789abc",
+            "title": "Cloud fixture",
+            "scope": "personal",
+            "trust_tier": "personal-unattested",
+            "locator": "kb/doc_12345678-1234-1234-1234-123456789abc.md",
+            "span_start": 0,
+            "span_end": text.len(),
+            "doc_sha256": format!("sha256:{}", "a".repeat(64)),
+            "text": text,
+        })
+    }
+
+    fn cloud_response(hits: Vec<Value>) -> Value {
+        let refused = hits.is_empty();
+        json!({
+            "schema": "noesora.cloud-kb.search/v1",
+            "mode": "semantic",
+            "refused": refused,
+            "reason": refused.then_some("no_evidence"),
+            "hits": hits,
+        })
+    }
+
+    #[test]
+    fn cloud_evidence_requires_each_citation_field_on_every_hit() {
+        for field in [
+            "doc_id",
+            "title",
+            "scope",
+            "trust_tier",
+            "locator",
+            "span_start",
+            "span_end",
+            "doc_sha256",
+            "text",
+        ] {
+            let mut uncited = cloud_hit("uncited");
+            uncited.as_object_mut().unwrap().remove(field);
+            let response = cloud_response(vec![cloud_hit("valid"), uncited]);
+            assert_eq!(
+                cited_cloud_response(response, 1).unwrap_err().code,
+                "CLOUD_INTEGRITY",
+                "{field}"
+            );
+        }
+        for (field, value) in [
+            ("doc_id", json!("not-a-document")),
+            ("locator", json!("../outside")),
+            ("span_end", json!(0)),
+            ("span_start", json!(-1)),
+            ("span_end", json!(1_u64 << 53)),
+            ("doc_sha256", json!("sha256:abc")),
+        ] {
+            let mut hit = cloud_hit("invalid");
+            hit[field] = value;
+            assert_eq!(
+                cited_cloud_response(cloud_response(vec![hit]), 1)
+                    .unwrap_err()
+                    .code,
+                "CLOUD_INTEGRITY",
+                "{field}"
+            );
+        }
+    }
+
     #[test]
     fn explicit_cloud_semantic_search_uses_the_personal_endpoint_and_preserves_refusals() {
         let temp = TempStore::new();
@@ -251,14 +369,12 @@ mod tests {
             })
             .unwrap();
         let server = TestServer::start(vec![
-            TestReply::json(json!({
-                "schema": "noesora.cloud-kb.search/v1", "mode": "semantic", "refused": false,
-                "hits": [{"text": "first"}, {"text": "second"}]
-            })),
-            TestReply::json(json!({
-                "schema": "noesora.cloud-kb.search/v1", "mode": "semantic", "refused": true,
-                "hits": []
-            })),
+            TestReply::json(cloud_response(vec![
+                cloud_hit("first"),
+                cloud_hit("second"),
+            ])),
+            TestReply::json(cloud_response(vec![])),
+            TestReply::json(cloud_response(vec![json!({"text": "uncited"})])),
             TestReply::status_json(503, json!({"code": "UNAVAILABLE", "message": "offline"})),
         ]);
         let account = test_account(&server.origin);
@@ -273,33 +389,40 @@ mod tests {
             limit: 1,
             ..SearchFilters::default()
         };
-        let search = |mode, offline| {
+        let search = |mode, fallback| {
             cli_search(
                 &temp.store,
                 "fixture terms",
                 mode,
                 &filters,
-                offline,
+                fallback,
                 &credentials,
             )
-            .unwrap()
         };
         assert!(matches!(
-            search(SearchMode::Text, false),
-            CliSearchOutcome::Local(_)
+            search(SearchMode::Text, SemanticFallback::Cloud),
+            Ok(CliSearchOutcome::Local(_))
         ));
         assert!(matches!(
-            search(SearchMode::Semantic, true),
-            CliSearchOutcome::Local(_)
+            search(SearchMode::Semantic, SemanticFallback::None),
+            Err(SearchError::ModelUnavailable(_))
         ));
-        let CliSearchOutcome::Cloud(hits) = search(SearchMode::Semantic, false) else {
-            panic!("connected semantic search should use Cloud when the model is missing");
+        assert!(matches!(
+            search(SearchMode::Semantic, SemanticFallback::LocalText),
+            Ok(CliSearchOutcome::Local(_))
+        ));
+        let Ok(CliSearchOutcome::Cloud(hits)) =
+            search(SearchMode::Semantic, SemanticFallback::Cloud)
+        else {
+            panic!("opted-in semantic search should use Cloud when the model is missing");
         };
-        assert_eq!(hits["hits"], json!([{"text":"first"}]));
+        assert_eq!(hits["hits"], json!([cloud_hit("first")]));
         assert_eq!(hits["source"], "cloud");
         assert_eq!(hits["truncated"], true);
-        for hint in ["found no evidence", "unavailable"] {
-            let CliSearchOutcome::Local(outcome) = search(SearchMode::Semantic, false) else {
+        for hint in ["found no evidence", "CLOUD_INTEGRITY", "unavailable"] {
+            let Ok(CliSearchOutcome::Local(outcome)) =
+                search(SearchMode::Semantic, SemanticFallback::Cloud)
+            else {
                 panic!("Cloud failure should keep local text evidence available");
             };
             assert_eq!(outcome.response.mode, SearchMode::Text);
@@ -307,7 +430,7 @@ mod tests {
             assert!(outcome.hint.unwrap().contains(hint));
         }
         let requests = server.finish();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests[0].path.starts_with("/v1/me/kb/search?"));
         assert!(requests[0].path.contains("mode=semantic"));
         assert!(requests[0].path.contains("q=fixture+terms"));

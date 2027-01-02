@@ -1,7 +1,7 @@
 //! Personal Cloud KB commands and a read-only stdio MCP server.
 //!
-//! Cloud commands use the network, as can connected doctor and explicit
-//! semantic searches. Local writes, text search and local MCP stay offline.
+//! Cloud commands use the network, as can connected doctor and semantic
+//! searches with `--cloud-fallback`. Local writes and local MCP stay offline.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
