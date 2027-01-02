@@ -153,9 +153,9 @@ This is the loop that makes Noesora worth running:
 
 The magic moment: agent A on project X writes `note "Use pg_advisory_lock for job dedup"`. Agent B on unrelated project Y later runs `search "job deduplication"` and gets that note back **cited**. Memory is user-global, never project-siloed.
 
-## Cloud sync (free tier, 100 MB)
+## Cloud sync (free tier, 100 MiB)
 
-Cloud keeps the same memory connected across laptop, cloud, and phone. Cloud sync is the default setup step on the free tier (100 MB); ask the user to confirm connecting before starting OAuth, and keep local commands and local MCP offline until connected.
+Cloud keeps the same memory connected across laptop, cloud, and phone. Cloud sync is the default setup step on the free tier (100 MiB); ask the user to confirm connecting before starting OAuth, and keep local commands and local MCP offline until connected.
 
 ```bash
 noesora cloud connect    # OAuth device grant: prints an authorization link + user code,
@@ -166,11 +166,11 @@ noesora cloud autosync enable|status|disable   # macOS LaunchAgent, syncs every 
 noesora cloud logout
 ```
 
-Ask the user to connect Cloud sync on the free tier (100 MB), then run `noesora cloud connect` to create their personal Noesora Cloud knowledge base. Show the printed verification URI and user code exactly as printed, wait for the user to approve in the browser, and only then claim success and run `noesora cloud autosync enable`. Other agents can use `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint; it serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant, not local record writes. Local writes stay on `noesora mcp`.
+Ask the user to connect Cloud sync on the free tier (100 MiB), then run `noesora cloud connect` to create their personal Noesora Cloud knowledge base. Show the printed verification URI and user code exactly as printed, wait for the user to approve in the browser, and only then claim success and run `noesora cloud autosync enable`. Other agents can use `https://mcp.noesora.xyz/v1` as the remote Cloud MCP endpoint; it serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) plus the `connect`/`connect_status` device grant, not local record writes. Local writes stay on `noesora mcp`.
 
 Right after `noesora cloud connect`, run `noesora cloud autosync enable` so the macOS LaunchAgent keeps pushing local changes to Cloud every 60s; without it, notes and handoffs only reach Cloud when you run `noesora cloud sync` by hand. Verify with `noesora cloud autosync status` (and turn it off again with `noesora cloud autosync disable` or `noesora cloud logout`).
 
-Connecting opens the Clerk verification page, where users can sign in or create an account with Google, GitHub, or Apple; sign-up is available on the free tier (100 MB).
+Connecting opens the Clerk verification page, where users can sign in or create an account with Google, GitHub, or Apple; sign-up is available on the free tier (100 MiB).
 
 Cloud read surfaces:
 

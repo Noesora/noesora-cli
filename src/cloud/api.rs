@@ -14,6 +14,7 @@ use serde_json::Value;
 use super::CloudError;
 
 pub(crate) const AUTH_METADATA_SCHEMA: &str = "noesora.auth-metadata/v1";
+const ORG_READ_SCOPE: &str = "user:org:read";
 pub(crate) const DOCUMENT_WRITE_SCHEMA: &str = "noesora.cloud-kb.document-write/v1";
 pub(crate) const DOCUMENT_UPDATE_SCHEMA: &str = "noesora.cloud-kb.document-update/v1";
 
@@ -31,6 +32,13 @@ pub(crate) struct AuthMetadata {
     pub(crate) client_id: String,
     pub(crate) api_origin: String,
     pub(crate) required_scopes: Vec<String>,
+}
+
+pub(crate) fn is_oauth_scope(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope
+            .bytes()
+            .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
 }
 
 #[derive(Debug)]
@@ -162,7 +170,14 @@ impl CloudApi {
         if metadata.schema != AUTH_METADATA_SCHEMA
             || metadata.client_id.trim().is_empty()
             || metadata.issuer.trim().is_empty()
-            || metadata.required_scopes != ["user:org:read".to_owned()]
+            || !metadata
+                .required_scopes
+                .iter()
+                .any(|scope| scope == ORG_READ_SCOPE)
+            || !metadata
+                .required_scopes
+                .iter()
+                .all(|scope| is_oauth_scope(scope))
             || metadata_origin.as_str().trim_end_matches('/') != self.origin
         {
             return Err(CloudError::new(

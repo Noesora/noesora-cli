@@ -381,7 +381,7 @@ impl CloudMcp {
         let state = Arc::clone(&self.state);
         let result = tokio::task::spawn_blocking(move || -> Result<(String, Value), CloudError> {
             let origin = auth::selected_origin(None);
-            let session = auth::begin_device_grant(&store, &origin, credentials.as_ref())?;
+            let session = auth::begin_device_grant(&store, &origin, credentials.as_ref(), &[])?;
             let info = session.info();
             let mut text = session.instructions();
             text.push_str("\nAfter the user authorizes, call connect_status to finish sign-in.");
