@@ -4,21 +4,19 @@
 
 # Noesora CLI
 
-**Portable memory for coding agents. One memory. Every agent.**
+**Local-first memory for your terminal and coding agents, with cited search.**
 
 [![Public source checks](https://github.com/Noesora/noesora-cli/actions/workflows/cli.yml/badge.svg)](https://github.com/Noesora/noesora-cli/actions/workflows/cli.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-2d4938.svg)](LICENSE)
 [![Status: beta](https://img.shields.io/badge/status-beta-625c4f.svg)](#install)
 
-[Install](#install) · [Quick start](#quick-start) · [Commands](#command-reference) · [MCP](#mcp) · [Cloud](#cloud-sync-free-tier-100-mb) · [Security](SECURITY.md)
+[noesora.xyz](https://noesora.xyz) · [app.noesora.xyz](https://app.noesora.xyz)
+
+[Install](#install) · [Product Tour](#product-tour) · [Architecture](#architecture) · [Quick Start](#quick-start) · [MCP & Skills](#mcp--skills) · [Cloud Sync](#cloud-sync) · [Commands](#commands) · [Security](#security)
 
 </div>
 
 ---
-
-Noesora gives your terminal, your MCP clients, and your coding agents one shared memory. Notes, handoffs, and imported session history live in a single user-global store on your machine. Search returns source-cited matches with byte spans and SHA-256 digests, or an explicit refusal when there is no evidence. Nothing is generated. Every answer points back to a source.
-
-The CLI, the MCP server, and the terminal browser all read the same store. Your current working directory never selects a vault or a database. Cloud sync is the default setup step on the free tier (100 MiB), keeping the same memory connected across your laptop, the cloud, and your phone; local commands, search, and imports keep working offline.
 
 ## Install
 
@@ -30,9 +28,58 @@ curl -fsSL https://noesora.xyz/setup.md
 
 The setup guide installs the CLI, the agent skill, and the MCP server, then offers to connect Noesora Cloud (free tier, 100 MiB) as the default setup step. You can sign in or create an account with Google, GitHub, or Apple.
 
-Prebuilt CLI binaries are in beta for macOS (Apple Silicon and Intel), Linux x86_64, and Windows x86_64, published to the latest GitHub release. On any other platform, use remote MCP. To build from source instead, see [Development](#development).
+Prebuilt CLI binaries are in beta for macOS (Apple Silicon and Intel), Linux x86_64, and Windows x86_64, published to the [latest GitHub release](https://github.com/Noesora/noesora-cli/releases/latest). On any other platform, use remote MCP. To build from source instead, see [Development](#development).
 
 For per-tool MCP configuration snippets and the full command surface, see [`docs/agent-guide.md`](docs/agent-guide.md).
+
+![Noesora Cloud Mesh connecting three demo projects, with a source excerpt and relationships open in the node inspector](assets/screenshot-mesh.png)
+
+*Mesh connects projects, sessions, and documents. Select a node to see where it came from and what it links to.*
+
+## Product Tour
+
+The screenshots use synthetic demo data.
+
+### CLI: cite, check, diagnose
+
+![Terminal showing a local search hit with a path, byte span, and digest, followed by cloud status and doctor output](assets/screenshot-cli.png)
+
+Search local notes with citations, inspect staged changes with `noesora cloud status`, and check local index health with `noesora doctor`.
+
+### Kanban: review agent work
+
+![Kanban board with tasks across Open, In progress, Waiting for human, Blocked, and Done](assets/screenshot-kanban.png)
+
+Move tasks across the board and see which agent is assigned. Work that needs approval appears in **Waiting for human**.
+
+### Cloud KB: notes and portable skills
+
+![Cloud KB showing a release-checklist SKILL.md next to project notes, with its SHA-256 digest in Document details](assets/screenshot-kb-skills.png)
+
+Open a Markdown runbook or a portable `SKILL.md` alongside related notes. Document details show the SHA-256 digest of the saved revision.
+
+### Settings: access and audit
+
+![Settings showing sync status, registered devices and agents with Revoke buttons, OAuth permissions, and recent audit events](assets/screenshot-settings.png)
+
+See connected agents and devices, revoke an agent immediately, or reduce and disconnect an OAuth grant. The audit log shows recent agent, KB, and skill activity.
+
+## Architecture
+
+The CLI, local MCP server, and terminal browser share one offline-first store for notes, handoffs, and imported session history. Your current working directory never selects a vault or database. Files are canonical; the search index is rebuildable.
+
+```mermaid
+flowchart LR
+    agents["Coding agents / local MCP"] <--> local
+    terminal["Terminal / CLI"] <--> local
+    tui["noesora tui"] <--> local
+    local["Local offline-first store<br/>Canonical Markdown + session history<br/>SQLite WAL / FTS5<br/>Optional local embeddings"]
+    local --> staged["Staged one-way background sync<br/>noesora cloud sync / autosync"]
+    staged --> cloud["Noesora Cloud<br/>MongoDB Atlas Vector Search<br/>Mesh graph + Kanban board<br/>Cloud KB + portable SKILL.md<br/>Granular OAuth MCP grants"]
+    cloud --- mcp["Hosted MCP bridge<br/>https://mcp.noesora.xyz/v1"]
+```
+
+Search retrieves and cites original sources, not generated answers. Cloud sync keeps the same memory available across devices after you connect; local commands, search, and imports keep working offline.
 
 ## Highlights
 
@@ -46,7 +93,7 @@ For per-tool MCP configuration snippets and the full command surface, see [`docs
 | **Terminal browser** | Browse sessions and run live cited search without leaving the terminal. |
 | **Cloud sync (free tier, 100 MiB)** | One-way sync of notes, handoffs, and session history to your personal Cloud knowledge base. Everything stays local until you connect. Tokens stay in the OS keyring. |
 
-## Quick start
+## Quick Start
 
 The store lives at `~/.noesora/store`. Set `NOESORA_HOME` to relocate it; the store then lives at `$NOESORA_HOME/store`.
 
@@ -77,39 +124,7 @@ Long-running commands write progress to stderr only, so stdout stays clean for p
 
 Progress lines are redacted. They never include user codes, tokens, authorization headers, or URLs that carry a query string or userinfo.
 
-## How it works
-
-```
-your agents ──MCP──┐
-your terminal ─────┼──> one local store ──> cited search ──> source span + digest
-noesora tui ───────┘         │
-                             └──> Cloud knowledge base (one-way sync)
-```
-
-Files are canonical. The search index is rebuildable. The engine does not call an LLM. Search retrieves and cites; it never invents an answer.
-
-## Command reference
-
-| Command | Purpose |
-|---|---|
-| `noesora init` | Initialize the user-global store and enable background autosync (`--no-autosync` opts out). Transcript discovery requires `--discover`. |
-| `noesora setup [--project <P>] [--no-agents]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. `--no-agents` skips reading/modifying AGENTS.md while still creating the project record (`agents_md.status = "skipped"`). |
-| `noesora context [--project <P>] [--facts] [--json]` | Read-only project-open view: root-record status, up to 10 recent project records, and up to 10 shared cross-project records under project `shared`. With `--facts`, shows the `Project <name>` profile note, current facts, superseded correction chains, and cited path/SHA-256/indexed passage-span provenance with explicit unresolved notes. |
-| `noesora projects [--json]` | List projects with record/session counts, root-record status, and last activity. |
-| `noesora status` | Show store and index status. |
-| `noesora note --title <T> <BODY>` | Write a durable approved note, upserted by project and title. |
-| `noesora search <Q> [--mode text\|semantic] [--scope conversation\|tools\|all]` | Cited local search. |
-| `noesora query '<SQL>'` | One read-only `SELECT`/`WITH`, row-capped. |
-| `noesora session import --client <omp\|claude-code\|codex> <FILE>` | Import one raw session JSONL file. |
-| `noesora source add --client <C> <ROOT>` / `source list` / `source discover [--dry-run]` / `source enable <ID>` / `source disable <ID>` / `sync` | Manage enabled roots, auto-detect known coding-tool session directories, and run a one-shot import. |
-| `noesora autosync enable [--interval <S>]` / `autosync status` / `autosync disable` / `autosync tick` | Background autosync: periodically import enabled roots and build embeddings. |
-| `noesora records ls [--project <P>]` | List approved records in the store. |
-| `noesora import-vault <DIR>` | Import existing Markdown records without modifying originals. |
-| `noesora model status` / `model install` / `index` | Manage the local embedding model and pending vectors. |
-| `noesora mcp [--managed --project <P> \| --managed --all-projects]` | Serve the local MCP server. |
-| `noesora tui` | Open the terminal browser. |
-| `noesora cloud ...` / `noesora app ...` | Cloud sync and Cloud app commands. |
-| `noesora doctor [--fix] [--offline] [--json]` | Diagnose the local index, corrupt notes, Cloud readiness, staged changes, and autosync. |
+## Local Search & Memory
 
 ### Shared knowledge
 
@@ -129,7 +144,7 @@ noesora search "where are credentials stored" --mode semantic
 
 Text search and browsing keep working when the model is unavailable. In `--json` mode, search failures return a typed code (`MODEL_UNAVAILABLE` or `SEARCH_FAILED`) and exit `2`. A healthy no-match refusal stays a successful response.
 
-### Session intake
+## Session Intake & Autosync
 
 Imports preserve the source file and store raw history. They do not promote conversations into approved records. Roots are never discovered from the working directory. `noesora init` does not discover transcript roots unless you pass `--discover`. With a custom `NOESORA_HOME`, `init --discover` only previews personal roots; explicitly add the roots intended for that store with `source add`. Running `source discover` explicitly scans the well-known session locations and enables native OMP, Claude Code, and Codex roots unless you pass `--dry-run`; Grok, OpenCode, and cursor-agent locations are only reported because the engine cannot parse their native formats yet. Disabled roots stay disabled across re-discovery.
 
@@ -155,11 +170,15 @@ noesora init --discover     # opt in to finding known transcript roots
 
 If an older installation uses `~/Library/LaunchAgents/xyz.noesora.autosync.plist`, unload that legacy agent before enabling the new store-specific agent; the new CLI does not manage the shared legacy job.
 
-### Repair the local index
+## Repair & `noesora doctor`
+
+`noesora doctor` inspects the SQLite index and WAL, abandoned index files, advisory locks, note integrity, and Cloud credentials and drift. Use `noesora doctor --offline` to skip the API checks. `noesora doctor --fix` quarantines corrupt notes without deleting them, rebuilds SQLite, and can restore missing canonical notes or handoffs from a connected Cloud backup. It can bring back locally deleted records but never overwrites an existing record. `noesora doctor --fix --offline` only repairs the local store.
 
 Run `noesora repair` to recreate the derived index from canonical records and sessions. If a malformed or non-private note prevents opening the index, run `noesora repair --quarantine NOTE.md` using the filename reported under `records/notes/`. The CLI moves the file into a quarantine directory inside the private store and reports its new location so you can inspect and fix it without losing content.
 
-## MCP
+## MCP & Skills
+
+### Local owner mode
 
 `noesora mcp` starts the owner connection against the global store. It exposes `search`, read-only `query`, durable `note`, `remember`, and `handoff` writes, and raw-history `session_list` and `session_read`. Both `note` and `remember` upsert by project and title; `handoff` takes a fixed schema. Per-tool MCP configuration snippets and the full command surface live in [`docs/agent-guide.md`](docs/agent-guide.md).
 
@@ -170,6 +189,8 @@ Run `noesora repair` to recreate the derived index from canonical records and se
   }
 }
 ```
+
+### Local managed mode
 
 Managed mode is read-only and requires exactly one explicit scope. It advertises only `search`, `session_list`, and `session_read`; `query`, `note`, `remember`, and `handoff` are omitted from discovery and rejected by method guards.
 
@@ -182,7 +203,13 @@ noesora mcp --managed --all-projects
 
 Stdout carries MCP protocol frames only. Diagnostics go to stderr.
 
-## Cloud sync (free tier, 100 MiB)
+### Cloud MCP and portable skills
+
+`noesora cloud mcp` is a read-only stdio MCP server (`kb_search`, `kb_list_documents`, `kb_get_document`). Other agents can use the hosted Cloud MCP bridge at `https://mcp.noesora.xyz/v1`. It serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) and the `connect`/`connect_status` device grant; local record writes stay on `noesora mcp`. Granular OAuth grants use a separate resource from the `/v1` device-session endpoint and can be reduced or disconnected in Cloud Settings.
+
+Portable skills are Markdown files named `SKILL.md`. The setup guide installs the Noesora skill alongside the CLI and MCP configuration. See the [local skill](skills/noesora/SKILL.md) and [Cloud skill](skills/noesora-cloud/SKILL.md) for the agent retrieval workflow. Cloud KB exposes SHA-256 digests for saved Markdown, including skill documents.
+
+## Cloud Sync
 
 Cloud signup at [app.noesora.xyz](https://app.noesora.xyz) is open, and no invite is needed.
 
@@ -204,11 +231,9 @@ noesora cloud autosync enable | status | disable
 
 `noesora cloud status` and `noesora doctor` show staged note and handoff counts. Local edits don't wait for Cloud. Added and modified records are picked up by the next sync; local deletions are reported against the last sync and aren't propagated to Cloud.
 
-`noesora doctor` inspects the SQLite index and WAL, abandoned index files, advisory locks, note integrity, and Cloud credentials and drift. Use `noesora doctor --offline` to skip the API checks. `noesora doctor --fix` quarantines corrupt notes without deleting them, rebuilds SQLite, and can restore missing canonical notes or handoffs from a connected Cloud backup. It can bring back locally deleted records but never overwrites an existing record. `noesora doctor --fix --offline` only repairs the local store.
-
 Search stays local by default, including `noesora search <Q> --mode semantic`. Add `--cloud-fallback` to an unfiltered semantic search to allow sending the query to your connected personal Cloud KB if local embeddings are missing or incomplete. If Cloud is unavailable, has no evidence, or returns invalid citations, the command tries local text search. Use `--offline` to request a local text fallback instead.
 
-`noesora cloud mcp` is a read-only stdio MCP server (`kb_search`, `kb_list_documents`, `kb_get_document`). `noesora app` controls the personal Cloud app (`open`, `status`, `list`, `get`, `search`, `create`, `billing`, `mcp`). OAuth access and refresh tokens stay in the OS keyring. They are never written to files, environment variables, or logs. Ask the user to connect, then run `noesora cloud connect`, show the printed verification URI and user code for browser approval, then run `noesora cloud autosync enable`. Other agents can use the remote Cloud MCP endpoint `https://mcp.noesora.xyz/v1`, which serves Cloud memory search and proposal tools (`kb_search`, `memory_search`, `memory_get_object`, `memory_list_proposals`, `memory_get_proposal`, `memory_submit_proposal`) and the `connect`/`connect_status` device grant; local record writes stay on `noesora mcp`.
+`noesora app` controls the personal Cloud app (`open`, `status`, `list`, `get`, `search`, `create`, `billing`, `mcp`).
 
 ## Terminal browser
 
@@ -231,6 +256,37 @@ Search stays local by default, including `noesora search <Q> --mode semantic`. A
 
 The browser is read-only. It does not import, sync, or edit records.
 
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `noesora init` | Initialize the user-global store and enable background autosync (`--no-autosync` opts out). Transcript discovery requires `--discover`. |
+| `noesora setup [--project <P>] [--no-agents]` | Detect installed coding tools, attach the current project to memory, and maintain the managed Noesora block in AGENTS.md. `--no-agents` skips reading/modifying AGENTS.md while still creating the project record (`agents_md.status = "skipped"`). |
+| `noesora context [--project <P>] [--facts] [--json]` | Read-only project-open view: root-record status, up to 10 recent project records, and up to 10 shared cross-project records under project `shared`. With `--facts`, shows the `Project <name>` profile note, current facts, superseded correction chains, and cited path/SHA-256/indexed passage-span provenance with explicit unresolved notes. |
+| `noesora projects [--json]` | List projects with record/session counts, root-record status, and last activity. |
+| `noesora status` | Show store and index status. |
+| `noesora note --title <T> <BODY>` | Write a durable approved note, upserted by project and title. |
+| `noesora search <Q> [--mode text\|semantic] [--scope conversation\|tools\|all]` | Cited local search. |
+| `noesora query '<SQL>'` | One read-only `SELECT`/`WITH`, row-capped. |
+| `noesora session import --client <omp\|claude-code\|codex> <FILE>` | Import one raw session JSONL file. |
+| `noesora source add --client <C> <ROOT>` / `source list` / `source discover [--dry-run]` / `source enable <ID>` / `source disable <ID>` / `sync` | Manage enabled roots, auto-detect known coding-tool session directories, and run a one-shot import. |
+| `noesora autosync enable [--interval <S>]` / `autosync status` / `autosync disable` / `autosync tick` | Background autosync: periodically import enabled roots and build embeddings. |
+| `noesora records ls [--project <P>]` | List approved records in the store. |
+| `noesora import-vault <DIR>` | Import existing Markdown records without modifying originals. |
+| `noesora model status` / `model install` / `index` | Manage the local embedding model and pending vectors. |
+| `noesora mcp [--managed --project <P> \| --managed --all-projects]` | Serve the local MCP server. |
+| `noesora tui` | Open the terminal browser. |
+| `noesora cloud ...` / `noesora app ...` | Cloud sync and Cloud app commands. |
+| `noesora doctor [--fix] [--offline] [--json]` | Diagnose the local index, corrupt notes, Cloud readiness, staged changes, and autosync. |
+
+## Security
+
+- **Local by default.** Local search, session imports, local MCP, and local autosync do not upload data. Cloud sync requires browser approval, and `noesora search` sends a semantic query to Cloud only when you opt in with `--cloud-fallback`.
+- **Citations, not generated answers.** The engine does not call an LLM. Each search hit provides a source path, byte span, and SHA-256 digest; saved Cloud Markdown and portable skills also have SHA-256 digests.
+- **Scoped access and protected credentials.** Cloud OAuth access and refresh tokens stay in the OS keyring, not in files, environment variables, or logs. Local managed MCP is read-only and explicitly scoped. Cloud Settings lets you revoke registered agents and review or reduce granular OAuth permissions.
+
+Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not post exploit details in public issues.
+
 ## Development
 
 Source builds need the private sibling `../noesora-engine`. Isolated checks can use [`scripts/smoke.mjs`](scripts/smoke.mjs).
@@ -240,10 +296,6 @@ cargo fmt
 cargo check
 cargo test
 ```
-
-## Security
-
-Report vulnerabilities privately. See [SECURITY.md](SECURITY.md). Do not post exploit details in public issues.
 
 ## License
 
