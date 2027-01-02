@@ -9,6 +9,7 @@ use noesora_engine::Store;
 use serde_json::{json, Value};
 
 use super::{CloudError, CloudOutput};
+use crate::autosync::{ensure_private_log, write_plist};
 
 pub(crate) const AUTOSYNC_LABEL: &str = "xyz.noesora.cloud-autosync";
 pub(crate) const AUTOSYNC_INTERVAL_SECONDS: u64 = 60;
@@ -16,8 +17,12 @@ pub(crate) const AUTOSYNC_INTERVAL_SECONDS: u64 = 60;
 pub(crate) fn enable(store: &Store) -> Result<CloudOutput, CloudError> {
     let plist = plist_path()?;
     let log_path = log_path(store)?;
-    ensure_parent(&plist)?;
-    ensure_private_log(&log_path)?;
+    ensure_private_log(&log_path).map_err(|err| {
+        CloudError::new(
+            "CLOUD_AUTOSYNC_FAILED",
+            format!("Could not prepare the autosync log: {err}. Check permissions and retry."),
+        )
+    })?;
     let binary = std::env::current_exe().map_err(|_| {
         CloudError::new(
             "CLOUD_AUTOSYNC_FAILED",
@@ -25,10 +30,10 @@ pub(crate) fn enable(store: &Store) -> Result<CloudOutput, CloudError> {
         )
     })?;
     let contents = plist_contents(&binary, &log_path, AUTOSYNC_INTERVAL_SECONDS);
-    fs::write(&plist, contents).map_err(|_| {
+    write_plist(&plist, &contents).map_err(|err| {
         CloudError::new(
             "CLOUD_AUTOSYNC_FAILED",
-            "Could not write the autosync LaunchAgent plist. Check permissions for ~/Library/LaunchAgents and retry.",
+            format!("Could not write the autosync LaunchAgent plist: {err}. Check permissions for ~/Library/LaunchAgents and retry."),
         )
     })?;
     let _ = ProcessCommand::new("launchctl")
@@ -170,78 +175,6 @@ fn log_path(store: &Store) -> Result<PathBuf, CloudError> {
     let root = store.root();
     let base = root.parent().unwrap_or(root);
     Ok(base.join("logs").join("autosync.log"))
-}
-
-fn ensure_parent(path: &Path) -> Result<(), CloudError> {
-    let Some(parent) = path.parent() else {
-        return Err(CloudError::new(
-            "CLOUD_AUTOSYNC_FAILED",
-            "The autosync path has no parent directory. Check HOME and retry.",
-        ));
-    };
-    fs::create_dir_all(parent).map_err(|_| {
-        CloudError::new(
-            "CLOUD_AUTOSYNC_FAILED",
-            "Could not create the autosync directory. Check permissions and retry.",
-        )
-    })
-}
-
-#[cfg(unix)]
-fn ensure_private_log(path: &Path) -> Result<(), CloudError> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let Some(parent) = path.parent() else {
-        return Err(CloudError::new(
-            "CLOUD_AUTOSYNC_FAILED",
-            "The autosync log path has no parent directory. Check HOME and retry.",
-        ));
-    };
-    fs::create_dir_all(parent).map_err(|_| {
-        CloudError::new(
-            "CLOUD_AUTOSYNC_FAILED",
-            "Could not create the autosync log directory. Check permissions and retry.",
-        )
-    })?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| {
-        CloudError::new(
-            "CLOUD_AUTOSYNC_FAILED",
-            "Could not restrict the autosync log directory to 0700. Check permissions and retry.",
-        )
-    })?;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|_| {
-            CloudError::new(
-                "CLOUD_AUTOSYNC_FAILED",
-                "Could not create the autosync log file. Check permissions and retry.",
-            )
-        })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| {
-        CloudError::new(
-            "CLOUD_AUTOSYNC_FAILED",
-            "Could not restrict the autosync log file to 0600. Check permissions and retry.",
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn ensure_private_log(path: &Path) -> Result<(), CloudError> {
-    ensure_parent(path)?;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map(|_| ())
-        .map_err(|_| {
-            CloudError::new(
-                "CLOUD_AUTOSYNC_FAILED",
-                "Could not create the autosync log file. Check permissions and retry.",
-            )
-        })
 }
 
 fn xml_escape(value: &str) -> String {

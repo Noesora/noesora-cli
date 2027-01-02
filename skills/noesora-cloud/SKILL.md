@@ -1,6 +1,7 @@
 ---
 name: noesora-cloud
-description: Use the signed-in Noesora Cloud account from the CLI or MCP for personal Cloud KB notes, cited search, usage, read-only billing, the read-only Cloud Brain, and feedback/ticket submission. Use when the user asks about their Noesora Cloud notes, Cloud KB, Cloud Brain, brain graph, cloud memory search, cloud usage, cloud billing, or submitting feedback, tickets, or disputes.---
+description: Use the signed-in Noesora Cloud account from the CLI or MCP for personal Cloud KB notes, cited search, usage, read-only billing, the read-only Cloud Brain, and feedback/ticket submission. Use when the user asks about their Noesora Cloud notes, Cloud KB, Cloud Brain, brain graph, cloud memory search, cloud usage, cloud billing, or submitting feedback, tickets, or disputes.
+---
 
 # Noesora Cloud
 
